@@ -31,14 +31,15 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         let now_ts = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
         let saml_url = build_saml_authn_request_url(
             SamlAuthnRequestParams {
-                sso_url: "https://idp.example.test/sso",
+                sso_url: "https://idp.example.test/sso?tenant=日本&mode=1",
                 acs_url: "https://app.example.test/api/auth/sso/saml/acs",
-                sp_issuer: "https://app.example.test",
+                sp_issuer: "https://認証.example.test/テナント&1",
             },
             now_ts,
         )?
-        assert saml_url.starts_with("https://idp.example.test/sso?SAMLRequest=")
-        let raw_param = saml_url[41..saml_url.len()]
+        let prefix = "https://idp.example.test/sso?tenant=日本&mode=1&SAMLRequest="
+        assert saml_url.starts_with(prefix)
+        let raw_param = saml_url[prefix.len()..saml_url.len()]
         let pct_decoded = ""
         std.enc.push_percent_decode_form_lossy(mut pct_decoded, raw_param)
         let deflated_bytes = std.enc.base64_decode_vec(std.bytes.of_str(pct_decoded).view_of(), .Standard)?
@@ -46,8 +47,11 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         let inflated_xml = std.text.from_utf8(inflated_bytes)?
         let authn_tree = parse_saml_xml(inflated_xml)?
         assert authn_tree.nodes[authn_tree.root].local == "AuthnRequest"
-        assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "Destination") == .Some("https://idp.example.test/sso")
+        assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "Destination") == .Some("https://idp.example.test/sso?tenant=日本&mode=1")
         assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "AssertionConsumerServiceURL") == .Some("https://app.example.test/api/auth/sso/saml/acs")
+        let authn_issuers = find_direct_children(authn_tree, authn_tree.root, SAML_NS, "Issuer")
+        assert authn_issuers.len() == 1
+        assert elem_text(authn_tree, authn_issuers[0]) == "https://認証.example.test/テナント&1"
     }
 
     // Composable `CoreEpBundle` exposes `auth.Catalog` directly to consumer functions

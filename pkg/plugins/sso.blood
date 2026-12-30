@@ -143,28 +143,6 @@ priv fn strip_xml_ws(s: str) -> str {
     out
 }
 
-priv fn escape_xml_str(s: str) -> str {
-    let out = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '&' {
-            out.push("&amp;")
-        } else if b == '<' {
-            out.push("&lt;")
-        } else if b == '>' {
-            out.push("&gt;")
-        } else if b == '"' {
-            out.push("&quot;")
-        } else {
-            let one: [u8; 1] = [b]
-            if (try std.bytes.to_str(one)) is .Ok(ch) {
-                out.push(ch)
-            }
-        }
-    }
-    out
-}
-
 pub struct SamlAuthnRequestParams {
     pub sso_url: str,
     pub acs_url: str,
@@ -181,11 +159,15 @@ pub fn build_saml_authn_request_url(
     }
     let req_id = "_req_${std.enc.hex_str(auth.random_bytes(16)?.view_of())}"
     let instant = std.time.format_rfc3339(issue_ts)
-    let dest = escape_xml_str(params.sso_url)
-    let acs = escape_xml_str(params.acs_url)
-    let iss = escape_xml_str(params.sp_issuer)
-    let xml_doc = "<samlp:AuthnRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"$req_id\" Version=\"2.0\" IssueInstant=\"$instant\" Destination=\"$dest\" AssertionConsumerServiceURL=\"$acs\" ProtocolBinding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\"><saml:Issuer>$iss</saml:Issuer></samlp:AuthnRequest>"
-    let deflated = std.compress.deflate.deflate(std.bytes.of_str(xml_doc).view_of())
+    let xml_buf = std.bytes.Bytes.new()
+    xml_buf.push_str("<samlp:AuthnRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"$req_id\" Version=\"2.0\" IssueInstant=\"$instant\" Destination=\"")
+    xml.escape_attr(mut xml_buf, params.sso_url)
+    xml_buf.push_str("\" AssertionConsumerServiceURL=\"")
+    xml.escape_attr(mut xml_buf, params.acs_url)
+    xml_buf.push_str("\" ProtocolBinding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\"><saml:Issuer>")
+    xml.escape_text(mut xml_buf, params.sp_issuer)
+    xml_buf.push_str("</saml:Issuer></samlp:AuthnRequest>")
+    let deflated = std.compress.deflate.deflate(xml_buf.view_of())
     let b64 = std.enc.base64_str(deflated.view_of(), .Standard)
     let encoded = percent_encode_component(b64)
     let sep = if params.sso_url.contains("?") { "&" } else { "?" }

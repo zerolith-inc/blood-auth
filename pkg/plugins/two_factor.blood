@@ -228,11 +228,6 @@ priv struct ChallengeAttemptRow {
     pub payload_json: Option<str>,
 }
 
-@derive(sql.Row)
-priv struct AttemptIdRow {
-    pub id: str,
-}
-
 priv enum ChallengeClaimOutcome {
     Claimed { vid: str, user_id: str, attempt_no: i64, attempt_row_id: str },
     RateLimited,
@@ -288,10 +283,10 @@ priv fn claim_two_factor_challenge_attempt(
             let .Some(row) = row_opt else {
                 return .Ok(ChallengeClaimOutcome.Invalid)
             }
-            let recent_attempts = tx.query_as<AttemptIdRow>(
-                sql"SELECT id FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_attempt"} AND consumed_at_ms IS NULL AND created_at_ms > $window_start"
+            let recent_count = tx.scalar<i64>(
+                sql"SELECT COUNT(*) FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_attempt"} AND consumed_at_ms IS NULL AND created_at_ms > $window_start"
             )?
-            if recent_attempts.len() >= 10 {
+            if recent_count >= 10 {
                 return .Ok(ChallengeClaimOutcome.RateLimited)
             }
             let cur_attempts = decode_challenge_attempts(row.payload_json)
