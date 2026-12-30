@@ -1,0 +1,181 @@
+/// Shared JSON envelopes, HTTP request/query helpers, user persistence helpers, and preset
+/// wiring for `pkg/plugins` (`namespace plugins`, pure Blood with zero FFI).
+namespace plugins
+
+@derive(std.Json, Eq, Show)
+pub struct SessionEnvelope {
+    pub user: auth.User,
+    pub session: auth.SessionView,
+    pub token: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChangePasswordEnvelope {
+    pub ok: bool,
+    pub user: auth.User,
+    pub session: auth.SessionView,
+    pub token: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TwoFactorChallengeEnvelope {
+    pub two_factor_required: bool,
+    pub challenge_token: str,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct OkEnvelope {
+    pub ok: bool,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct SentEnvelope {
+    pub sent: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NullableSessionEnvelope {
+    pub user: Option<auth.User>,
+    pub session: Option<auth.SessionView>,
+}
+
+pub fn decode_body<T: std.Json>(req: http.Request) -> T fails { auth.Error } {
+    let raw = req.body_bytes()
+    let txt_opt: Option<str> = try std.bytes.to_str(raw)
+    let .Some(txt) = txt_opt else { fail auth.Error.BadRequest }
+    let body_str = if txt.trim().is_empty() { "{}" } else { txt }
+    let parsed_opt: Option<T> = try std.json.decode<T>(body_str)
+    match parsed_opt {
+        .Some(v) => v,
+        .None => fail auth.Error.BadRequest,
+    }
+}
+
+pub fn query_param(req: http.Request, key: str) -> Option<str> {
+    let q_opt: Option<str> = try std.bytes.to_str(req.query())
+    let .Some(q) = q_opt else { return .None }
+    if q.is_empty() {
+        return .None
+    }
+    let pairs = q.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        let eq_opt: Option<u64> = try pair.find("=")
+        if eq_opt is .Some(pos) {
+            let k = pair[0..pos]
+            if k == key {
+                let raw_v = pair[pos + 1..pair.len()]
+                let out = ""
+                std.enc.push_percent_decode_form_lossy(mut out, raw_v)
+                if !out.is_empty() {
+                    return .Some(out)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn find_user_by_email(email: str) -> Option<auth.User> needs { sql.Db } fails { auth.Error } {
+    let norm = auth.normalize_email(email)
+    let res: Option<Option<auth.User>> = try sql"SELECT id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms FROM auth_users WHERE email_normalized = $norm".query_opt<auth.User>()
+    match res {
+        .Some(opt_u) => opt_u,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn find_user_by_id(user_id: str) -> Option<auth.User> needs { sql.Db } fails { auth.Error } {
+    let res: Option<Option<auth.User>> = try sql"SELECT id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms FROM auth_users WHERE id = $user_id".query_opt<auth.User>()
+    match res {
+        .Some(opt_u) => opt_u,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn create_user_record(
+    email: str,
+    name: str,
+    email_verified: bool,
+) -> auth.User needs { sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let trimmed = email.trim()
+    let norm = auth.normalize_email(trimmed)
+    if norm.is_empty() || !norm.contains("@") {
+        fail auth.Error.BadRequest
+    }
+    let ts = auth.now_ms()
+    let uid = auth.random_id("usr")?
+    let display = if name.trim().is_empty() { trimmed.clone() } else { name.trim() }
+    let img: Option<str> = .None
+    match try sql"INSERT INTO auth_users(id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms) VALUES($uid, $trimmed, $norm, $email_verified, $display, $img, $ts, $ts)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    auth.User {
+        id: uid,
+        email: trimmed,
+        email_normalized: norm,
+        email_verified,
+        name: display,
+        image: .None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    }
+}
+
+pub fn issue_session_response(
+    status: u16,
+    user: auth.User,
+    mfa_verified_at_ms: Option<i64>,
+    active_org_id: Option<str>,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let config = auth.Settings.get()
+    let ts = auth.now_ms()
+    let (raw_tok, _rec, view) = auth.create_session(user, mfa_verified_at_ms, active_org_id)?
+    let body = SessionEnvelope {
+        user: user.clone(),
+        session: view.clone(),
+        token: raw_tok.clone(),
+    }
+    let resp = http.Response.json(status, body)
+    auth.attach_session_cookies(move resp, config, raw_tok, user, view, ts)
+}
+
+pub fn preset_plugin_ids(preset: str) -> Vec<str> fails { auth.Error } {
+    if preset == "core_ep" {
+        return ["email-password"]
+    }
+    if preset == "b2b_only" {
+        return ["email-password", "organization", "team", "role", "api-key", "sso"]
+    }
+    if preset == "full_10" {
+        return [
+            "email-password",
+            "oauth",
+            "magic-link",
+            "two-factor",
+            "passkey",
+            "organization",
+            "team",
+            "role",
+            "api-key",
+            "sso",
+        ]
+    }
+    fail auth.Error.BadRequest
+}
+
+pub fn preset_features(preset: str) -> auth.FeatureFlags fails { auth.Error } {
+    let ids = preset_plugin_ids(preset)?
+    let org = false
+    let team = false
+    let two_factor = false
+    for i in 0..ids.len() {
+        let p = ids[i]
+        if p == "organization" { org = true }
+        if p == "team" { team = true }
+        if p == "two-factor" { two_factor = true }
+    }
+    auth.FeatureFlags { org, team, two_factor }
+}

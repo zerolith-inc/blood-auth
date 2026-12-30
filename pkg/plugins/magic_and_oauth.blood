@@ -1,0 +1,354 @@
+/// Official `magic-link` (`send`, atomic single-use `verify`) and `oauth` (`authorize` PKCE S256,
+/// `callback` with atomic single-use `state`, `id_token` JWS verification, unverified-email
+/// account-takeover defense, and AES-256-GCM encrypted token storage) plugins.
+namespace plugins
+
+@derive(std.Json)
+priv struct MagicLinkSendInput {
+    pub email: str,
+    pub redirect_uri: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MagicLinkVerifyInput {
+    pub token: str,
+}
+
+pub fn handle_magic_link_send(
+    req: http.Request,
+) -> http.Response needs { auth.Mailer, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<MagicLinkSendInput>(req)?
+    let trimmed = input.email.trim()
+    let norm = auth.normalize_email(trimmed)
+    if norm.is_empty() || !norm.contains("@") {
+        fail auth.Error.BadRequest
+    }
+    let tok = auth.issue_verification(norm, "magic_link", .None, input.redirect_uri, 900_000)?
+    auth.Mailer.send("magic_link", trimmed, tok)?
+    http.Response.json(200, SentEnvelope { sent: true })
+}
+
+pub fn handle_magic_link_verify(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<MagicLinkVerifyInput>(req)?
+    let ver = auth.consume_verification("magic_link", input.token)?
+    let email_norm = ver.identifier.clone()
+    let user = match find_user_by_email(email_norm)? {
+        .Some(existing) => {
+            if !existing.email_verified {
+                let ts = auth.now_ms()
+                let uid = existing.id.clone()
+                if (try sql"UPDATE auth_users SET email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
+                    fail auth.Error.Internal
+                }
+                auth.User {
+                    id: existing.id,
+                    email: existing.email,
+                    email_normalized: existing.email_normalized,
+                    email_verified: true,
+                    name: existing.name,
+                    image: existing.image,
+                    created_at_ms: existing.created_at_ms,
+                    updated_at_ms: ts,
+                }
+            } else {
+                existing
+            }
+        },
+        .None => create_user_record(email_norm, email_norm, true)?,
+    }
+    issue_session_response(200, user, .None, .None)?
+}
+
+@derive(std.Json)
+priv struct OAuthAuthorizeInput {
+    pub provider: str,
+    pub redirect_uri: Option<str> = .None,
+    pub scopes: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+priv struct OAuthAuthorizeOutput {
+    pub authorization_url: str,
+    pub state: str,
+}
+
+@derive(std.Json)
+priv struct OAuthCallbackInput {
+    pub provider: str,
+    pub code: str,
+    pub state: str,
+}
+
+@derive(std.Json)
+priv struct StoredOAuthState {
+    pub provider: str,
+    pub code_verifier: str,
+    pub nonce: str,
+    pub redirect_uri: str,
+}
+
+@derive(std.Json)
+priv struct TokenExchangeRequest {
+    pub grant_type: str,
+    pub code: str,
+    pub client_id: str,
+    pub client_secret: str,
+    pub redirect_uri: str,
+    pub code_verifier: str,
+}
+
+@derive(std.Json)
+priv struct TokenExchangeResponse {
+    pub access_token: str = "",
+    pub refresh_token: Option<str> = .None,
+    pub expires_in: Option<i64> = .None,
+    pub id_token: str = "",
+    pub scope: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct OidcIdTokenClaims {
+    pub iss: str,
+    pub sub: str,
+    pub aud: jwt.Audience,
+    pub exp: i64,
+    pub nonce: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub email_verified: Option<bool> = .None,
+    pub name: Option<str> = .None,
+}
+
+@derive(sql.Row)
+priv struct AccountUserRow {
+    pub id: str,
+    pub user_id: str,
+}
+
+priv fn find_oauth_provider(config: auth.Config, provider_id: str) -> Option<auth.OAuthProviderConfig> {
+    for i in 0..config.oauth_providers.len() {
+        if config.oauth_providers[i].id == provider_id {
+            return .Some(config.oauth_providers[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn percent_encode_query(val: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, val, .Component)
+    out
+}
+
+pub fn handle_oauth_authorize(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<OAuthAuthorizeInput>(req)?
+    let config = auth.Settings.get()
+    let .Some(prov) = find_oauth_provider(config, input.provider) else {
+        fail auth.Error.NotFound
+    }
+    let verifier = auth.random_token("")?
+    let chal_digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    let code_challenge = std.enc.base64_str(chal_digest, .UrlNoPad)
+    let nonce = auth.random_token("")?
+    let raw_state = auth.random_token("oas_")?
+    let state_hash = auth.sha256_str_hex(raw_state)
+    let redir = match input.redirect_uri {
+        .Some(u) => u,
+        .None => "${config.base_url}/api/auth/oauth/callback",
+    }
+    let scope_str = match input.scopes {
+        .Some(sc) => if sc.is_empty() { "openid email profile" } else { std.text.join(sc, " ") },
+        .None => "openid email profile",
+    }
+    let state_payload = std.json.encode(StoredOAuthState {
+        provider: prov.id.clone(),
+        code_verifier: verifier,
+        nonce: nonce.clone(),
+        redirect_uri: redir.clone(),
+    })
+    let aad = "blood-auth.oauth-state.v1|$state_hash"
+    let enc_payload = auth.seal_field(config, aad, std.bytes.of_str(state_payload).view_of())?
+    let ts = auth.now_ms()
+    let exp = ts + 600_000
+    let vid = auth.random_id("ver")?
+    if (try sql"INSERT INTO auth_verifications(id, identifier, kind, target_id, token_hash, payload_json, expires_at_ms, consumed_at_ms, created_at_ms) VALUES($vid, ${prov.id}, ${"oauth_state"}, ${Option<str>.None}, $state_hash, ${Option<str>.Some(enc_payload)}, $exp, ${Option<i64>.None}, $ts)".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let url = "${prov.authorize_url}?response_type=code&client_id=${percent_encode_query(prov.client_id)}&redirect_uri=${percent_encode_query(redir)}&scope=${percent_encode_query(scope_str)}&state=${percent_encode_query(raw_state)}&code_challenge=${percent_encode_query(code_challenge)}&code_challenge_method=S256&nonce=${percent_encode_query(nonce)}"
+    http.Response.json(200, OAuthAuthorizeOutput {
+        authorization_url: url,
+        state: raw_state,
+    })
+}
+
+pub struct Ed25519OidcExpectations {
+    pub ed_pub_hex: str,
+    pub issuer: str,
+    pub client_id: str,
+    pub nonce: str,
+    pub now_sec: i64,
+}
+
+pub fn verify_ed25519_oidc_id_token(
+    id_token: str,
+    expect: Ed25519OidcExpectations,
+) -> OidcIdTokenClaims fails { auth.Error } {
+    if expect.ed_pub_hex.len() != 64 || id_token.is_empty() {
+        fail auth.Error.Unauthorized
+    }
+    let pub_key: [u8; 32] = [0u8; 32]
+    let dec_opt: Option<u64> = try std.enc.hex_decode(expect.ed_pub_hex, mut pub_key)
+    if dec_opt != .Some(32) {
+        fail auth.Error.Unauthorized
+    }
+    let vk = jwt.VerifyingKey.ed25519_from_array(pub_key)
+    let policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
+        now: expect.now_sec,
+        issuer: .Some(expect.issuer.clone()),
+        audience: .Some(expect.client_id.clone()),
+    }
+    let verified_opt: Option<jwt.TypedToken<OidcIdTokenClaims>> = try jwt.verify_typed<OidcIdTokenClaims>(id_token, vk, policy)
+    let .Some(verified) = verified_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let claims = verified.payload
+    if claims.nonce != .Some(expect.nonce.clone()) {
+        fail auth.Error.Unauthorized
+    }
+    claims
+}
+
+pub fn handle_oauth_callback(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<OAuthCallbackInput>(req)?
+    let config = auth.Settings.get()
+    let .Some(prov) = find_oauth_provider(config, input.provider) else {
+        fail auth.Error.NotFound
+    }
+    let ver = auth.consume_verification("oauth_state", input.state)?
+    let .Some(enc_state) = ver.payload_json else {
+        fail auth.Error.Unauthorized
+    }
+    let state_hash = auth.sha256_str_hex(input.state)
+    let aad = "blood-auth.oauth-state.v1|$state_hash"
+    let plain_bytes = auth.open_field(config, aad, enc_state)?
+    let state_str_opt: Option<str> = try std.text.from_utf8(plain_bytes)
+    let .Some(state_str) = state_str_opt else { fail auth.Error.Unauthorized }
+    let st_opt: Option<StoredOAuthState> = try std.json.decode<StoredOAuthState>(state_str)
+    let .Some(st) = st_opt else { fail auth.Error.Unauthorized }
+    if st.provider != prov.id {
+        fail auth.Error.Unauthorized
+    }
+
+    let tok_req = http.ClientRequest.post(prov.token_url).with_json(TokenExchangeRequest {
+        grant_type: "authorization_code",
+        code: input.code,
+        client_id: prov.client_id.clone(),
+        client_secret: prov.client_secret.clone(),
+        redirect_uri: st.redirect_uri,
+        code_verifier: st.code_verifier,
+    })
+    let tok_resp_opt: Option<TokenExchangeResponse> = try {
+        http.Client.execute(tok_req)?.filter_status_ok()?.json<TokenExchangeResponse>()?
+    }
+    let .Some(tok_resp) = tok_resp_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let now_sec = auth.now_ms() / 1000
+    let claims = verify_ed25519_oidc_id_token(
+        tok_resp.id_token,
+        Ed25519OidcExpectations {
+            ed_pub_hex: prov.ed25519_public_key_hex,
+            issuer: prov.issuer,
+            client_id: prov.client_id,
+            nonce: st.nonce,
+            now_sec,
+        },
+    )?
+
+    let user = upsert_oauth_account_and_user(
+        config,
+        prov.id,
+        claims,
+        tok_resp.access_token,
+        tok_resp.refresh_token,
+        tok_resp.expires_in,
+        tok_resp.scope,
+    )?
+    issue_session_response(200, user, .None, .None)?
+}
+
+pub fn upsert_oauth_account_and_user(
+    config: auth.Config,
+    provider_id: str,
+    claims: OidcIdTokenClaims,
+    access_token: str,
+    refresh_token: Option<str>,
+    expires_in: Option<i64>,
+    scope: Option<str>,
+) -> auth.User needs { crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let ts = auth.now_ms()
+    let sub = claims.sub.clone()
+    let existing_acc: Option<Option<AccountUserRow>> = try sql"SELECT id, user_id FROM auth_accounts WHERE provider_id = $provider_id AND account_id = $sub".query_opt<AccountUserRow>()
+    let user: auth.User = match existing_acc {
+        .Some(.Some(acc_row)) => {
+            let .Some(u) = find_user_by_id(acc_row.user_id)? else { fail auth.Error.Unauthorized }
+            u
+        },
+        .Some(.None) => {
+            let .Some(raw_email) = claims.email else { fail auth.Error.BadRequest }
+            let idp_verified = claims.email_verified ?? false
+            match find_user_by_email(raw_email)? {
+                .Some(existing_user) => {
+                    if !idp_verified {
+                        fail auth.Error.Forbidden
+                    }
+                    existing_user
+                },
+                .None => {
+                    let display = claims.name ?? raw_email.clone()
+                    create_user_record(raw_email, display, idp_verified)?
+                },
+            }
+        },
+        .None => fail auth.Error.Internal,
+    }
+
+    let uid = user.id.clone()
+    let tok_aad = "blood-auth.oauth-token.v1|$uid"
+    let at_enc: Option<str> = if access_token.is_empty() {
+        .None
+    } else {
+        .Some(auth.seal_field(config, tok_aad, std.bytes.of_str(access_token).view_of())?)
+    }
+    let rt_enc: Option<str> = match refresh_token {
+        .Some(rt) => if rt.is_empty() { .None } else { .Some(auth.seal_field(config, tok_aad, std.bytes.of_str(rt).view_of())?) },
+        .None => .None,
+    }
+    let exp_ms: Option<i64> = match expires_in {
+        .Some(sec) => .Some(ts + sec * 1000),
+        .None => .None,
+    }
+
+    match existing_acc {
+        .Some(.Some(acc_row)) => {
+            let aid = acc_row.id
+            if (try sql"UPDATE auth_accounts SET access_token_enc = $at_enc, refresh_token_enc = $rt_enc, access_token_expires_at_ms = $exp_ms, scope = $scope, updated_at_ms = $ts WHERE id = $aid".exec()).is_err() {
+                fail auth.Error.Internal
+            }
+        },
+        _ => {
+            let aid = auth.random_id("acc")?
+            let none_pw: Option<str> = .None
+            if (try sql"INSERT INTO auth_accounts(id, user_id, provider_id, account_id, password_hash, access_token_enc, refresh_token_enc, access_token_expires_at_ms, scope, created_at_ms, updated_at_ms) VALUES($aid, $uid, $provider_id, $sub, $none_pw, $at_enc, $rt_enc, $exp_ms, $scope, $ts, $ts)".exec()).is_err() {
+                fail auth.Error.Internal
+            }
+        },
+    }
+    user
+}

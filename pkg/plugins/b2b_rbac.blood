@@ -1,0 +1,575 @@
+/// Official B2B multi-tenancy & RBAC plugins: `organization` (7 endpoints), `team` (5 endpoints
+/// enforcing same-org membership), and `role` (4 endpoints uniting built-in + custom org roles).
+namespace plugins
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Organization {
+    pub id: str,
+    pub name: str,
+    pub slug: str,
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Team {
+    pub id: str,
+    pub org_id: str,
+    pub name: str,
+    pub slug: str,
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemberView {
+    pub id: str,
+    pub org_id: str,
+    pub user_id: str,
+    pub roles: Vec<str>,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct MemberRow {
+    pub id: str,
+    pub org_id: str,
+    pub user_id: str,
+    pub roles_json: str,
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoleView {
+    pub id: str,
+    pub org_id: str,
+    pub name: str,
+    pub permissions: Vec<str>,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct OrgRoleRow {
+    pub id: str,
+    pub org_id: str,
+    pub name: str,
+    pub permissions_json: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct InvitationRow {
+    pub id: str,
+    pub org_id: str,
+    pub email_normalized: str,
+    pub role: str,
+    pub expires_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct TeamOrgRow {
+    pub org_id: str,
+}
+
+pub fn decode_string_list(raw_json: str) -> Vec<str> {
+    let opt: Option<Vec<str>> = try std.json.decode<Vec<str>>(raw_json)
+    opt ?? []
+}
+
+pub fn get_member_roles(org_id: str, user_id: str) -> Option<Vec<str>> needs { sql.Db } fails { auth.Error } {
+    let res: Option<Option<MemberRow>> = try sql"SELECT id, org_id, user_id, roles_json, created_at_ms FROM auth_members WHERE org_id = $org_id AND user_id = $user_id".query_opt<MemberRow>()
+    match res {
+        .Some(.Some(row)) => .Some(decode_string_list(row.roles_json)),
+        .Some(.None) => .None,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn is_org_admin_roles(roles: Vec<str>) -> bool {
+    for i in 0..roles.len() {
+        if roles[i] == "owner" || roles[i] == "admin" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn require_org_admin(user_id: str, org_id: str) needs { sql.Db } fails { auth.Error } {
+    let .Some(roles) = get_member_roles(org_id, user_id)? else {
+        fail auth.Error.Forbidden
+    }
+    if !is_org_admin_roles(roles) {
+        fail auth.Error.Forbidden
+    }
+}
+
+priv fn builtin_role_grants(role_name: str, permission: str) -> bool {
+    if role_name == "owner" {
+        return true
+    }
+    if role_name == "admin" {
+        return permission != "organization:delete"
+    }
+    if role_name == "member" {
+        return permission == "projects:read" || permission == "organization:read" || permission == "team:read"
+    }
+    false
+}
+
+/// Evaluates whether `user_id` holds `permission` in `org_id` across built-in and custom org roles.
+pub fn user_has_org_permission(user_id: str, org_id: str, permission: str) -> bool needs { sql.Db } fails { auth.Error } {
+    let .Some(roles) = get_member_roles(org_id, user_id)? else {
+        return false
+    }
+    for i in 0..roles.len() {
+        let rname = roles[i].clone()
+        if builtin_role_grants(rname, permission) {
+            return true
+        }
+        let custom_opt: Option<Option<OrgRoleRow>> = try sql"SELECT id, org_id, name, permissions_json, created_at_ms FROM auth_org_roles WHERE org_id = $org_id AND name = $rname".query_opt<OrgRoleRow>()
+        if custom_opt is .Some(.Some(crow)) {
+            let perms = decode_string_list(crow.permissions_json)
+            for pi in 0..perms.len() {
+                if perms[pi] == permission || perms[pi] == "*" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Enforces tenant membership & least-privilege intersection (`key.scopes ∩ owner_org_permissions`) for any `Actor`.
+pub fn require_actor_org_permission(actor: auth.Actor, org_id: str, permission: str) needs { sql.Db } fails { auth.Error } {
+    match actor {
+        .Anonymous => fail auth.Error.Unauthorized,
+        .Session { user, .. } => {
+            if !user_has_org_permission(user.id, org_id, permission)? {
+                fail auth.Error.Forbidden
+            }
+        },
+        .ApiKey { owner_user_id, org_id: key_org_opt, scopes, .. } => {
+            let .Some(bound_org) = key_org_opt else {
+                fail auth.Error.Forbidden
+            }
+            if bound_org != org_id {
+                fail auth.Error.Forbidden
+            }
+            let in_key_scope = false
+            for i in 0..scopes.len() {
+                if scopes[i] == permission || scopes[i] == "*" {
+                    in_key_scope = true
+                }
+            }
+            if !in_key_scope {
+                fail auth.Error.Forbidden
+            }
+            if !user_has_org_permission(owner_user_id, org_id, permission)? {
+                fail auth.Error.Forbidden
+            }
+        },
+    }
+}
+
+pub fn ensure_org_member_with_role(org_id: str, user_id: str, default_role: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    if get_member_roles(org_id, user_id)?.is_some() {
+        return
+    }
+    let mid = auth.random_id("mem")?
+    let ts = auth.now_ms()
+    let roles_vec: Vec<str> = [default_role.clone()]
+    let roles_json = std.json.encode(roles_vec)
+    if (try sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES($mid, $org_id, $user_id, $roles_json, $ts)".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+}
+
+@derive(std.Json)
+priv struct OrgCreateInput { pub name: str, pub slug: str }
+@derive(std.Json)
+priv struct OrgCreateOutput { pub organization: Organization }
+@derive(std.Json)
+priv struct OrgListOutput { pub organizations: Vec<Organization> }
+@derive(std.Json)
+priv struct OrgIdInput { pub org_id: str = "" }
+@derive(std.Json)
+priv struct OrgInviteInput { pub org_id: str, pub email: str, pub role: str }
+@derive(std.Json)
+priv struct OrgInviteOutput { pub invitation_id: str, pub token: str }
+@derive(std.Json)
+priv struct AcceptInviteInput { pub token: str }
+@derive(std.Json)
+priv struct AcceptInviteOutput { pub ok: bool, pub org_id: str }
+@derive(std.Json)
+priv struct OrgMembersOutput { pub members: Vec<MemberView> }
+@derive(std.Json)
+priv struct RemoveMemberInput { pub org_id: str, pub user_id: str }
+
+priv fn extract_org_id(req: http.Request) -> str fails { auth.Error } {
+    if query_param(req, "org_id") is .Some(q_oid) {
+        return q_oid
+    }
+    let body = decode_body<OrgIdInput>(req)?
+    if body.org_id.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    body.org_id
+}
+
+pub fn handle_org_create(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<OrgCreateInput>(req)?
+    if input.name.trim().is_empty() || input.slug.trim().is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let user = proof.user()
+    let ses = proof.session()
+    let ts = auth.now_ms()
+    let oid = auth.random_id("org")?
+    let mid = auth.random_id("mem")?
+    let slug = input.slug.trim()
+    let name = input.name.trim()
+    let owner_vec: Vec<str> = ["owner"]
+    let owner_roles = std.json.encode(owner_vec)
+    match try sql"INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES($oid, $name, $slug, $ts)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    if (try sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES($mid, $oid, ${user.id}, $owner_roles, $ts)".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.Some(oid.clone())}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let org = Organization { id: oid.clone(), name, slug, created_at_ms: ts }
+    let resp = http.Response.json(201, OrgCreateOutput { organization: org })
+    if proof.via_cookie() {
+        let updated_rec = auth.SessionRecord {
+            id: ses.id,
+            user_id: ses.user_id,
+            token_hash: ses.token_hash,
+            expires_at_ms: ses.expires_at_ms,
+            mfa_verified_at_ms: ses.mfa_verified_at_ms,
+            org_active_id: .Some(oid),
+            team_active_id: ses.team_active_id,
+            created_at_ms: ses.created_at_ms,
+            updated_at_ms: ts,
+        }
+        let view = auth.session_to_view(updated_rec, auth.Settings.features())
+        return auth.attach_session_cookies(move resp, auth.Settings.get(), proof.raw_token(), user, view, ts)
+    }
+    resp
+}
+
+pub fn handle_org_list(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let uid = proof.user().id
+    let rows_opt: Option<Vec<Organization>> = try sql"SELECT o.id AS id, o.name AS name, o.slug AS slug, o.created_at_ms AS created_at_ms FROM auth_organizations o JOIN auth_members m ON m.org_id = o.id WHERE m.user_id = $uid ORDER BY o.created_at_ms ASC".query_as<Organization>()
+    let .Some(orgs) = rows_opt else { fail auth.Error.Internal }
+    http.Response.json(200, OrgListOutput { organizations: orgs })
+}
+
+pub fn handle_org_set_active(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<OrgIdInput>(req)?
+    let user = proof.user()
+    if get_member_roles(input.org_id, user.id)?.is_none() {
+        fail auth.Error.Forbidden
+    }
+    let ts = auth.now_ms()
+    let ses = proof.session()
+    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.Some(input.org_id.clone())}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    if proof.via_cookie() {
+        let updated_rec = auth.SessionRecord {
+            id: ses.id,
+            user_id: ses.user_id,
+            token_hash: ses.token_hash,
+            expires_at_ms: ses.expires_at_ms,
+            mfa_verified_at_ms: ses.mfa_verified_at_ms,
+            org_active_id: .Some(input.org_id),
+            team_active_id: ses.team_active_id,
+            created_at_ms: ses.created_at_ms,
+            updated_at_ms: ts,
+        }
+        let view = auth.session_to_view(updated_rec, auth.Settings.features())
+        return auth.attach_session_cookies(move resp, auth.Settings.get(), proof.raw_token(), user, view, ts)
+    }
+    resp
+}
+
+pub fn handle_org_invite(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, auth.Mailer, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<OrgInviteInput>(req)?
+    let inviter_id = proof.user().id
+    require_org_admin(inviter_id, input.org_id)?
+    let norm_email = auth.normalize_email(input.email)
+    if norm_email.is_empty() || !norm_email.contains("@") {
+        fail auth.Error.BadRequest
+    }
+    let inv_id = auth.random_id("inv")?
+    let raw_tok = auth.random_token("inv_tok_")?
+    let tok_hash = auth.sha256_str_hex(raw_tok)
+    let exp = auth.now_ms() + 86_400_000
+    let none_i64: Option<i64> = .None
+    if (try sql"INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms) VALUES($inv_id, ${input.org_id}, $norm_email, ${input.role}, $tok_hash, $inviter_id, $exp, $none_i64, $none_i64)".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    auth.Mailer.send("org_invite", input.email.trim(), raw_tok)?
+    http.Response.json(201, OrgInviteOutput { invitation_id: inv_id, token: raw_tok })
+}
+
+pub fn handle_org_accept_invite(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<AcceptInviteInput>(req)?
+    if input.token.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let user = proof.user()
+    let ts = auth.now_ms()
+    let tok_hash = auth.sha256_str_hex(input.token)
+    let inv_opt: Option<Option<InvitationRow>> = try sql"SELECT id, org_id, email_normalized, role, expires_at_ms FROM auth_invitations WHERE token_hash = $tok_hash AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL AND expires_at_ms > $ts".query_opt<InvitationRow>()
+    let .Some(.Some(inv)) = inv_opt else {
+        fail auth.Error.Unauthorized
+    }
+    if inv.email_normalized != user.email_normalized {
+        fail auth.Error.Forbidden
+    }
+    let claimed_opt: Option<i64> = try sql"UPDATE auth_invitations SET accepted_at_ms = ${Option<i64>.Some(ts)} WHERE id = ${inv.id} AND accepted_at_ms IS NULL".exec()
+    if (claimed_opt ?? 0) != 1 {
+        fail auth.Error.Unauthorized
+    }
+    ensure_org_member_with_role(inv.org_id, user.id, inv.role)?
+    http.Response.json(200, AcceptInviteOutput { ok: true, org_id: inv.org_id })
+}
+
+pub fn handle_org_members(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let oid = extract_org_id(req)?
+    if get_member_roles(oid, proof.user().id)?.is_none() {
+        fail auth.Error.Forbidden
+    }
+    let rows_opt: Option<Vec<MemberRow>> = try sql"SELECT id, org_id, user_id, roles_json, created_at_ms FROM auth_members WHERE org_id = $oid ORDER BY created_at_ms ASC".query_as<MemberRow>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    let members: Vec<MemberView> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        members.push(MemberView {
+            id: r.id,
+            org_id: r.org_id,
+            user_id: r.user_id,
+            roles: decode_string_list(r.roles_json),
+            created_at_ms: r.created_at_ms,
+        })
+    }
+    http.Response.json(200, OrgMembersOutput { members })
+}
+
+pub fn handle_org_remove_member(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<RemoveMemberInput>(req)?
+    require_org_admin(proof.user().id, input.org_id)?
+    let feats = auth.Settings.features()
+    if feats.team {
+        if (try sql"DELETE FROM auth_team_members WHERE org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None} WHERE user_id = ${input.user_id} AND org_active_id = ${input.org_id}".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.None} WHERE user_id = ${input.user_id} AND org_active_id = ${input.org_id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_members WHERE org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+@derive(std.Json)
+priv struct TeamCreateInput { pub org_id: str, pub name: str, pub slug: str }
+@derive(std.Json)
+priv struct TeamCreateOutput { pub team: Team }
+@derive(std.Json)
+priv struct TeamListOutput { pub teams: Vec<Team> }
+@derive(std.Json)
+priv struct TeamMemberInput { pub org_id: str, pub team_id: str, pub user_id: str }
+@derive(std.Json)
+priv struct TeamSetActiveInput { pub team_id: str, pub org_id: Option<str> = .None }
+
+pub fn handle_team_create(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<TeamCreateInput>(req)?
+    require_org_admin(proof.user().id, input.org_id)?
+    let tid = auth.random_id("tm")?
+    let ts = auth.now_ms()
+    match try sql"INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES($tid, ${input.org_id}, ${input.name}, ${input.slug}, $ts)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    http.Response.json(201, TeamCreateOutput {
+        team: Team { id: tid, org_id: input.org_id, name: input.name, slug: input.slug, created_at_ms: ts },
+    })
+}
+
+pub fn handle_team_list(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let oid = extract_org_id(req)?
+    if get_member_roles(oid, proof.user().id)?.is_none() {
+        fail auth.Error.Forbidden
+    }
+    let rows_opt: Option<Vec<Team>> = try sql"SELECT id, org_id, name, slug, created_at_ms FROM auth_teams WHERE org_id = $oid ORDER BY created_at_ms ASC".query_as<Team>()
+    let .Some(teams) = rows_opt else { fail auth.Error.Internal }
+    http.Response.json(200, TeamListOutput { teams })
+}
+
+pub fn handle_team_add_member(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<TeamMemberInput>(req)?
+    require_org_admin(proof.user().id, input.org_id)?
+    let tm_opt: Option<Option<TeamOrgRow>> = try sql"SELECT org_id FROM auth_teams WHERE id = ${input.team_id}".query_opt<TeamOrgRow>()
+    let .Some(.Some(tm_row)) = tm_opt else { fail auth.Error.NotFound }
+    if tm_row.org_id != input.org_id {
+        fail auth.Error.Forbidden
+    }
+    if get_member_roles(input.org_id, input.user_id)?.is_none() {
+        fail auth.Error.Forbidden
+    }
+    let tmid = auth.random_id("tmm")?
+    let ts = auth.now_ms()
+    match try sql"INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES($tmid, ${input.team_id}, ${input.org_id}, ${input.user_id}, $ts)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => {},
+        .Err(_) => fail auth.Error.Internal,
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+pub fn handle_team_remove_member(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<TeamMemberInput>(req)?
+    require_org_admin(proof.user().id, input.org_id)?
+    if (try sql"DELETE FROM auth_team_members WHERE team_id = ${input.team_id} AND org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+pub fn handle_team_set_active(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<TeamSetActiveInput>(req)?
+    let uid = proof.user().id
+    let ses = proof.session()
+    let tmem_opt: Option<Option<TeamOrgRow>> = try sql"SELECT org_id FROM auth_team_members WHERE team_id = ${input.team_id} AND user_id = $uid".query_opt<TeamOrgRow>()
+    let .Some(.Some(tmem)) = tmem_opt else { fail auth.Error.Forbidden }
+    let ts = auth.now_ms()
+    if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.Some(input.team_id)}, org_active_id = ${Option<str>.Some(tmem.org_id)}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+@derive(std.Json)
+priv struct RoleUpsertInput { pub org_id: str, pub name: str, pub permissions: Vec<str> }
+@derive(std.Json)
+priv struct RoleUpsertOutput { pub role: RoleView }
+@derive(std.Json)
+priv struct RoleAssignInput { pub org_id: str, pub user_id: str, pub role: str }
+@derive(std.Json)
+priv struct RoleCheckInput { pub org_id: str, pub permission: str }
+@derive(Copy, std.Json)
+priv struct RoleCheckOutput { pub allowed: bool }
+
+pub fn handle_role_create(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<RoleUpsertInput>(req)?
+    require_org_admin(proof.user().id, input.org_id)?
+    let rid = auth.random_id("rol")?
+    let ts = auth.now_ms()
+    let pjson = std.json.encode(input.permissions)
+    match try sql"INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES($rid, ${input.org_id}, ${input.name}, $pjson, $ts)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    http.Response.json(201, RoleUpsertOutput {
+        role: RoleView { id: rid, org_id: input.org_id, name: input.name, permissions: input.permissions, created_at_ms: ts },
+    })
+}
+
+pub fn handle_role_update(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<RoleUpsertInput>(req)?
+    require_org_admin(proof.user().id, input.org_id)?
+    let pjson = std.json.encode(input.permissions)
+    let row_opt: Option<Option<OrgRoleRow>> = try sql"UPDATE auth_org_roles SET permissions_json = $pjson WHERE org_id = ${input.org_id} AND name = ${input.name} RETURNING id, org_id, name, permissions_json, created_at_ms".returning_opt<OrgRoleRow>()
+    let .Some(.Some(row)) = row_opt else { fail auth.Error.NotFound }
+    http.Response.json(200, RoleUpsertOutput {
+        role: RoleView { id: row.id, org_id: row.org_id, name: row.name, permissions: input.permissions, created_at_ms: row.created_at_ms },
+    })
+}
+
+pub fn handle_role_assign(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<RoleAssignInput>(req)?
+    require_org_admin(proof.user().id, input.org_id)?
+    let .Some(existing_roles) = get_member_roles(input.org_id, input.user_id)? else {
+        fail auth.Error.NotFound
+    }
+    let next_roles: Vec<str> = []
+    let already = false
+    for i in 0..existing_roles.len() {
+        if existing_roles[i] == input.role { already = true }
+        next_roles.push(existing_roles[i].clone())
+    }
+    if !already {
+        next_roles.push(input.role)
+    }
+    let rjson = std.json.encode(next_roles)
+    if (try sql"UPDATE auth_members SET roles_json = $rjson WHERE org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+pub fn handle_role_check(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let actor = auth.authenticate_request(req, true)?
+    let input = decode_body<RoleCheckInput>(req)?
+    let allowed = (try require_actor_org_permission(actor, input.org_id, input.permission)).is_ok()
+    http.Response.json(200, RoleCheckOutput { allowed })
+}

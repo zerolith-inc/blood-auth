@@ -1,0 +1,347 @@
+/// Official `two-factor` plugin: pure-Blood RFC 6238 HMAC-SHA1 TOTP (`±1` step skew + strict
+/// `last_totp_step` replay watermark), AES-256-GCM `enc:v1:` secret storage bound to user ID,
+/// 10 single-use SHA-256 hashed recovery codes, and `StepUp`-guarded disablement.
+namespace plugins
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn sha1_digest(data: [u8]) -> [u8; 20] {
+    let msg_len = data.len()
+    let bit_len = msg_len * 8
+    let pad_zeros = (56 + 64 - ((msg_len + 1) % 64)) % 64
+    let buf: Vec<u8> = Vec.with_capacity(msg_len + 1 + pad_zeros + 8)
+    for i in 0..msg_len {
+        buf.push(data[i])
+    }
+    buf.push(0x80u8)
+    for _i in 0..pad_zeros {
+        buf.push(0u8)
+    }
+    for bi in 0..8 {
+        let shift = ((7 - bi) * 8)
+        buf.push(((bit_len >> shift) & 0xff).to_u8())
+    }
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xefcdab89u32
+    let h2: u32 = 0x98badcfeu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xc3d2e1f0u32
+
+    let blocks = buf.len() / 64
+    for blk in 0..blocks {
+        let w: [u32; 80] = [0u32; 80]
+        let base = blk * 64
+        for j in 0..16 {
+            let off = base + j * 4
+            w[j] = (buf[off].to_u32() << 24u32)
+                | (buf[off + 1].to_u32() << 16u32)
+                | (buf[off + 2].to_u32() << 8u32)
+                | buf[off + 3].to_u32()
+        }
+        for j in 16..80 {
+            w[j] = rotl32(w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for j in 0..80 {
+            let f: u32 = if j < 20 {
+                (b & c) | ((b ^ 0xffff_ffffu32) & d)
+            } else if j < 40 {
+                b ^ c ^ d
+            } else if j < 60 {
+                (b & c) | (b & d) | (c & d)
+            } else {
+                b ^ c ^ d
+            }
+            let k: u32 = if j < 20 {
+                0x5a827999u32
+            } else if j < 40 {
+                0x6ed9eba1u32
+            } else if j < 60 {
+                0x8f1bbcdcu32
+            } else {
+                0xca62c1d6u32
+            }
+            let temp = rotl32(a, 5u32) + f + e + k + w[j]
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = temp
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+    }
+
+    let out: [u8; 20] = [0u8; 20]
+    let hs: [u32; 5] = [h0, h1, h2, h3, h4]
+    for idx in 0..5 {
+        let v = hs[idx]
+        out[idx * 4] = ((v >> 24u32) & 0xffu32).to_u8()
+        out[idx * 4 + 1] = ((v >> 16u32) & 0xffu32).to_u8()
+        out[idx * 4 + 2] = ((v >> 8u32) & 0xffu32).to_u8()
+        out[idx * 4 + 3] = (v & 0xffu32).to_u8()
+    }
+    out
+}
+
+priv fn hmac_sha1(key: [u8], msg: [u8]) -> [u8; 20] {
+    let kblock: [u8; 64] = [0u8; 64]
+    if key.len() > 64 {
+        let kd = sha1_digest(key)
+        for i in 0..20 { kblock[i] = kd[i] }
+    } else {
+        for i in 0..key.len() { kblock[i] = key[i] }
+    }
+    let inner: Vec<u8> = Vec.with_capacity(64 + msg.len())
+    for i in 0..64 { inner.push(kblock[i] ^ 0x36u8) }
+    for i in 0..msg.len() { inner.push(msg[i]) }
+    let inner_hash = sha1_digest(inner.view_of())
+
+    let outer: [u8; 84] = [0u8; 84]
+    for i in 0..64 { outer[i] = kblock[i] ^ 0x5cu8 }
+    for i in 0..20 { outer[64 + i] = inner_hash[i] }
+    let res = sha1_digest(outer)
+    std.mem.volatile_zero(mut kblock)
+    res
+}
+
+pub fn totp_code_for_step(secret_bytes: [u8], step: i64) -> str {
+    let counter = if step < 0 { 0u64 } else { step.to_u64() }
+    let msg: [u8; 8] = [0u8; 8]
+    for i in 0..8 {
+        let shift = (7 - i) * 8
+        msg[i] = ((counter >> shift) & 0xff).to_u8()
+    }
+    let mac = hmac_sha1(secret_bytes, msg)
+    let off = (mac[19] & 0x0fu8).to_u64()
+    let bin_code: u64 = ((mac[off].to_u64() & 0x7f) << 24)
+        | (mac[off + 1].to_u64() << 16)
+        | (mac[off + 2].to_u64() << 8)
+        | mac[off + 3].to_u64()
+    let digits = bin_code % 1_000_000
+    let s = "${digits}"
+    let pad = ""
+    if s.len() < 6 {
+        for _p in 0..(6 - s.len()) {
+            pad.push("0")
+        }
+    }
+    pad.push(s)
+    pad
+}
+
+/// Checks `code` across `[-1, 0, +1]` 30-second steps, requiring `matched_step > last_totp_step`.
+pub fn verify_totp_step(secret_b32: str, code: str, now_sec: i64, last_totp_step: i64) -> Option<i64> {
+    if code.len() != 6 {
+        return .None
+    }
+    let sec_opt: Option<Vec<u8>> = try std.enc.base32_decode_vec(std.bytes.of_str(secret_b32.trim()).view_of(), .StandardNoPad)
+    let .Some(secret_bytes) = sec_opt else { return .None }
+    let cur_step = now_sec / 30
+    let deltas: [i64; 3] = [-1, 0, 1]
+    let matched_step: Option<i64> = .None
+    for i in 0..3 {
+        let cand_step = cur_step + deltas[i]
+        let cand_code = totp_code_for_step(secret_bytes.view_of(), cand_step)
+        let eq = std.crypto.ct_eq(std.bytes.of_str(code).view_of(), std.bytes.of_str(cand_code).view_of())
+        if eq && cand_step > last_totp_step {
+            matched_step = .Some(cand_step)
+        }
+    }
+    matched_step
+}
+
+@derive(std.Json)
+priv struct TwoFactorSetupOutput {
+    pub secret: str,
+    pub otpauth_uri: str,
+    pub recovery_codes: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct TwoFactorEnableInput {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct VerifyTotpInput {
+    pub challenge_token: str,
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct VerifyRecoveryInput {
+    pub challenge_token: str,
+    pub recovery_code: str,
+}
+
+@derive(sql.Row)
+priv struct TwoFactorRow {
+    pub secret_enc: str,
+    pub last_totp_step: i64,
+    pub enabled_at_ms: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct RecoveryIdRow {
+    pub id: str,
+}
+
+pub fn handle_two_factor_setup(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let config = auth.Settings.get()
+    let user = proof.user()
+    let uid = user.id.clone()
+    let raw_secret = auth.random_bytes(20)?
+    let secret_b32 = std.enc.base32_str(raw_secret.view_of(), .StandardNoPad)
+    let aad = "blood-auth.totp.v1|$uid"
+    let secret_enc = auth.seal_field(config, aad, std.bytes.of_str(secret_b32).view_of())?
+
+    if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let none_i64: Option<i64> = .None
+    if (try sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES($uid, $secret_enc, ${0i64}, $none_i64)".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+
+    let codes: Vec<str> = []
+    for _idx in 0..10 {
+        let rb = auth.random_bytes(6)?
+        let hex_c = std.enc.hex_str(rb.view_of())
+        let code_str = "rec_${hex_c}"
+        let code_hash = auth.sha256_str_hex(code_str)
+        let rid = auth.random_id("rc")?
+        if (try sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES($rid, $uid, $code_hash, $none_i64)".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        codes.push(code_str)
+    }
+
+    let uri = "otpauth://totp/BloodAuth:${user.email}?secret=$secret_b32&issuer=BloodAuth&algorithm=SHA1&digits=6&period=30"
+    http.Response.json(200, TwoFactorSetupOutput {
+        secret: secret_b32,
+        otpauth_uri: uri,
+        recovery_codes: codes,
+    })
+}
+
+priv fn decrypt_user_totp_secret(config: auth.Config, user_id: str, secret_enc: str) -> str needs { crypto.Crypto } fails { auth.Error } {
+    let aad = "blood-auth.totp.v1|$user_id"
+    let plain = auth.open_field(config, aad, secret_enc)?
+    let s_opt: Option<str> = try std.text.from_utf8(plain)
+    match s_opt {
+        .Some(s) => s,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn handle_two_factor_enable(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<TwoFactorEnableInput>(req)?
+    let config = auth.Settings.get()
+    let user = proof.user()
+    let uid = user.id.clone()
+    let ses_id = proof.session().id
+    let tf_opt: Option<Option<TwoFactorRow>> = try sql"SELECT secret_enc, last_totp_step, enabled_at_ms FROM auth_two_factors WHERE user_id = $uid".query_opt<TwoFactorRow>()
+    let .Some(.Some(tf)) = tf_opt else { fail auth.Error.BadRequest }
+    let secret_b32 = decrypt_user_totp_secret(config, uid, tf.secret_enc)?
+    let ts = auth.now_ms()
+    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, tf.last_totp_step) else {
+        fail auth.Error.Unauthorized
+    }
+    if (try sql"UPDATE auth_two_factors SET last_totp_step = $step, enabled_at_ms = ${Option<i64>.Some(ts)} WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"UPDATE auth_users SET two_factor_enabled = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"UPDATE auth_sessions SET mfa_verified_at_ms = ${Option<i64>.Some(ts)}, updated_at_ms = $ts WHERE id = $ses_id".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+pub fn handle_two_factor_verify_totp(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<VerifyTotpInput>(req)?
+    let config = auth.Settings.get()
+    let ver = auth.peek_verification("two_factor_challenge", input.challenge_token)?
+    let .Some(uid) = ver.target_id else { fail auth.Error.Unauthorized }
+    let .Some(user) = find_user_by_id(uid)? else { fail auth.Error.Unauthorized }
+    let tf_opt: Option<Option<TwoFactorRow>> = try sql"SELECT secret_enc, last_totp_step, enabled_at_ms FROM auth_two_factors WHERE user_id = $uid".query_opt<TwoFactorRow>()
+    let .Some(.Some(tf)) = tf_opt else { fail auth.Error.Unauthorized }
+    let secret_b32 = decrypt_user_totp_secret(config, uid, tf.secret_enc)?
+    let ts = auth.now_ms()
+    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, tf.last_totp_step) else {
+        fail auth.Error.Unauthorized
+    }
+    let _consumed = auth.consume_verification("two_factor_challenge", input.challenge_token)?
+    let updated_opt: Option<i64> = try sql"UPDATE auth_two_factors SET last_totp_step = $step WHERE user_id = $uid AND last_totp_step < $step".exec()
+    if (updated_opt ?? 0) != 1 {
+        fail auth.Error.Unauthorized
+    }
+    issue_session_response(200, user, .Some(ts), .None)?
+}
+
+pub fn handle_two_factor_verify_recovery(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<VerifyRecoveryInput>(req)?
+    if input.recovery_code.is_empty() {
+        fail auth.Error.Unauthorized
+    }
+    let ver = auth.peek_verification("two_factor_challenge", input.challenge_token)?
+    let .Some(uid) = ver.target_id else { fail auth.Error.Unauthorized }
+    let .Some(user) = find_user_by_id(uid)? else { fail auth.Error.Unauthorized }
+    let ts = auth.now_ms()
+    let code_hash = auth.sha256_str_hex(input.recovery_code.trim())
+    let consumed_opt: Option<Option<RecoveryIdRow>> = try sql.tx_retry_write(8, { mut tx: sql.Tx =>
+        try tx.returning_opt<RecoveryIdRow>(
+            sql"UPDATE auth_recovery_codes SET used_at_ms = ${Option<i64>.Some(ts)} WHERE user_id = $uid AND code_hash = $code_hash AND used_at_ms IS NULL RETURNING id"
+        )
+    })
+    let .Some(.Some(_rc)) = consumed_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let _consumed = auth.consume_verification("two_factor_challenge", input.challenge_token)?
+    issue_session_response(200, user, .Some(ts), .None)?
+}
+
+pub fn handle_two_factor_disable(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let step_up = auth.require_step_up_db(req)?
+    let uid = step_up.user().id
+    let ts = auth.now_ms()
+    if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"UPDATE auth_users SET two_factor_enabled = ${false}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}

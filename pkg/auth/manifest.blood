@@ -1,0 +1,293 @@
+/// `AuthManifest` (`schema_version: 1`) representation, contract validation, and TypeScript 7
+/// client code generator (`pkg/auth`).
+namespace auth
+
+@derive(std.Json, Eq, Show)
+pub struct FieldSpec {
+    pub name: str,
+    pub r#type: str,
+    pub required: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EndpointSpec {
+    pub id: str,
+    pub r#namespace: str,
+    pub action: str,
+    pub method: str,
+    pub path: str,
+    pub request_fields: Vec<FieldSpec>,
+    pub response_fields: Vec<FieldSpec>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionExtFieldSpec {
+    pub r#type: str,
+    pub nullable: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OrgExtFields {
+    pub active_org_id: SessionExtFieldSpec,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OrgSessionExtSpec {
+    pub fields: OrgExtFields,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TeamExtFields {
+    pub active_team_id: SessionExtFieldSpec,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TeamSessionExtSpec {
+    pub fields: TeamExtFields,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionExtensionsManifest {
+    @std.Json(omit_empty)
+    pub organization: Option<OrgSessionExtSpec> = .None,
+    @std.Json(omit_empty)
+    pub team: Option<TeamSessionExtSpec> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Manifest {
+    pub schema_version: u32,
+    pub base_path: str,
+    pub plugins: Vec<str>,
+    pub session_extensions: SessionExtensionsManifest,
+    pub endpoints: Vec<EndpointSpec>,
+}
+
+pub fn req_field(name: str, field_type: str) -> FieldSpec {
+    FieldSpec { name: name.clone(), r#type: field_type.clone(), required: true }
+}
+
+pub fn opt_field(name: str, field_type: str) -> FieldSpec {
+    FieldSpec { name: name.clone(), r#type: field_type.clone(), required: false }
+}
+
+pub fn build_manifest(
+    base_path: str,
+    plugin_ids: Vec<str>,
+    endpoints: Vec<EndpointSpec>,
+) -> Manifest fails { Error } {
+    let seen_plugins: Set<str> = Set.new()
+    let has_org = false
+    let has_team = false
+    for i in 0..plugin_ids.len() {
+        let pid = plugin_ids[i].clone()
+        if seen_plugins.contains(pid) {
+            fail Error.Conflict
+        }
+        if pid == "organization" { has_org = true }
+        if pid == "team" { has_team = true }
+        let _ = seen_plugins.insert(move pid)
+    }
+    let seen_eps: Set<str> = Set.new()
+    for i in 0..endpoints.len() {
+        let eid = endpoints[i].id.clone()
+        if seen_eps.contains(eid) {
+            fail Error.Conflict
+        }
+        let _ = seen_eps.insert(move eid)
+    }
+    let org_ext: Option<OrgSessionExtSpec> = if has_org {
+        .Some(OrgSessionExtSpec {
+            fields: OrgExtFields {
+                active_org_id: SessionExtFieldSpec { r#type: "string", nullable: true },
+            },
+        })
+    } else {
+        .None
+    }
+    let team_ext: Option<TeamSessionExtSpec> = if has_team {
+        .Some(TeamSessionExtSpec {
+            fields: TeamExtFields {
+                active_team_id: SessionExtFieldSpec { r#type: "string", nullable: true },
+            },
+        })
+    } else {
+        .None
+    }
+    Manifest {
+        schema_version: 1,
+        base_path: base_path.clone(),
+        plugins: plugin_ids.clone(),
+        session_extensions: SessionExtensionsManifest {
+            organization: org_ext,
+            team: team_ext,
+        },
+        endpoints: endpoints.clone(),
+    }
+}
+
+priv fn ts_type_for(spec_type: str) -> str {
+    if spec_type == "string" { return "string" }
+    if spec_type == "number" { return "number" }
+    if spec_type == "boolean" { return "boolean" }
+    if spec_type == "string[]" { return "string[]" }
+    if spec_type == "User" { return "AuthUser" }
+    if spec_type == "Session" { return "AuthSession<GeneratedSessionExtensions>" }
+    if spec_type == "Organization" { return "AuthOrganization" }
+    if spec_type == "Organization[]" { return "AuthOrganization[]" }
+    if spec_type == "Team" { return "AuthTeam" }
+    if spec_type == "Team[]" { return "AuthTeam[]" }
+    if spec_type == "Member[]" { return "AuthMember[]" }
+    if spec_type == "Role" { return "AuthRole" }
+    if spec_type == "ApiKey" { return "AuthApiKeyMeta" }
+    if spec_type == "ApiKey[]" { return "AuthApiKeyMeta[]" }
+    if spec_type == "Passkey" { return "AuthPasskeyMeta" }
+    if spec_type == "Passkey[]" { return "AuthPasskeyMeta[]" }
+    if spec_type == "SsoProvider" { return "AuthSsoProviderMeta" }
+    "string"
+}
+
+priv fn plugin_namespace_for(plugin_id: str) -> str {
+    if plugin_id == "email-password" { return "emailPassword" }
+    if plugin_id == "magic-link" { return "magicLink" }
+    if plugin_id == "two-factor" { return "twoFactor" }
+    if plugin_id == "api-key" { return "apiKey" }
+    plugin_id.clone()
+}
+
+/// Renders a strictly typed, zero-`any` TypeScript 7 client module from `manifest`.
+pub fn generate_typescript_client(manifest: Manifest) -> str {
+    let out = "// Auto-generated by blood-auth generate-client. Do not edit.\n"
+    out.push("import {\n")
+    out.push("  AuthTransport,\n")
+    out.push("  type AuthClientOptions,\n")
+    out.push("  type AuthUser,\n")
+    out.push("  type AuthSession,\n")
+    out.push("  type AuthOrganization,\n")
+    out.push("  type AuthTeam,\n")
+    out.push("  type AuthMember,\n")
+    out.push("  type AuthRole,\n")
+    out.push("  type AuthApiKeyMeta,\n")
+    out.push("  type AuthPasskeyMeta,\n")
+    out.push("  type AuthSsoProviderMeta,\n")
+    out.push("} from \"@zerolith/blood-auth-client\";\n\n")
+
+    out.push("export interface GeneratedSessionExtensions {\n")
+    if manifest.session_extensions.organization is .Some(_) {
+        out.push("  readonly organization?: { readonly active_org_id: string | null };\n")
+    }
+    if manifest.session_extensions.team is .Some(_) {
+        out.push("  readonly team?: { readonly active_team_id: string | null };\n")
+    }
+    out.push("}\n\n")
+
+    out.push("export interface GeneratedAuthClient {\n")
+    out.push("  setBearerToken(token: string | null): void;\n")
+    out.push("  getBearerToken(): string | null;\n")
+    out.push("  getSession(options?: { readonly fresh?: boolean }): Promise<{ readonly user: AuthUser | null; readonly session: AuthSession<GeneratedSessionExtensions> | null }>;\n")
+    out.push("  signOut(): Promise<{ readonly ok: boolean }>;\n")
+
+    for pi in 0..manifest.plugins.len() {
+        let ns = plugin_namespace_for(manifest.plugins[pi])
+        out.push("  readonly ")
+        out.push(ns)
+        out.push(": {\n")
+        for ei in 0..manifest.endpoints.len() {
+            let ep = manifest.endpoints[ei].clone()
+            if ep.r#namespace == ns {
+                let has_req = false
+                let req_props: Vec<str> = []
+                for fi in 0..ep.request_fields.len() {
+                    let f = ep.request_fields[fi].clone()
+                    if f.required { has_req = true }
+                    let opt_mark = if f.required { "" } else { "?" }
+                    let f_ts = ts_type_for(f.r#type)
+                    req_props.push("readonly ${f.name}$opt_mark: $f_ts")
+                }
+                let resp_props: Vec<str> = []
+                for rfi in 0..ep.response_fields.len() {
+                    let rf = ep.response_fields[rfi].clone()
+                    let ropt = if rf.required { "" } else { "?" }
+                    let rf_ts = ts_type_for(rf.r#type)
+                    resp_props.push("readonly ${rf.name}$ropt: $rf_ts")
+                }
+                let param_sig = if ep.request_fields.is_empty() {
+                    "input?: Record<string, never>"
+                } else if has_req {
+                    let joined_req = std.text.join(req_props, "; ")
+                    "input: { $joined_req }"
+                } else {
+                    let joined_opt = std.text.join(req_props, "; ")
+                    "input?: { $joined_opt }"
+                }
+                let joined_resp = std.text.join(resp_props, "; ")
+                out.push("    ")
+                out.push(ep.action)
+                out.push("(")
+                out.push(param_sig)
+                out.push("): Promise<{ ")
+                out.push(joined_resp)
+                out.push(" }>;\n")
+            }
+        }
+        out.push("  };\n")
+    }
+    out.push("}\n\n")
+
+    out.push("export function createAuthClient(options: AuthClientOptions): GeneratedAuthClient {\n")
+    out.push("  const transport = new AuthTransport(options);\n")
+    out.push("  return {\n")
+    out.push("    setBearerToken(token: string | null): void { transport.setBearerToken(token); },\n")
+    out.push("    getBearerToken(): string | null { return transport.getBearerToken(); },\n")
+    out.push("    getSession(opts?: { readonly fresh?: boolean }) {\n")
+    out.push("      return transport.request(\"GET\", opts?.fresh ? \"/session?fresh=1\" : \"/session\");\n")
+    out.push("    },\n")
+    out.push("    signOut() {\n")
+    out.push("      return transport.request(\"POST\", \"/sign-out\", {});\n")
+    out.push("    },\n")
+    for pi in 0..manifest.plugins.len() {
+        let ns = plugin_namespace_for(manifest.plugins[pi])
+        out.push("    ")
+        out.push(ns)
+        out.push(": {\n")
+        for ei in 0..manifest.endpoints.len() {
+            let ep = manifest.endpoints[ei].clone()
+            if ep.r#namespace == ns {
+                out.push("      ")
+                out.push(ep.action)
+                if ep.request_fields.is_empty() {
+                    out.push("(_input?: Record<string, never>) {\n")
+                    out.push("        return transport.request(\"")
+                    out.push(ep.method)
+                    out.push("\", \"")
+                    out.push(ep.path)
+                    if ep.method == "GET" {
+                        out.push("\");\n")
+                    } else {
+                        out.push("\", {});\n")
+                    }
+                    out.push("      },\n")
+                } else {
+                    let has_req = false
+                    for fi in 0..ep.request_fields.len() {
+                        if ep.request_fields[fi].required { has_req = true }
+                    }
+                    let opt_param = if has_req { "input" } else { "input = {}" }
+                    out.push("(")
+                    out.push(opt_param)
+                    out.push(") {\n")
+                    out.push("        return transport.request(\"")
+                    out.push(ep.method)
+                    out.push("\", \"")
+                    out.push(ep.path)
+                    out.push("\", input);\n")
+                    out.push("      },\n")
+                }
+            }
+        }
+        out.push("    },\n")
+    }
+    out.push("  };\n")
+    out.push("}\n")
+    out
+}

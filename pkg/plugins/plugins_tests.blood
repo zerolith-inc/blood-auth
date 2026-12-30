@@ -1,0 +1,24 @@
+namespace plugins
+
+test "totp rfc6238 watermark, wire api-key splitting with underscores, and exclusive c14n" {
+    // RFC 6238 SHA-1 vector ("12345678901234567890" at step 1 -> 287082)
+    let rfc_code = totp_code_for_step(b"12345678901234567890", 1)
+    assert rfc_code == "287082"
+
+    let secret = "JBSWY3DPEHPK3PXP"
+    let raw_sec = std.enc.base32_decode_vec(std.bytes.of_str(secret).view_of(), .StandardNoPad)?
+    let step = 1_700_000_010i64 / 30i64
+    let code = totp_code_for_step(raw_sec.view_of(), step)
+    assert verify_totp_step(secret, code, 1_700_000_010, 0) == .Some(step)
+    assert verify_totp_step(secret, code, 1_700_000_015, step).is_none()
+
+    // Base64url secret containing underscores
+    let split = split_wire_api_key("zrl_", "zrl_ak_0123456789abcdef01234567_ab_cd_ef-99")
+    assert split == .Some(("ak_0123456789abcdef01234567", "ab_cd_ef-99"))
+
+    // Exclusive XML C14N expands self-closing tags and emits visibly utilized ancestor namespaces
+    let xml_doc = "<r:Root xmlns:r=\"urn:r\" xmlns:unused=\"urn:u\"><c:Child xmlns:c=\"urn:c\" b=\"2\" a=\"1\"/></r:Root>"
+    let tree = parse_saml_xml(xml_doc)?
+    let child_c14n = render_exc_c14n(tree, 1, .None)
+    assert child_c14n == "<c:Child xmlns:c=\"urn:c\" a=\"1\" b=\"2\"></c:Child>"
+}

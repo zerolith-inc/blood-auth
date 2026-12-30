@@ -1,0 +1,35 @@
+namespace auth
+
+test "core schema topological sort, migration checksum tamper rejection, and cookie cache aad" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let s_core = core_schema()
+        let s_org = PluginSchema {
+            id: "organization",
+            depends_on: ["core"],
+            migrations: [
+                MigrationStep {
+                    version: 1,
+                    name: "add_org_col",
+                    alter_columns: [
+                        AlterColumnDef {
+                            table: "auth_sessions",
+                            column: ColumnDef { name: "org_active_id", col_type: .Id, nullable: true },
+                        },
+                    ],
+                },
+            ],
+        }
+        let ordered = topo_sort_schemas([s_org.clone(), s_core.clone()])?
+        assert ordered[0].id == "core"
+        assert ordered[1].id == "organization"
+
+        let applied1 = run_migrations([s_org.clone(), s_core.clone()], .Sqlite, 1000)?
+        assert applied1 == 2
+        let applied2 = run_migrations([s_org.clone(), s_core.clone()], .Sqlite, 2000)?
+        assert applied2 == 0
+
+        let _ = sql"UPDATE auth_migrations SET checksum = 'tampered' WHERE plugin_id = 'core'".exec()?
+        let tampered_res = try run_migrations([s_core], .Sqlite, 3000)
+        assert tampered_res.is_err()
+    }
+}

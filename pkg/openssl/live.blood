@@ -1,0 +1,246 @@
+/// OpenSSL 3.2+ (`libcrypto`) layer implementing both `crypto.Crypto` (with native `ARGON2ID`)
+/// and `auth.openssl.Asymmetric` (`ES256`, `RS256`, `PS256`) on Linux and macOS.
+namespace auth.openssl
+
+priv const OPENSSL_INT_MAX: u64 = 2_147_483_647
+
+priv fn open_ctx() -> std.sync.Atomic<u64> needs { Sys } {
+    let raw: u64 = match Sys.ctx_new() {
+        .Some(h) => h.raw,
+        .None => 0,
+    }
+    std.sync.Atomic.new<u64>(raw)
+}
+
+priv fn close_ctx(move ctx: std.sync.Atomic<u64>) needs { Sys } {
+    let raw = std.sync.Atomic.into_inner<u64>(move ctx)
+    if raw != 0 {
+        Sys.ctx_free(Context { raw })
+    }
+}
+
+@inline
+priv fn load_ctx(ctx: std.sync.Atomic<u64>) -> Option<Context> {
+    let raw = ctx.load(.Relaxed)
+    if raw == 0 { .None } else { .Some(Context { raw }) }
+}
+
+@inline
+priv fn require_ctx(ctx: std.sync.Atomic<u64>) -> Context fails { crypto.Error } {
+    match load_ctx(ctx) {
+        .Some(h) => h,
+        .None => fail crypto.Error.Backend,
+    }
+}
+
+priv fn run_hmac(
+    ctx: std.sync.Atomic<u64>,
+    alg: u32,
+    key: [u8],
+    data: [u8],
+    mut out: [u8],
+) needs { Sys } fails { crypto.Error } {
+    if key.len() > OPENSSL_INT_MAX {
+        fail crypto.Error.InputTooLong
+    }
+    let h = require_ctx(ctx)?
+    if Sys.hmac(h, alg, key, data, mut out) != STATUS_OK {
+        std.mem.volatile_zero(mut out)
+        fail crypto.Error.Backend
+    }
+}
+
+@inline
+priv fn check_aes_key(key: [u8]) fails { crypto.Error } {
+    let n = key.len()
+    if n != std.crypto.AES128_KEY_LEN && n != std.crypto.AES256_KEY_LEN {
+        fail crypto.Error.InvalidKeyLength
+    }
+}
+
+priv fn write_gcm_buf(
+    mut out: Vec<u8>,
+    add: u64,
+    is_open: bool,
+    op: (mut [u8]) -> i32,
+) needs { Sys } fails { crypto.Error } {
+    if add == 0 {
+        let empty: [u8; 0] = []
+        let rc = op(mut empty)
+        if rc != STATUS_OK {
+            fail if is_open && rc == STATUS_AUTH_FAILED { crypto.Error.AuthFailed } else { crypto.Error.Backend }
+        }
+        return
+    }
+    let tmp = std.Vec.zeroed_u8(add)
+    let rc = {
+        let dst: [u8] = Vec.slice_mut<u8>(mut tmp, 0, add)
+        op(mut dst)
+    }
+    if rc != STATUS_OK {
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+        fail if is_open && rc == STATUS_AUTH_FAILED { crypto.Error.AuthFailed } else { crypto.Error.Backend }
+    }
+    std.Vec.push_bytes(mut out, tmp.view_of())
+    std.crypto.Wipe.wipe_in_place(mut tmp)
+}
+
+/// Unified OpenSSL 3.2+ layer providing `crypto.Crypto` and `auth.openssl.Asymmetric`.
+pub layer Live: crypto.Crypto, Asymmetric needs { Sys } {
+    let ctx: std.sync.Atomic<u64> = open_ctx()
+    defer close_ctx(move ctx)
+
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { crypto.Error } {
+        let out: [u8; 32] = [0u8; 32]
+        run_hmac(ctx, HMAC_SHA256, key, data, mut out)?
+        out
+    }
+
+    fn hmac_sha384(key: [u8], data: [u8]) -> [u8; 48] fails { crypto.Error } {
+        let out: [u8; 48] = [0u8; 48]
+        run_hmac(ctx, HMAC_SHA384, key, data, mut out)?
+        out
+    }
+
+    fn hmac_sha512(key: [u8], data: [u8]) -> [u8; 64] fails { crypto.Error } {
+        let out: [u8; 64] = [0u8; 64]
+        run_hmac(ctx, HMAC_SHA512, key, data, mut out)?
+        out
+    }
+
+    fn pbkdf2_sha256_into(
+        password: [u8],
+        salt: [u8],
+        iterations: u32,
+        mut out: [u8],
+    ) fails { crypto.Error } {
+        if iterations == 0 {
+            fail crypto.Error.InvalidParams
+        }
+        if out.len() == 0 || out.len() > OPENSSL_INT_MAX {
+            fail crypto.Error.InvalidOutputLength
+        }
+        if password.len() > OPENSSL_INT_MAX || salt.len() > OPENSSL_INT_MAX {
+            fail crypto.Error.InputTooLong
+        }
+        let h = require_ctx(ctx)?
+        if Sys.pbkdf2_sha256(h, password, salt, iterations, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+    }
+
+    fn argon2_hash_into(
+        password: [u8],
+        salt: [u8],
+        params: crypto.argon2.Params,
+        mut out: [u8],
+    ) fails { crypto.Error } {
+        if !(params.variant is .Argon2id) {
+            fail crypto.Error.Unsupported
+        }
+        if salt.len() < 8 || params.iterations == 0 || params.parallelism == 0 || params.parallelism > 16_777_215 {
+            fail crypto.Error.InvalidParams
+        }
+        if params.mem_kib.to_u64() < 8 * params.parallelism.to_u64() {
+            fail crypto.Error.InvalidParams
+        }
+        if out.len() < 4 || out.len() > OPENSSL_INT_MAX {
+            fail crypto.Error.InvalidOutputLength
+        }
+        if password.len() > OPENSSL_INT_MAX || salt.len() > OPENSSL_INT_MAX {
+            fail crypto.Error.InputTooLong
+        }
+        let h = require_ctx(ctx)?
+        if Sys.argon2id(h, password, salt, params.mem_kib, params.iterations, params.parallelism, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+    }
+
+    fn ed25519_public_key(seed: [u8]) -> [u8; 32] fails { crypto.Error } {
+        if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let h = require_ctx(ctx)?
+        let out: [u8; 32] = [0u8; 32]
+        if Sys.ed25519_public_key(h, seed, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+        out
+    }
+
+    fn ed25519_sign(seed: [u8], message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+        let h = require_ctx(ctx)?
+        let out: [u8; 64] = [0u8; 64]
+        if Sys.ed25519_sign(h, seed, message, mut out) != STATUS_OK {
+            std.mem.volatile_zero(mut out)
+            fail crypto.Error.Backend
+        }
+        out
+    }
+
+    fn ed25519_verify(public_key: [u8; 32], message: [u8], signature: [u8; 64]) -> bool {
+        let .Some(h) = load_ctx(ctx) else { return false }
+        Sys.ed25519_verify(h, public_key, message, signature) == 1
+    }
+
+    fn aes_gcm_seal_into(
+        key: [u8],
+        nonce: [u8; 12],
+        aad: [u8],
+        plain: [u8],
+        mut out: Vec<u8>,
+    ) fails { crypto.Error } {
+        check_aes_key(key)?
+        if aad.len() > OPENSSL_INT_MAX || plain.len() > OPENSSL_INT_MAX {
+            fail crypto.Error.InputTooLong
+        }
+        let add = plain.len() + std.crypto.AEAD_TAG_LEN
+        let h = require_ctx(ctx)?
+        write_gcm_buf(mut out, add, false, { mut dst: [u8] =>
+            Sys.aes_gcm_seal(h, key, nonce, aad, plain, mut dst)
+        })?
+    }
+
+    fn aes_gcm_open_into(
+        key: [u8],
+        nonce: [u8; 12],
+        aad: [u8],
+        sealed: [u8],
+        mut out: Vec<u8>,
+    ) fails { crypto.Error } {
+        check_aes_key(key)?
+        if aad.len() > OPENSSL_INT_MAX {
+            fail crypto.Error.InputTooLong
+        }
+        if sealed.len() < std.crypto.AEAD_TAG_LEN {
+            fail crypto.Error.AuthFailed
+        }
+        let ct_len = sealed.len() - std.crypto.AEAD_TAG_LEN
+        if ct_len > OPENSSL_INT_MAX {
+            fail crypto.Error.InputTooLong
+        }
+        let h = require_ctx(ctx)?
+        let ct = sealed[0..ct_len]
+        let tag = sealed[ct_len..sealed.len()]
+        write_gcm_buf(mut out, ct_len, true, { mut dst: [u8] =>
+            Sys.aes_gcm_open(h, key, nonce, aad, ct, tag, mut dst)
+        })?
+    }
+
+    fn verify_es256(pub_key: [u8], msg: [u8], sig: [u8]) -> bool {
+        let .Some(h) = load_ctx(ctx) else { return false }
+        Sys.es256_verify(h, pub_key, msg, sig) == 1
+    }
+
+    fn verify_rs256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool {
+        let .Some(h) = load_ctx(ctx) else { return false }
+        Sys.rs256_verify(h, n, e, msg, sig) == 1
+    }
+
+    fn verify_ps256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool {
+        let .Some(h) = load_ctx(ctx) else { return false }
+        Sys.ps256_verify(h, n, e, msg, sig) == 1
+    }
+}

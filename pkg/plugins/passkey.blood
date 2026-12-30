@@ -1,0 +1,364 @@
+/// Official `passkey` (WebAuthn) plugin using `pkg/cbor` (`cbor.Doc`) for attestation & COSE key
+/// decoding, single-use hashed challenges, ceremony/origin/rpIdHash/UP checks, cryptographic
+/// signature verification (`ES256`, `EdDSA`, `RS256`), and monotonic `sign_count` clone rejection.
+namespace plugins
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct PasskeyView {
+    pub id: str,
+    pub name: str,
+    pub credential_id: str,
+    pub sign_count: i64,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct StoredPasskeyRow {
+    pub id: str,
+    pub user_id: str,
+    pub credential_id: str,
+    pub public_key_cose: Vec<u8>,
+    pub alg: i64,
+    pub sign_count: i64,
+}
+
+@derive(std.Json)
+priv struct RegOptionsInput {
+    pub name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct CeremonyOptionsOutput {
+    pub challenge: str,
+    pub rp_id: str,
+}
+
+@derive(std.Json)
+priv struct RegVerifyInput {
+    pub credential_id: str,
+    pub client_data_json_b64: str,
+    pub attestation_object_b64: str,
+    pub name: Option<str> = .None,
+    pub transports: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+priv struct RegVerifyOutput {
+    pub passkey: PasskeyView,
+}
+
+@derive(std.Json)
+priv struct AuthVerifyInput {
+    pub credential_id: str,
+    pub client_data_json_b64: str,
+    pub authenticator_data_b64: str,
+    pub signature_b64: str,
+}
+
+@derive(std.Json)
+priv struct PasskeyListOutput {
+    pub passkeys: Vec<PasskeyView>,
+}
+
+@derive(std.Json)
+priv struct PasskeyDeleteInput {
+    pub id: str,
+}
+
+@derive(std.Json)
+priv struct ClientDataJson {
+    pub r#type: str,
+    pub challenge: str,
+    pub origin: str,
+}
+
+priv fn decode_b64u(s: str) -> Vec<u8> fails { auth.Error } {
+    let opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), .UrlNoPad)
+    match opt {
+        .Some(v) => v,
+        .None => fail auth.Error.BadRequest,
+    }
+}
+
+priv fn parse_cbor_i64(doc: cbor.Doc, id: cbor.NodeId) -> Option<i64> {
+    doc.as_i64(id)
+}
+
+priv fn extract_cose_alg(cose_bytes: [u8]) -> i64 fails { auth.Error } {
+    let doc_opt: Option<cbor.Doc> = try cbor.Doc.parse(cose_bytes)
+    let .Some(doc) = doc_opt else { fail auth.Error.BadRequest }
+    let it = doc.map_iter(doc.root())
+    let found_alg: Option<i64> = .None
+    loop {
+        match it.next(doc) {
+            .Some((k_id, v_id)) => {
+                if parse_cbor_i64(doc, k_id) == .Some(3) {
+                    found_alg = parse_cbor_i64(doc, v_id)
+                }
+            },
+            .None => break,
+        }
+    }
+    let .Some(alg) = found_alg else { fail auth.Error.BadRequest }
+    if alg != -7 && alg != -8 && alg != -257 {
+        fail auth.Error.BadRequest
+    }
+    alg
+}
+
+priv fn verify_cose_signature(
+    cose_bytes: [u8],
+    alg: i64,
+    signed_msg: [u8],
+    sig: [u8],
+) -> bool needs { auth.AsymmetricVerifier, crypto.Crypto } {
+    let doc_opt: Option<cbor.Doc> = try cbor.Doc.parse(cose_bytes)
+    let .Some(doc) = doc_opt else { return false }
+    let k_neg1: Option<Vec<u8>> = .None
+    let k_neg2: Option<Vec<u8>> = .None
+    let k_neg3: Option<Vec<u8>> = .None
+    let it = doc.map_iter(doc.root())
+    loop {
+        match it.next(doc) {
+            .Some((k_id, v_id)) => {
+                let k_int = parse_cbor_i64(doc, k_id)
+                if k_int == .Some(-1) {
+                    if doc.as_bytes(v_id, cose_bytes) is .Some(bs) {
+                        let copy_v: Vec<u8> = []
+                        std.Vec.push_bytes(mut copy_v, bs)
+                        k_neg1 = .Some(copy_v)
+                    }
+                } else if k_int == .Some(-2) {
+                    if doc.as_bytes(v_id, cose_bytes) is .Some(bs) {
+                        let copy_v: Vec<u8> = []
+                        std.Vec.push_bytes(mut copy_v, bs)
+                        k_neg2 = .Some(copy_v)
+                    }
+                } else if k_int == .Some(-3) {
+                    if doc.as_bytes(v_id, cose_bytes) is .Some(bs) {
+                        let copy_v: Vec<u8> = []
+                        std.Vec.push_bytes(mut copy_v, bs)
+                        k_neg3 = .Some(copy_v)
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+
+    if alg == -7 {
+        let .Some(x) = k_neg2 else { return false }
+        let .Some(y) = k_neg3 else { return false }
+        if x.len() != 32 || y.len() != 32 { return false }
+        let sec1: [u8; 65] = [0u8; 65]
+        sec1[0] = 0x04u8
+        for i in 0..32 {
+            sec1[1 + i] = x[i]
+            sec1[33 + i] = y[i]
+        }
+        return auth.AsymmetricVerifier.verify_es256(sec1, signed_msg, sig)
+    }
+    if alg == -8 {
+        let .Some(pk) = k_neg2 else { return false }
+        if pk.len() != 32 || sig.len() != 64 { return false }
+        let pk32: [u8; 32] = [0u8; 32]
+        let sig64: [u8; 64] = [0u8; 64]
+        for i in 0..32 { pk32[i] = pk[i] }
+        for i in 0..64 { sig64[i] = sig[i] }
+        return crypto.Crypto.ed25519_verify(pk32, signed_msg, sig64)
+    }
+    if alg == -257 {
+        let .Some(n) = k_neg1 else { return false }
+        let .Some(e) = k_neg2 else { return false }
+        return auth.AsymmetricVerifier.verify_rs256(n.view_of(), e.view_of(), signed_msg, sig)
+    }
+    false
+}
+
+pub fn handle_passkey_register_options(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let _input = decode_body<RegOptionsInput>(req)?
+    let config = auth.Settings.get()
+    let uid = proof.user().id
+    let challenge = auth.issue_verification(uid.clone(), "passkey_reg_challenge", .Some(uid), .None, 300_000)?
+    http.Response.json(200, CeremonyOptionsOutput { challenge, rp_id: config.rp_id })
+}
+
+pub fn handle_passkey_register_verify(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let input = decode_body<RegVerifyInput>(req)?
+    let config = auth.Settings.get()
+    let uid = proof.user().id
+
+    let raw_cd = decode_b64u(input.client_data_json_b64)?
+    let cd_str_opt: Option<str> = try std.text.from_utf8(raw_cd)
+    let .Some(cd_str) = cd_str_opt else { fail auth.Error.BadRequest }
+    let cd_opt: Option<ClientDataJson> = try std.json.decode<ClientDataJson>(cd_str)
+    let .Some(cd) = cd_opt else { fail auth.Error.BadRequest }
+
+    if cd.r#type != "webauthn.create" || cd.origin != config.rp_origin {
+        fail auth.Error.Forbidden
+    }
+    let ver = auth.consume_verification("passkey_reg_challenge", cd.challenge)?
+    if ver.target_id != .Some(uid.clone()) {
+        fail auth.Error.Forbidden
+    }
+
+    let att_bytes = decode_b64u(input.attestation_object_b64)?
+    let att_doc_opt: Option<cbor.Doc> = try cbor.Doc.parse(att_bytes.view_of())
+    let .Some(att_doc) = att_doc_opt else { fail auth.Error.BadRequest }
+    let .Some(ad_node) = att_doc.get_text(att_doc.root(), att_bytes.view_of(), "authData") else {
+        fail auth.Error.BadRequest
+    }
+    let auth_data: Vec<u8> = []
+    if att_doc.as_bytes(ad_node, att_bytes.view_of()) is .Some(ad_slice) {
+        std.Vec.push_bytes(mut auth_data, ad_slice)
+    }
+    if auth_data.len() < 56 {
+        fail auth.Error.BadRequest
+    }
+
+    let expected_rp_hash = std.crypto.sha256(std.bytes.of_str(config.rp_id).view_of())
+    if !std.crypto.ct_eq(auth_data.view_of()[0..32], expected_rp_hash) {
+        fail auth.Error.Forbidden
+    }
+    let flags = auth_data[32]
+    if (flags & 0x01u8) == 0u8 || (flags & 0x40u8) == 0u8 {
+        fail auth.Error.Forbidden
+    }
+    let sign_count: i64 = ((auth_data[33].to_u64() << 24)
+        | (auth_data[34].to_u64() << 16)
+        | (auth_data[35].to_u64() << 8)
+        | auth_data[36].to_u64()).to_i64()
+    let backed_up = (flags & 0x10u8) != 0u8
+    let cred_len = ((auth_data[53].to_u64() << 8) | auth_data[54].to_u64())
+    if 55 + cred_len >= auth_data.len() {
+        fail auth.Error.BadRequest
+    }
+    let cred_bytes = auth_data.view_of()[55..(55 + cred_len)]
+    let encoded_cred_id = std.enc.base64_str(cred_bytes, .UrlNoPad)
+    if encoded_cred_id != input.credential_id {
+        fail auth.Error.BadRequest
+    }
+    let cose_slice = auth_data.view_of()[(55 + cred_len)..auth_data.len()]
+    let alg = extract_cose_alg(cose_slice)?
+    let cose_vec: Vec<u8> = []
+    std.Vec.push_bytes(mut cose_vec, cose_slice)
+
+    let pk_id = auth.random_id("pk")?
+    let ts = auth.now_ms()
+    let pk_name = input.name ?? "Passkey"
+    let transports_json = std.json.encode(input.transports ?? [])
+    let none_i64: Option<i64> = .None
+    match try sql"INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms, last_used_at_ms) VALUES($pk_id, $uid, $pk_name, $encoded_cred_id, $cose_vec, $alg, $sign_count, $backed_up, $transports_json, $ts, $none_i64)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    http.Response.json(201, RegVerifyOutput {
+        passkey: PasskeyView {
+            id: pk_id,
+            name: pk_name,
+            credential_id: encoded_cred_id,
+            sign_count,
+            created_at_ms: ts,
+        },
+    })
+}
+
+pub fn handle_passkey_authenticate_options(
+    _req: http.Request,
+) -> http.Response needs { auth.Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let config = auth.Settings.get()
+    let challenge = auth.issue_verification("webauthn_get", "passkey_auth_challenge", .None, .None, 300_000)?
+    http.Response.json(200, CeremonyOptionsOutput { challenge, rp_id: config.rp_id })
+}
+
+pub fn handle_passkey_authenticate_verify(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<AuthVerifyInput>(req)?
+    let config = auth.Settings.get()
+
+    let raw_cd = decode_b64u(input.client_data_json_b64)?
+    let cd_str_opt: Option<str> = try std.text.from_utf8(raw_cd)
+    let .Some(cd_str) = cd_str_opt else { fail auth.Error.BadRequest }
+    let cd_opt: Option<ClientDataJson> = try std.json.decode<ClientDataJson>(cd_str)
+    let .Some(cd) = cd_opt else { fail auth.Error.BadRequest }
+
+    if cd.r#type != "webauthn.get" || cd.origin != config.rp_origin {
+        fail auth.Error.Forbidden
+    }
+    let _ver = auth.consume_verification("passkey_auth_challenge", cd.challenge)?
+
+    let auth_data = decode_b64u(input.authenticator_data_b64)?
+    let sig_bytes = decode_b64u(input.signature_b64)?
+    if auth_data.len() < 37 || sig_bytes.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let expected_rp_hash = std.crypto.sha256(std.bytes.of_str(config.rp_id).view_of())
+    if !std.crypto.ct_eq(auth_data.view_of()[0..32], expected_rp_hash) {
+        fail auth.Error.Forbidden
+    }
+    let flags = auth_data[32]
+    if (flags & 0x01u8) == 0u8 {
+        fail auth.Error.Forbidden
+    }
+    let uv = (flags & 0x04u8) != 0u8
+    let incoming_count: i64 = ((auth_data[33].to_u64() << 24)
+        | (auth_data[34].to_u64() << 16)
+        | (auth_data[35].to_u64() << 8)
+        | auth_data[36].to_u64()).to_i64()
+
+    let pk_opt: Option<Option<StoredPasskeyRow>> = try sql"SELECT id, user_id, credential_id, public_key_cose, alg, sign_count FROM auth_passkeys WHERE credential_id = ${input.credential_id}".query_opt<StoredPasskeyRow>()
+    let .Some(.Some(pk_row)) = pk_opt else {
+        fail auth.Error.Unauthorized
+    }
+
+    let cd_hash = std.crypto.sha256(raw_cd.view_of())
+    let signed_msg: Vec<u8> = Vec.with_capacity(auth_data.len() + 32)
+    std.Vec.push_bytes(mut signed_msg, auth_data.view_of())
+    std.Vec.push_bytes(mut signed_msg, cd_hash)
+
+    if !verify_cose_signature(pk_row.public_key_cose.view_of(), pk_row.alg, signed_msg.view_of(), sig_bytes.view_of()) {
+        fail auth.Error.Unauthorized
+    }
+    if incoming_count <= pk_row.sign_count {
+        fail auth.Error.Forbidden
+    }
+    let ts = auth.now_ms()
+    if (try sql"UPDATE auth_passkeys SET sign_count = $incoming_count, last_used_at_ms = ${Option<i64>.Some(ts)} WHERE id = ${pk_row.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let .Some(user) = find_user_by_id(pk_row.user_id)? else {
+        fail auth.Error.Unauthorized
+    }
+    let mfa_ts: Option<i64> = if uv { .Some(ts) } else { .None }
+    issue_session_response(200, user, mfa_ts, .None)?
+}
+
+pub fn handle_passkey_list(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.require_signed_in_db(req)?
+    let uid = proof.user().id
+    let rows_opt: Option<Vec<PasskeyView>> = try sql"SELECT id, name, credential_id, sign_count, created_at_ms FROM auth_passkeys WHERE user_id = $uid ORDER BY created_at_ms ASC".query_as<PasskeyView>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    http.Response.json(200, PasskeyListOutput { passkeys: rows })
+}
+
+pub fn handle_passkey_delete(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let step_up = auth.require_step_up_db(req)?
+    let input = decode_body<PasskeyDeleteInput>(req)?
+    let uid = step_up.user().id
+    if (try sql"DELETE FROM auth_passkeys WHERE id = ${input.id} AND user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}

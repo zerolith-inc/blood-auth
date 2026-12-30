@@ -1,0 +1,412 @@
+/// Session & single-use verification storage, `__Host-` Cookie formatting, Confused-Deputy header
+/// precedence (`X-API-Key` > `Authorization: Bearer` > `Cookie`), CSRF `Origin` validation, and
+/// live DB-verified `SignedInProof` / `StepUpProof` guards (`pkg/auth`).
+namespace auth
+
+@derive(sql.Row)
+priv struct BaseSessionJoinRow {
+    pub ses_id: str,
+    pub user_id: str,
+    pub token_hash: str,
+    pub expires_at_ms: i64,
+    pub mfa_verified_at_ms: Option<i64>,
+    pub ses_created_at_ms: i64,
+    pub ses_updated_at_ms: i64,
+    pub email: str,
+    pub email_normalized: str,
+    pub email_verified: bool,
+    pub name: str,
+    pub image: Option<str>,
+    pub usr_created_at_ms: i64,
+    pub usr_updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct OptStrRow {
+    pub val: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct VerificationRow {
+    pub id: str,
+    pub identifier: str,
+    pub kind: str,
+    pub target_id: Option<str>,
+    pub payload_json: Option<str>,
+    pub expires_at_ms: i64,
+}
+
+pub fn session_token_cookie_name(config: Config) -> str {
+    if config.allow_insecure_http { "auth.session_token" } else { "__Host-auth.session_token" }
+}
+
+pub fn session_data_cookie_name(config: Config) -> str {
+    if config.allow_insecure_http { "auth.session_data" } else { "__Host-auth.session_data" }
+}
+
+pub fn format_set_cookie(config: Config, name: str, value: str, max_age_sec: i64) -> str {
+    let attrs = if config.allow_insecure_http {
+        "HttpOnly; SameSite=Lax; Path=/; Max-Age=${max_age_sec}"
+    } else {
+        "HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${max_age_sec}"
+    }
+    "$name=$value; $attrs"
+}
+
+pub fn attach_session_cookies(
+    move resp: http.Response,
+    config: Config,
+    raw_token: str,
+    user: User,
+    sess_view: SessionView,
+    current_ms: i64,
+) -> http.Response needs { crypto.Crypto, std.sys.Random } {
+    let tok_name = session_token_cookie_name(config)
+    let data_name = session_data_cookie_name(config)
+    let sess_age_sec = if sess_view.expires_at_ms > current_ms {
+        (sess_view.expires_at_ms - current_ms) / 1000
+    } else {
+        0
+    }
+    let out = resp.with_added_header("Set-Cookie", format_set_cookie(config, tok_name, raw_token, sess_age_sec))
+    if seal_cookie_cache(config, data_name, raw_token, user, sess_view, current_ms) is .Some(sealed) {
+        let cache_age_sec = config.session_cookie_cache_ttl_ms / 1000
+        let eff_sec = if cache_age_sec < sess_age_sec { cache_age_sec } else { sess_age_sec }
+        out = out.with_added_header("Set-Cookie", format_set_cookie(config, data_name, sealed, eff_sec))
+    }
+    out
+}
+
+pub fn clear_session_cookies(move resp: http.Response, config: Config) -> http.Response {
+    let tok_name = session_token_cookie_name(config)
+    let data_name = session_data_cookie_name(config)
+    let r1 = resp.with_added_header("Set-Cookie", format_set_cookie(config, tok_name, "", 0))
+    r1.with_added_header("Set-Cookie", format_set_cookie(config, data_name, "", 0))
+}
+
+pub fn parse_cookie_value(cookie_hdr: str, want_name: str) -> Option<str> {
+    let parts = cookie_hdr.split(";")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if (try item.find("=")) is .Ok(pos) {
+            let k = item[0..pos].trim()
+            if k == want_name {
+                let v = item[pos + 1..item.len()].trim()
+                if !v.is_empty() {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn create_session(
+    user: User,
+    mfa_verified_at_ms: Option<i64>,
+    active_org_id: Option<str>,
+    ip_addr: Option<str> = .None,
+    ua: Option<str> = .None,
+) -> (str, SessionRecord, SessionView) needs { Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let config = Settings.get()
+    let feats = Settings.features()
+    let ts = now_ms()
+    let exp = ts + config.session_ttl_ms
+    let sid = random_id("ses")?
+    let raw_tok = random_token("ses_tok_")?
+    let tok_hash = sha256_str_hex(raw_tok)
+    let uid = user.id.clone()
+    if (try sql"INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, ip_address, user_agent, mfa_verified_at_ms, created_at_ms, updated_at_ms) VALUES($sid, $uid, $tok_hash, $exp, $ip_addr, $ua, $mfa_verified_at_ms, $ts, $ts)".exec()).is_err() {
+        fail Error.Internal
+    }
+    if feats.org && active_org_id is .Some(oid) {
+        if (try sql"UPDATE auth_sessions SET org_active_id = $oid WHERE id = $sid".exec()).is_err() {
+            fail Error.Internal
+        }
+    }
+    let rec = SessionRecord {
+        id: sid,
+        user_id: uid,
+        token_hash: tok_hash,
+        expires_at_ms: exp,
+        mfa_verified_at_ms,
+        org_active_id: if feats.org { active_org_id.clone() } else { .None },
+        team_active_id: .None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    }
+    let view = session_to_view(rec, feats)
+    (raw_tok, rec, view)
+}
+
+pub fn lookup_session_db(
+    raw_token: str,
+    current_ms: i64,
+) -> Option<(User, SessionRecord)> needs { Settings, sql.Db } fails { Error } {
+    if raw_token.is_empty() {
+        return .None
+    }
+    let feats = Settings.features()
+    let tok_hash = sha256_str_hex(raw_token)
+    let .Ok(found) = (try sql"SELECT s.id AS ses_id, s.user_id AS user_id, s.token_hash AS token_hash, s.expires_at_ms AS expires_at_ms, s.mfa_verified_at_ms AS mfa_verified_at_ms, s.created_at_ms AS ses_created_at_ms, s.updated_at_ms AS ses_updated_at_ms, u.email AS email, u.email_normalized AS email_normalized, u.email_verified AS email_verified, u.name AS name, u.image AS image, u.created_at_ms AS usr_created_at_ms, u.updated_at_ms AS usr_updated_at_ms FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id WHERE s.token_hash = $tok_hash AND s.expires_at_ms > $current_ms".query_opt<BaseSessionJoinRow>()) else {
+        fail Error.Internal
+    }
+    let .Some(row) = found else { return .None }
+    let sid = row.ses_id.clone()
+    let org_active: Option<str> = if feats.org {
+        match try sql"SELECT org_active_id AS val FROM auth_sessions WHERE id = $sid".query_opt<OptStrRow>() {
+            .Ok(.Some(v)) => v.val,
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let team_active: Option<str> = if feats.team {
+        match try sql"SELECT team_active_id AS val FROM auth_sessions WHERE id = $sid".query_opt<OptStrRow>() {
+            .Ok(.Some(v)) => v.val,
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let user = User {
+        id: row.user_id.clone(),
+        email: row.email,
+        email_normalized: row.email_normalized,
+        email_verified: row.email_verified,
+        name: row.name,
+        image: row.image,
+        created_at_ms: row.usr_created_at_ms,
+        updated_at_ms: row.usr_updated_at_ms,
+    }
+    let ses = SessionRecord {
+        id: row.ses_id,
+        user_id: row.user_id,
+        token_hash: row.token_hash,
+        expires_at_ms: row.expires_at_ms,
+        mfa_verified_at_ms: row.mfa_verified_at_ms,
+        org_active_id: org_active,
+        team_active_id: team_active,
+        created_at_ms: row.ses_created_at_ms,
+        updated_at_ms: row.ses_updated_at_ms,
+    }
+    .Some((user, ses))
+}
+
+pub fn revoke_session_by_token(raw_token: str) needs { sql.Db } fails { Error } {
+    if raw_token.is_empty() {
+        return
+    }
+    let tok_hash = sha256_str_hex(raw_token)
+    if (try sql"DELETE FROM auth_sessions WHERE token_hash = $tok_hash".exec()).is_err() {
+        fail Error.Internal
+    }
+}
+
+pub fn revoke_all_user_sessions(user_id: str) needs { sql.Db } fails { Error } {
+    if (try sql"DELETE FROM auth_sessions WHERE user_id = $user_id".exec()).is_err() {
+        fail Error.Internal
+    }
+}
+
+/// Issues a single-use verification token, storing ONLY its SHA-256 hex digest in `auth_verifications`.
+pub fn issue_verification(
+    identifier: str,
+    kind: str,
+    target_id: Option<str>,
+    payload_json: Option<str>,
+    ttl_ms: i64,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ts = now_ms()
+    let exp = ts + ttl_ms
+    let vid = random_id("ver")?
+    let raw_tok = random_token("ver_tok_")?
+    let tok_hash = sha256_str_hex(raw_tok)
+    if (try sql"INSERT INTO auth_verifications(id, identifier, kind, target_id, token_hash, payload_json, expires_at_ms, consumed_at_ms, created_at_ms) VALUES($vid, $identifier, $kind, $target_id, $tok_hash, $payload_json, $exp, ${Option<i64>.None}, $ts)".exec()).is_err() {
+        fail Error.Internal
+    }
+    raw_tok
+}
+
+/// Reads an active, unconsumed verification token without consuming it (used to validate a 2FA code before burning the challenge).
+pub fn peek_verification(
+    kind: str,
+    raw_token: str,
+) -> VerificationRow needs { sql.Db, std.sys.Clock } fails { Error } {
+    if raw_token.is_empty() {
+        fail Error.Unauthorized
+    }
+    let ts = now_ms()
+    let tok_hash = sha256_str_hex(raw_token)
+    let row_opt: Option<Option<VerificationRow>> = try sql"SELECT id, identifier, kind, target_id, payload_json, expires_at_ms FROM auth_verifications WHERE token_hash = $tok_hash AND kind = $kind AND consumed_at_ms IS NULL AND expires_at_ms > $ts".query_opt<VerificationRow>()
+    match row_opt {
+        .Some(.Some(row)) => row,
+        _ => fail Error.Unauthorized,
+    }
+}
+
+/// Atomically consumes a single-use verification token (strictly 1 winner under concurrent HTTP races).
+pub fn consume_verification(
+    kind: str,
+    raw_token: str,
+) -> VerificationRow needs { sql.Db, std.sys.Clock } fails { Error } {
+    if raw_token.is_empty() {
+        fail Error.Unauthorized
+    }
+    let ts = now_ms()
+    let tok_hash = sha256_str_hex(raw_token)
+    let .Ok(row_opt) = (try sql.tx_retry_write(16, { mut tx: sql.Tx =>
+        try tx.returning_opt<VerificationRow>(
+            sql"UPDATE auth_verifications SET consumed_at_ms = $ts WHERE token_hash = $tok_hash AND kind = $kind AND consumed_at_ms IS NULL AND expires_at_ms > $ts RETURNING id, identifier, kind, target_id, payload_json, expires_at_ms"
+        )
+    })) else {
+        fail Error.Internal
+    }
+    match row_opt {
+        .Some(row) => row,
+        .None => fail Error.Unauthorized,
+    }
+}
+
+pub fn is_mutating_method(m: http.Method) -> bool {
+    match m {
+        .Post | .Put | .Patch | .Delete => true,
+        _ => false,
+    }
+}
+
+pub fn check_csrf_origin(config: Config, origin_opt: Option<str>) fails { Error } {
+    let .Some(origin) = origin_opt else {
+        fail Error.CsrfRejected
+    }
+    for i in 0..config.trusted_origins.len() {
+        if config.trusted_origins[i] == origin {
+            return
+        }
+    }
+    fail Error.CsrfRejected
+}
+
+pub fn query_has_fresh(req: http.Request) -> bool {
+    let .Ok(q) = (try std.bytes.to_str(req.query())) else {
+        return false
+    }
+    q == "fresh=1" || q.contains("&fresh=1") || q.starts_with("fresh=1&")
+}
+
+/// Confused-Deputy request authenticator (`X-API-Key` > `Authorization: Bearer` > `Cookie`, zero fallback).
+pub fn authenticate_request(
+    req: http.Request,
+    allow_cookie_cache: bool,
+) -> Actor needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
+    let config = Settings.get()
+    let ts = now_ms()
+
+    if req.header("X-API-Key") is .Some(raw_ak) {
+        return ApiKeyHook.authenticate(raw_ak, ts)?
+    }
+
+    if req.header("Authorization") is .Some(_) {
+        let .Some(raw_bearer) = req.bearer() else {
+            fail Error.Unauthorized
+        }
+        let .Some((user, ses)) = lookup_session_db(raw_bearer, ts)? else {
+            fail Error.Unauthorized
+        }
+        return .Session {
+            user,
+            session: ses,
+            raw_token: raw_bearer,
+            via_cookie: false,
+            from_cache: false,
+        }
+    }
+
+    let .Some(cookie_hdr) = req.header("Cookie") else {
+        return .Anonymous
+    }
+    let tok_name = session_token_cookie_name(config)
+    let .Some(raw_cookie_tok) = parse_cookie_value(cookie_hdr, tok_name) else {
+        return .Anonymous
+    }
+
+    if is_mutating_method(req.method()) {
+        check_csrf_origin(config, req.header("Origin"))?
+    }
+
+    let can_use_cache = allow_cookie_cache && !is_mutating_method(req.method()) && !query_has_fresh(req)
+    if can_use_cache {
+        let data_name = session_data_cookie_name(config)
+        if parse_cookie_value(cookie_hdr, data_name) is .Some(raw_cache) {
+            if open_cookie_cache(config, data_name, raw_cookie_tok, raw_cache, ts) is .Some(cached) {
+                let org_active: Option<str> = match cached.session.plugins.organization {
+                    .Some(o) => o.active_org_id,
+                    .None => .None,
+                }
+                let team_active: Option<str> = match cached.session.plugins.team {
+                    .Some(t) => t.active_team_id,
+                    .None => .None,
+                }
+                let rec = SessionRecord {
+                    id: cached.session.id,
+                    user_id: cached.session.user_id,
+                    token_hash: sha256_str_hex(raw_cookie_tok),
+                    expires_at_ms: cached.session.expires_at_ms,
+                    mfa_verified_at_ms: cached.session.mfa_verified_at_ms,
+                    org_active_id: org_active,
+                    team_active_id: team_active,
+                    created_at_ms: cached.cached_at_ms,
+                    updated_at_ms: cached.cached_at_ms,
+                }
+                return .Session {
+                    user: cached.user,
+                    session: rec,
+                    raw_token: raw_cookie_tok,
+                    via_cookie: true,
+                    from_cache: true,
+                }
+            }
+        }
+    }
+
+    let .Some((user, ses)) = lookup_session_db(raw_cookie_tok, ts)? else {
+        return .Anonymous
+    }
+    .Session {
+        user,
+        session: ses,
+        raw_token: raw_cookie_tok,
+        via_cookie: true,
+        from_cache: false,
+    }
+}
+
+/// Requires a DB-backed (non-cached) live user session and mints an unforgeable `SignedInProof`.
+pub fn require_signed_in_db(
+    req: http.Request,
+) -> SignedInProof needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
+    let actor = authenticate_request(req, false)?
+    match actor {
+        .Session { user, session, raw_token, via_cookie, .. } => {
+            mint_signed_in(user, session, raw_token, via_cookie)
+        },
+        _ => fail Error.Unauthorized,
+    }
+}
+
+/// Requires a DB-backed live session with recent MFA/Passkey verification within `step_up_max_age_ms`.
+pub fn require_step_up_db(
+    req: http.Request,
+) -> StepUpProof needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
+    let signed_in = require_signed_in_db(req)?
+    let config = Settings.get()
+    let ts = now_ms()
+    let ses = signed_in.session()
+    let .Some(mfa_ts) = ses.mfa_verified_at_ms else {
+        fail Error.Forbidden
+    }
+    if mfa_ts + config.step_up_max_age_ms < ts {
+        fail Error.Forbidden
+    }
+    mint_step_up(move signed_in, mfa_ts)
+}

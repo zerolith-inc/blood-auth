@@ -1,0 +1,369 @@
+/// Declarative Schema IR, Kahn topological plugin sorter, PostgreSQL 18 / SQLite DDL compiler,
+/// and per-plugin transactional migrator with SHA-256 checksum tamper detection (`pkg/auth`).
+namespace auth
+
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColType {
+    Id,
+    Text,
+    Int64,
+    Bool,
+    Bytes,
+}
+
+@derive(Eq, Show)
+pub struct FkRef {
+    pub table: str,
+    pub column: str,
+}
+
+@derive(Eq, Show)
+pub struct ColumnDef {
+    pub name: str,
+    pub col_type: ColType,
+    pub nullable: bool = false,
+    pub primary_key: bool = false,
+    pub unique: bool = false,
+    pub default_bool: Option<bool> = .None,
+    pub references: Option<FkRef> = .None,
+}
+
+@derive(Eq, Show)
+pub struct TableDef {
+    pub name: str,
+    pub columns: Vec<ColumnDef>,
+    pub primary_key_cols: Vec<str> = [],
+    pub uniques: Vec<Vec<str>> = [],
+}
+
+@derive(Eq, Show)
+pub struct AlterColumnDef {
+    pub table: str,
+    pub column: ColumnDef,
+}
+
+@derive(Eq, Show)
+pub struct MigrationStep {
+    pub version: i64,
+    pub name: str,
+    pub tables: Vec<TableDef> = [],
+    pub alter_columns: Vec<AlterColumnDef> = [],
+}
+
+@derive(Eq, Show)
+pub struct PluginSchema {
+    pub id: str,
+    pub depends_on: Vec<str> = [],
+    pub migrations: Vec<MigrationStep> = [],
+}
+
+pub fn col_sql_type(t: ColType, dialect: Dialect) -> str {
+    match dialect {
+        .Postgres => match t {
+            .Id => "TEXT",
+            .Text => "TEXT",
+            .Int64 => "BIGINT",
+            .Bool => "BOOLEAN",
+            .Bytes => "BYTEA",
+        },
+        .Sqlite => match t {
+            .Id => "TEXT",
+            .Text => "TEXT",
+            .Int64 => "INTEGER",
+            .Bool => "INTEGER",
+            .Bytes => "BLOB",
+        },
+    }
+}
+
+priv fn render_column_clause(c: ColumnDef, dialect: Dialect) -> str {
+    let out = c.name.clone()
+    out.push(" ")
+    out.push(col_sql_type(c.col_type, dialect))
+    if !c.nullable && !c.primary_key {
+        out.push(" NOT NULL")
+    }
+    if c.default_bool is .Some(b) {
+        out.push(" DEFAULT ")
+        match dialect {
+            .Postgres => out.push(if b { "TRUE" } else { "FALSE" }),
+            .Sqlite => out.push(if b { "1" } else { "0" }),
+        }
+    }
+    if c.primary_key {
+        out.push(" PRIMARY KEY")
+    }
+    if c.unique {
+        out.push(" UNIQUE")
+    }
+    if c.references is .Some(fk) {
+        out.push(" REFERENCES ")
+        out.push(fk.table)
+        out.push("(")
+        out.push(fk.column)
+        out.push(") ON DELETE CASCADE")
+    }
+    out
+}
+
+pub fn render_step_statements(step: MigrationStep, dialect: Dialect) -> Vec<str> {
+    let stmts: Vec<str> = []
+    for ti in 0..step.tables.len() {
+        let tbl = step.tables[ti].clone()
+        let parts: Vec<str> = []
+        for ci in 0..tbl.columns.len() {
+            parts.push(render_column_clause(tbl.columns[ci].clone(), dialect))
+        }
+        if tbl.primary_key_cols.len() > 0 {
+            let pk_clause = "PRIMARY KEY ("
+            pk_clause.push(std.text.join(tbl.primary_key_cols, ", "))
+            pk_clause.push(")")
+            parts.push(move pk_clause)
+        }
+        for ui in 0..tbl.uniques.len() {
+            let uq_clause = "UNIQUE ("
+            uq_clause.push(std.text.join(tbl.uniques[ui], ", "))
+            uq_clause.push(")")
+            parts.push(move uq_clause)
+        }
+        let create_stmt = "CREATE TABLE "
+        create_stmt.push(tbl.name)
+        create_stmt.push(" (")
+        create_stmt.push(std.text.join(parts, ", "))
+        create_stmt.push(")")
+        stmts.push(move create_stmt)
+    }
+    for ai in 0..step.alter_columns.len() {
+        let alt = step.alter_columns[ai].clone()
+        let alter_stmt = "ALTER TABLE "
+        alter_stmt.push(alt.table)
+        alter_stmt.push(" ADD COLUMN ")
+        alter_stmt.push(render_column_clause(alt.column, dialect))
+        stmts.push(move alter_stmt)
+    }
+    stmts
+}
+
+pub fn render_step_sql(step: MigrationStep, dialect: Dialect) -> str {
+    let stmts = render_step_statements(step, dialect)
+    let lines: Vec<str> = []
+    for i in 0..stmts.len() {
+        let line = stmts[i].clone()
+        line.push(";")
+        lines.push(move line)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Deterministic Kahn topological sort rejecting missing or cyclic plugin dependencies.
+pub fn topo_sort_schemas(schemas: Vec<PluginSchema>) -> Vec<PluginSchema> fails { Error } {
+    let n = schemas.len()
+    let ids: Set<str> = Set.new()
+    for i in 0..n {
+        let id = schemas[i].id.clone()
+        if ids.contains(id) {
+            fail Error.Conflict
+        }
+        let _ = ids.insert(move id)
+    }
+    for i in 0..n {
+        let deps = schemas[i].depends_on.view_of()
+        for di in 0..deps.len() {
+            if !ids.contains(deps[di]) {
+                fail Error.BadRequest
+            }
+        }
+    }
+    let placed: Set<str> = Set.new()
+    let ordered: Vec<PluginSchema> = []
+    while ordered.len() < n {
+        let best_idx: Option<u64> = .None
+        for i in 0..n {
+            let cand_id = schemas[i].id.clone()
+            if !placed.contains(cand_id) {
+                let deps = schemas[i].depends_on.view_of()
+                let ready = true
+                for di in 0..deps.len() {
+                    if !placed.contains(deps[di]) {
+                        ready = false
+                    }
+                }
+                if ready {
+                    if best_idx is .Some(prev) {
+                        if cand_id < schemas[prev].id {
+                            best_idx = .Some(i)
+                        }
+                    } else {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        let .Some(chosen) = best_idx else {
+            fail Error.Conflict
+        }
+        let _ = placed.insert(schemas[chosen].id.clone())
+        ordered.push(schemas[chosen].clone())
+    }
+    ordered
+}
+
+pub fn auth_migrations_ddl(dialect: Dialect, if_not_exists: bool) -> str {
+    let int_t = col_sql_type(.Int64, dialect)
+    let ine = if if_not_exists { "IF NOT EXISTS " } else { "" }
+    "CREATE TABLE ${ine}auth_migrations (plugin_id TEXT NOT NULL, version $int_t NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_ms $int_t NOT NULL, PRIMARY KEY (plugin_id, version))"
+}
+
+pub fn generate_sql(schemas: Vec<PluginSchema>, dialect: Dialect) -> str fails { Error } {
+    let ordered = topo_sort_schemas(schemas)?
+    let chunks: Vec<str> = []
+    let boot = auth_migrations_ddl(dialect, false)
+    boot.push(";")
+    chunks.push(boot)
+    for pi in 0..ordered.len() {
+        let p = ordered[pi].clone()
+        for mi in 0..p.migrations.len() {
+            let ddl = render_step_sql(p.migrations[mi].clone(), dialect)
+            if !ddl.is_empty() {
+                chunks.push(move ddl)
+            }
+        }
+    }
+    let joined = std.text.join(chunks, "\n")
+    joined.push("\n")
+    joined
+}
+
+@derive(sql.Row)
+priv struct ChecksumRow {
+    pub checksum: str,
+}
+
+/// Applies all pending plugin migrations in topological order, verifying SHA-256 checksums of applied steps.
+pub fn run_migrations(
+    schemas: Vec<PluginSchema>,
+    dialect: Dialect,
+    applied_at_ms: i64,
+) -> u64 needs { sql.Db } fails { Error } {
+    let ordered = topo_sort_schemas(schemas)?
+    sql.exec_script(auth_migrations_ddl(dialect, true)) catch { _ => fail Error.Internal }
+    let applied: u64 = 0
+    for pi in 0..ordered.len() {
+        let plugin = ordered[pi].clone()
+        let pid = plugin.id.clone()
+        for mi in 0..plugin.migrations.len() {
+            let step = plugin.migrations[mi].clone()
+            let stmts = render_step_statements(step, dialect)
+            if stmts.len() > 0 {
+                let canonical_sql = render_step_sql(step, dialect)
+                let checksum = sha256_str_hex(canonical_sql)
+                let ver = step.version
+                let existing = sql"SELECT checksum FROM auth_migrations WHERE plugin_id = $pid AND version = $ver".query_opt<ChecksumRow>() catch {
+                    _ => fail Error.Internal
+                }
+                if existing is .Some(row) {
+                    if row.checksum != checksum {
+                        fail Error.Conflict
+                    }
+                } else {
+                    let sname = step.name.clone()
+                    sql.tx_write({ mut tx: sql.Tx =>
+                        for si in 0..stmts.len() {
+                            let raw_stmt = stmts[si].clone()
+                            let _ = tx.exec(sql"${sql.unsafe_raw(raw_stmt)}")?
+                        }
+                        let _ = tx.exec(
+                            sql"INSERT INTO auth_migrations(plugin_id, version, name, checksum, applied_at_ms) VALUES($pid, $ver, $sname, $checksum, $applied_at_ms)"
+                        )?
+                        0i64
+                    }) catch { _ => fail Error.Internal }
+                    applied += 1
+                }
+            }
+        }
+    }
+    applied
+}
+
+pub fn fk_user() -> Option<FkRef> {
+    .Some(FkRef { table: "auth_users", column: "id" })
+}
+
+pub fn core_schema() -> PluginSchema {
+    PluginSchema {
+        id: "core",
+        depends_on: [],
+        migrations: [
+            MigrationStep {
+                version: 1,
+                name: "create_core_tables",
+                tables: [
+                    TableDef {
+                        name: "auth_users",
+                        columns: [
+                            ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            ColumnDef { name: "email", col_type: .Text },
+                            ColumnDef { name: "email_normalized", col_type: .Text, unique: true },
+                            ColumnDef { name: "email_verified", col_type: .Bool, default_bool: .Some(false) },
+                            ColumnDef { name: "name", col_type: .Text },
+                            ColumnDef { name: "image", col_type: .Text, nullable: true },
+                            ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                            ColumnDef { name: "updated_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                    TableDef {
+                        name: "auth_sessions",
+                        columns: [
+                            ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            ColumnDef { name: "user_id", col_type: .Id, references: fk_user() },
+                            ColumnDef { name: "token_hash", col_type: .Text, unique: true },
+                            ColumnDef { name: "expires_at_ms", col_type: .Int64 },
+                            ColumnDef { name: "ip_address", col_type: .Text, nullable: true },
+                            ColumnDef { name: "user_agent", col_type: .Text, nullable: true },
+                            ColumnDef { name: "mfa_verified_at_ms", col_type: .Int64, nullable: true },
+                            ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                            ColumnDef { name: "updated_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                    TableDef {
+                        name: "auth_accounts",
+                        columns: [
+                            ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            ColumnDef { name: "user_id", col_type: .Id, references: fk_user() },
+                            ColumnDef { name: "provider_id", col_type: .Text },
+                            ColumnDef { name: "account_id", col_type: .Text },
+                            ColumnDef { name: "password_hash", col_type: .Text, nullable: true },
+                            ColumnDef { name: "access_token_enc", col_type: .Text, nullable: true },
+                            ColumnDef { name: "refresh_token_enc", col_type: .Text, nullable: true },
+                            ColumnDef { name: "access_token_expires_at_ms", col_type: .Int64, nullable: true },
+                            ColumnDef { name: "scope", col_type: .Text, nullable: true },
+                            ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                            ColumnDef { name: "updated_at_ms", col_type: .Int64 },
+                        ],
+                        uniques: [["provider_id", "account_id"]],
+                    },
+                    TableDef {
+                        name: "auth_verifications",
+                        columns: [
+                            ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            ColumnDef { name: "identifier", col_type: .Text },
+                            ColumnDef { name: "kind", col_type: .Text },
+                            ColumnDef { name: "target_id", col_type: .Id, nullable: true },
+                            ColumnDef { name: "token_hash", col_type: .Text, unique: true },
+                            ColumnDef { name: "payload_json", col_type: .Text, nullable: true },
+                            ColumnDef { name: "expires_at_ms", col_type: .Int64 },
+                            ColumnDef { name: "consumed_at_ms", col_type: .Int64, nullable: true },
+                            ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
