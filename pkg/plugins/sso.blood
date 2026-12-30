@@ -96,6 +96,14 @@ priv struct SsoStoredOidcState {
     pub code_verifier: str,
     pub nonce: str,
     pub redirect_uri: str,
+    pub binding_hash: str,
+    pub token_endpoint: str,
+    pub jwks_uri: str,
+}
+
+@derive(sql.Row)
+priv struct SsoLinkedAccountRow {
+    pub id: str,
 }
 
 priv fn find_descendants(tree: XmlTree, start_id: u64, want_ns: str, want_local: str, mut acc: Vec<u64>) {
@@ -328,6 +336,43 @@ priv fn find_sso_provider_by_domain(domain: str) -> Option<SsoProviderRow> needs
     }
 }
 
+priv fn has_sso_account_link(user_id: str, sso_provider_key: str) -> bool needs { sql.Db } fails { auth.Error } {
+    let res: Option<Option<SsoLinkedAccountRow>> = try sql"SELECT id FROM auth_accounts WHERE user_id = $user_id AND provider_id = $sso_provider_key".query_opt<SsoLinkedAccountRow>()
+    match res {
+        .Some(.Some(_)) => true,
+        .Some(.None) => false,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+priv fn record_saml_sso_account(user_id: str, sso_provider_key: str, email_norm: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    if has_sso_account_link(user_id, sso_provider_key)? {
+        return
+    }
+    let aid = auth.random_id("acc")?
+    let ts = auth.now_ms()
+    let none_str: Option<str> = .None
+    let none_i64: Option<i64> = .None
+    match try sql"INSERT INTO auth_accounts(id, user_id, provider_id, account_id, password_hash, access_token_enc, refresh_token_enc, access_token_expires_at_ms, scope, created_at_ms, updated_at_ms) VALUES($aid, $user_id, $sso_provider_key, $email_norm, $none_str, $none_str, $none_str, $none_i64, $none_str, $ts, $ts)".exec() {
+        .Ok(_) | .Err(sql.Error.UniqueViolation) => {},
+        .Err(_) => fail auth.Error.Internal,
+    }
+}
+
+/// Prevents self-verified rogue SSO tenants from hijacking existing accounts outside `prov.org_id`
+/// that have never linked `"sso:<provider_id>"`.
+priv fn ensure_existing_user_affiliated_with_sso(
+    existing_user: auth.User,
+    org_id: str,
+    sso_provider_key: str,
+) needs { OrgService, sql.Db } fails { auth.Error } {
+    let linked = has_sso_account_link(existing_user.id, sso_provider_key)?
+    let in_org = OrgService.member_roles(org_id, existing_user.id)?.is_some()
+    if !linked && !in_org {
+        fail auth.Error.Forbidden
+    }
+}
+
 priv fn eval_sso_register(
     req: http.Request,
 ) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
@@ -339,6 +384,16 @@ priv fn eval_sso_register(
         fail auth.Error.BadRequest
     }
     let config = auth.Settings.get()
+    if input.saml_sso_url is .Some(surl) {
+        if !surl.is_empty() && !is_safe_idp_url(surl, config.allow_loopback_http_idp) {
+            fail auth.Error.BadRequest
+        }
+    }
+    if input.oidc_issuer is .Some(oiss) {
+        if !oiss.is_empty() && !is_safe_idp_url(oiss, config.allow_loopback_http_idp) {
+            fail auth.Error.BadRequest
+        }
+    }
     let pid = auth.random_id("sso")?
     let dom_tok = auth.random_token("sso_dom_")?
     let dom_tok_hash = auth.sha256_str_hex(dom_tok)
@@ -388,7 +443,7 @@ priv fn eval_sso_verify_domain(
 
 pub fn handle_sso_authorize(
     req: http.Request,
-) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<SsoAuthorizeInput>(req)?
     let dom = match input.domain {
         .Some(d) => auth.normalize_email(d),
@@ -409,6 +464,9 @@ pub fn handle_sso_authorize(
     let config = auth.Settings.get()
     if prov.kind == "saml" {
         let .Some(saml_url) = prov.saml_sso_url else { fail auth.Error.BadRequest }
+        if !is_safe_idp_url(saml_url, config.allow_loopback_http_idp) {
+            fail auth.Error.BadRequest
+        }
         let acs_url = prov.saml_sp_acs_url ?? "${config.base_url}/api/auth/sso/saml/acs"
         let full_saml_url = build_saml_authn_request_url(
             SamlAuthnRequestParams {
@@ -420,19 +478,25 @@ pub fn handle_sso_authorize(
         )?
         return http.Response.json(200, SsoAuthorizeOutput { authorization_url: full_saml_url, provider_id: prov.id })
     }
-    let issuer = prov.oidc_issuer ?? "https://idp.invalid"
+    let .Some(issuer) = prov.oidc_issuer else { fail auth.Error.BadRequest }
+    let endpoints = resolve_oidc_endpoints(issuer, config.allow_loopback_http_idp)?
     let client_id = prov.oidc_client_id ?? ""
     let verifier = auth.random_token("")?
     let code_challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier).view_of()), .UrlNoPad)
     let nonce = auth.random_token("")?
     let raw_state = auth.random_token("sso_oas_")?
     let state_hash = auth.sha256_str_hex(raw_state)
+    let binding_tok = auth.random_token("obind_")?
+    let binding_hash = auth.sha256_str_hex(binding_tok)
     let redir = "${config.base_url}/api/auth/sso/oidc/callback"
     let state_json = std.json.encode(SsoStoredOidcState {
         provider_id: prov.id.clone(),
         code_verifier: verifier,
         nonce: nonce.clone(),
         redirect_uri: redir.clone(),
+        binding_hash,
+        token_endpoint: endpoints.token_endpoint,
+        jwks_uri: endpoints.jwks_uri,
     })
     let enc_state = auth.seal_field(config, "blood-auth.sso-state.v1|$state_hash", std.bytes.of_str(state_json).view_of())?
     let ts = auth.now_ms()
@@ -441,16 +505,37 @@ pub fn handle_sso_authorize(
     if (try sql"INSERT INTO auth_verifications(id, identifier, kind, target_id, token_hash, payload_json, expires_at_ms, consumed_at_ms, created_at_ms) VALUES($vid, ${prov.id}, ${"sso_oauth_state"}, ${Option<str>.Some(prov.id.clone())}, $state_hash, ${Option<str>.Some(enc_state)}, $exp, ${Option<i64>.None}, $ts)".exec()).is_err() {
         fail auth.Error.Internal
     }
-    let url = "$issuer/authorize?response_type=code&client_id=${percent_encode_component(client_id)}&redirect_uri=${percent_encode_component(redir)}&scope=openid%20email%20profile&state=${percent_encode_component(raw_state)}&code_challenge=${percent_encode_component(code_challenge)}&code_challenge_method=S256&nonce=${percent_encode_component(nonce)}"
-    http.Response.json(200, SsoAuthorizeOutput { authorization_url: url, provider_id: prov.id })
+    let sep = if endpoints.authorization_endpoint.contains("?") { "&" } else { "?" }
+    let url = "${endpoints.authorization_endpoint}${sep}response_type=code&client_id=${percent_encode_component(client_id)}&redirect_uri=${percent_encode_component(redir)}&scope=openid%20email%20profile&state=${percent_encode_component(raw_state)}&code_challenge=${percent_encode_component(code_challenge)}&code_challenge_method=S256&nonce=${percent_encode_component(nonce)}"
+    let resp = http.Response.json(200, SsoAuthorizeOutput { authorization_url: url, provider_id: prov.id })
+    auth.attach_oauth_state_cookie(move resp, config, binding_tok)
+}
+
+priv fn decode_sso_stored_state(
+    config: auth.Config,
+    raw_state: str,
+    ver: auth.VerificationRow,
+) -> SsoStoredOidcState needs { crypto.Crypto } fails { auth.Error } {
+    let .Some(enc_state) = ver.payload_json else { fail auth.Error.Unauthorized }
+    let state_hash = auth.sha256_str_hex(raw_state)
+    let st_bytes = auth.open_field(config, "blood-auth.sso-state.v1|$state_hash", enc_state)?
+    let st_str_opt: Option<str> = try std.text.from_utf8(st_bytes)
+    let .Some(st_str) = st_str_opt else { fail auth.Error.Unauthorized }
+    let st_opt: Option<SsoStoredOidcState> = try std.json.decode<SsoStoredOidcState>(st_str)
+    match st_opt {
+        .Some(st) => st,
+        .None => fail auth.Error.Unauthorized,
+    }
 }
 
 priv fn complete_sso_oidc_with_state(
     snap: auth.CatalogSnapshot,
+    req: http.Request,
     prov: SsoProviderRow,
     code: str,
     raw_state: str,
-    ver: auth.VerificationRow,
+    st: SsoStoredOidcState,
+    require_browser_cookie: bool,
 ) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     if !prov.domain_verified || prov.kind != "oidc" {
         fail auth.Error.Forbidden
@@ -458,6 +543,15 @@ priv fn complete_sso_oidc_with_state(
     let .Some(issuer) = prov.oidc_issuer else { fail auth.Error.BadRequest }
     let .Some(client_id) = prov.oidc_client_id else { fail auth.Error.BadRequest }
     let config = auth.Settings.get()
+    let has_state_cookie = match req.header("Cookie") {
+        .Some(ch) => auth.parse_cookie_value(ch, auth.oauth_state_cookie_name(config)).is_some(),
+        .None => false,
+    }
+    if require_browser_cookie || has_state_cookie {
+        auth.verify_oauth_state_cookie(config, req, st.binding_hash)?
+    }
+    let _consumed = auth.consume_verification("sso_oauth_state", raw_state)?
+
     let client_secret = match prov.oidc_client_secret_enc {
         .Some(enc) => {
             let plain = auth.open_field(config, "blood-auth.sso-oidc.v1|${prov.id}", enc)?
@@ -466,36 +560,23 @@ priv fn complete_sso_oidc_with_state(
         },
         .None => "",
     }
-    if ver.target_id != .Some(prov.id.clone()) {
-        fail auth.Error.Unauthorized
-    }
-    let .Some(enc_state) = ver.payload_json else { fail auth.Error.Unauthorized }
-    let state_hash = auth.sha256_str_hex(raw_state)
-    let st_bytes = auth.open_field(config, "blood-auth.sso-state.v1|$state_hash", enc_state)?
-    let st_str_opt: Option<str> = try std.text.from_utf8(st_bytes)
-    let .Some(st_str) = st_str_opt else { fail auth.Error.Unauthorized }
-    let st_opt: Option<SsoStoredOidcState> = try std.json.decode<SsoStoredOidcState>(st_str)
-    let .Some(st) = st_opt else { fail auth.Error.Unauthorized }
-    if st.provider_id != prov.id {
-        fail auth.Error.Unauthorized
-    }
 
     let tok_resp = exchange_oauth_authorization_code(OAuthTokenFormParams {
-        token_url: "$issuer/token",
+        token_url: st.token_endpoint.clone(),
         code: code.clone(),
         client_id: client_id.clone(),
         client_secret,
-        redirect_uri: st.redirect_uri,
-        code_verifier: st.code_verifier,
+        redirect_uri: st.redirect_uri.clone(),
+        code_verifier: st.code_verifier.clone(),
     })?
 
     let claims = fetch_and_verify_oidc_jwks(
-        "$issuer/jwks",
+        st.jwks_uri,
         tok_resp.id_token,
         OidcVerifyExpectations {
             issuer: issuer.clone(),
             client_id: client_id.clone(),
-            nonce: st.nonce,
+            nonce: st.nonce.clone(),
             now_sec: auth.now_ms() / 1000,
         },
     )?
@@ -508,10 +589,14 @@ priv fn complete_sso_oidc_with_state(
     if dom_parts.len() != 2 || dom_parts[1] != prov.domain {
         fail auth.Error.Forbidden
     }
+    let sso_prov_key = "sso:${prov.id}"
+    if find_user_by_email(norm_email)? is .Some(existing_u) {
+        ensure_existing_user_affiliated_with_sso(existing_u, prov.org_id, sso_prov_key)?
+    }
 
     let user = upsert_oauth_account_and_user(
         config,
-        "sso:${prov.id}",
+        sso_prov_key,
         claims,
         tok_resp.access_token,
         tok_resp.refresh_token,
@@ -519,13 +604,19 @@ priv fn complete_sso_oidc_with_state(
         tok_resp.scope,
     )?
     OrgService.ensure_member(prov.org_id, user.id, prov.default_role)?
-    issue_session_response(snap, 200, user, .None, .Some(prov.org_id.clone()))?
+    let resp = issue_session_response(snap, 200, user, .None, .Some(prov.org_id.clone()))?
+    if require_browser_cookie || has_state_cookie {
+        return auth.clear_oauth_state_cookie(move resp, config)
+    }
+    resp
 }
 
 pub fn handle_sso_oidc_callback(
     snap: auth.CatalogSnapshot,
     req: http.Request,
 ) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let config = auth.Settings.get()
+    require_json_post_csrf_safe(config, req)?
     let input = decode_body<SsoOidcCallbackInput>(req)?
     if input.provider_id.is_empty() || input.code.is_empty() || input.state.is_empty() {
         fail auth.Error.BadRequest
@@ -534,8 +625,15 @@ pub fn handle_sso_oidc_callback(
     if !prov.domain_verified || prov.kind != "oidc" {
         fail auth.Error.Forbidden
     }
-    let ver = auth.consume_verification("sso_oauth_state", input.state)?
-    complete_sso_oidc_with_state(snap, prov, input.code, input.state, ver)?
+    let peeked = auth.peek_verification("sso_oauth_state", input.state)?
+    if peeked.target_id != .Some(prov.id.clone()) {
+        fail auth.Error.Unauthorized
+    }
+    let st = decode_sso_stored_state(config, input.state, peeked)?
+    if st.provider_id != prov.id {
+        fail auth.Error.Unauthorized
+    }
+    complete_sso_oidc_with_state(snap, req, prov, input.code, input.state, st, false)?
 }
 
 pub fn handle_sso_oidc_get_callback(
@@ -545,15 +643,20 @@ pub fn handle_sso_oidc_get_callback(
     let .Some(code) = query_param(req, "code") else { fail auth.Error.BadRequest }
     let .Some(raw_state) = query_param(req, "state") else { fail auth.Error.BadRequest }
     let explicit_pid = query_param(req, "provider_id")
-    let ver = auth.consume_verification("sso_oauth_state", raw_state)?
-    let .Some(bound_pid) = ver.target_id.clone() else { fail auth.Error.Unauthorized }
+    let config = auth.Settings.get()
+    let peeked = auth.peek_verification("sso_oauth_state", raw_state)?
+    let .Some(bound_pid) = peeked.target_id.clone() else { fail auth.Error.Unauthorized }
     if explicit_pid is .Some(epid) {
         if epid != bound_pid {
             fail auth.Error.Unauthorized
         }
     }
+    let st = decode_sso_stored_state(config, raw_state, peeked)?
+    if st.provider_id != bound_pid {
+        fail auth.Error.Unauthorized
+    }
     let .Some(prov) = find_sso_provider_by_id(bound_pid)? else { fail auth.Error.NotFound }
-    complete_sso_oidc_with_state(snap, prov, code, raw_state, ver)?
+    complete_sso_oidc_with_state(snap, req, prov, code, raw_state, st, true)?
 }
 
 priv fn decode_saml_xml_b64(b64_text: str) -> str fails { auth.Error } {
@@ -648,6 +751,12 @@ pub fn handle_sso_saml_acs(
         now_ts,
     )?
 
+    let sso_prov_key = "sso:${prov.id}"
+    let existing_opt = find_user_by_email(email_norm)?
+    if existing_opt is .Some(existing_u) {
+        ensure_existing_user_affiliated_with_sso(existing_u, prov.org_id, sso_prov_key)?
+    }
+
     let exp_ms = auth.now_ms() + 3_600_000
     match try sql"INSERT INTO auth_sso_replay(assertion_id, provider_id, expires_at_ms) VALUES($assertion_id, ${prov.id}, $exp_ms)".exec() {
         .Ok(_) => {},
@@ -655,10 +764,11 @@ pub fn handle_sso_saml_acs(
         .Err(_) => fail auth.Error.Internal,
     }
 
-    let user = match find_user_by_email(email_norm)? {
-        .Some(u) => u,
+    let user = match existing_opt {
+        .Some(u) => reclaim_unverified_user_on_verified_login(u)?,
         .None => create_user_record(email_norm, email_norm, true)?,
     }
+    record_saml_sso_account(user.id, sso_prov_key, email_norm)?
     OrgService.ensure_member(prov.org_id, user.id, prov.default_role)?
     issue_session_response(snap, 200, user, .None, .Some(prov.org_id.clone()))?
 }

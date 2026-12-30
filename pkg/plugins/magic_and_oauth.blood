@@ -38,27 +38,7 @@ pub fn handle_magic_link_verify(
     let ver = auth.consume_verification("magic_link", input.token)?
     let email_norm = ver.identifier.clone()
     let user = match find_user_by_email(email_norm)? {
-        .Some(existing) => {
-            if !existing.email_verified {
-                let ts = auth.now_ms()
-                let uid = existing.id.clone()
-                if (try sql"UPDATE auth_users SET email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
-                    fail auth.Error.Internal
-                }
-                auth.User {
-                    id: existing.id,
-                    email: existing.email,
-                    email_normalized: existing.email_normalized,
-                    email_verified: true,
-                    name: existing.name,
-                    image: existing.image,
-                    created_at_ms: existing.created_at_ms,
-                    updated_at_ms: ts,
-                }
-            } else {
-                existing
-            }
-        },
+        .Some(existing) => reclaim_unverified_user_on_verified_login(existing)?,
         .None => create_user_record(email_norm, email_norm, true)?,
     }
     issue_session_or_2fa_challenge(snap, 200, user)?
@@ -145,6 +125,23 @@ priv struct StoredOAuthState {
     pub code_verifier: str,
     pub nonce: str,
     pub redirect_uri: str,
+    pub binding_hash: str,
+    pub token_url: str = "",
+    pub jwks_url: str = "",
+}
+
+@derive(std.Json)
+pub struct OidcDiscoveryDoc {
+    pub issuer: Option<str> = .None,
+    pub authorization_endpoint: str = "",
+    pub token_endpoint: str = "",
+    pub jwks_uri: str = "",
+}
+
+pub struct ResolvedOidcEndpoints {
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub jwks_uri: str,
 }
 
 @derive(std.Json)
@@ -222,6 +219,76 @@ pub fn percent_encode_component(val: str) -> str {
     out
 }
 
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn is_safe_idp_url(url: str, allow_http: bool) -> bool {
+    let u = url.trim()
+    u.starts_with("https://") || (allow_http && u.starts_with("http://"))
+}
+
+/// Resolves OIDC endpoints via OpenID Connect Discovery 1.0 (`/.well-known/openid-configuration`),
+/// falling back to `{$issuer}/{authorize,token,jwks}` only when the IdP returns 404 on discovery.
+pub fn resolve_oidc_endpoints(
+    issuer: str,
+    allow_http: bool,
+) -> ResolvedOidcEndpoints needs { http.Client } fails { auth.Error } {
+    let base_iss = trim_trailing_slashes(issuer.trim())
+    if !is_safe_idp_url(base_iss, allow_http) {
+        fail auth.Error.BadRequest
+    }
+    let disc_url = "$base_iss/.well-known/openid-configuration"
+    let resp_opt: Option<http.ClientResponse> = try http.Client.execute(http.ClientRequest.get(disc_url))
+    let .Some(resp) = resp_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let st = resp.status
+    if st == 200u16 {
+        let doc_opt: Option<OidcDiscoveryDoc> = try resp.json<OidcDiscoveryDoc>()
+        let .Some(doc) = doc_opt else { fail auth.Error.Unauthorized }
+        if doc.issuer is .Some(disc_iss) {
+            if trim_trailing_slashes(disc_iss.trim()) != base_iss {
+                fail auth.Error.Unauthorized
+            }
+        }
+        if !is_safe_idp_url(doc.authorization_endpoint, allow_http)
+            || !is_safe_idp_url(doc.token_endpoint, allow_http)
+            || !is_safe_idp_url(doc.jwks_uri, allow_http) {
+            fail auth.Error.Unauthorized
+        }
+        return ResolvedOidcEndpoints {
+            authorization_endpoint: doc.authorization_endpoint.trim(),
+            token_endpoint: doc.token_endpoint.trim(),
+            jwks_uri: doc.jwks_uri.trim(),
+        }
+    }
+    if st == 404u16 {
+        return ResolvedOidcEndpoints {
+            authorization_endpoint: "$base_iss/authorize",
+            token_endpoint: "$base_iss/token",
+            jwks_uri: "$base_iss/jwks",
+        }
+    }
+    fail auth.Error.Unauthorized
+}
+
+pub fn require_json_post_csrf_safe(config: auth.Config, req: http.Request) fails { auth.Error } {
+    if req.header("Origin") is .Some(orig) {
+        auth.check_csrf_origin(config, .Some(orig))?
+    }
+    let .Some(ct) = req.header("Content-Type") else {
+        fail auth.Error.BadRequest
+    }
+    if !ct.trim().starts_with("application/json") {
+        fail auth.Error.BadRequest
+    }
+}
+
 /// Sends an RFC 6749 §4.1.3 `application/x-www-form-urlencoded` authorization-code token request.
 pub fn exchange_oauth_authorization_code(
     params: OAuthTokenFormParams,
@@ -251,18 +318,53 @@ pub fn exchange_oauth_authorization_code(
 
 pub fn handle_oauth_authorize(
     req: http.Request,
-) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<OAuthAuthorizeInput>(req)?
     let config = auth.Settings.get()
     let .Some(prov) = find_oauth_provider(config, input.provider) else {
         fail auth.Error.NotFound
     }
+    let need_disc = prov.authorize_url.is_empty()
+        || prov.token_url.is_empty()
+        || (prov.ed25519_public_key_hex.is_empty() && prov.jwks_url.is_empty())
+    let disc_opt: Option<ResolvedOidcEndpoints> = if need_disc && !prov.issuer.is_empty() {
+        .Some(resolve_oidc_endpoints(prov.issuer, config.allow_loopback_http_idp)?)
+    } else {
+        .None
+    }
+    let authz_ep = if !prov.authorize_url.is_empty() {
+        if !is_safe_idp_url(prov.authorize_url, config.allow_loopback_http_idp) {
+            fail auth.Error.BadRequest
+        }
+        prov.authorize_url.clone()
+    } else if disc_opt is .Some(d) {
+        d.authorization_endpoint.clone()
+    } else {
+        fail auth.Error.BadRequest
+    }
+    let tok_ep = if !prov.token_url.is_empty() {
+        prov.token_url.clone()
+    } else if disc_opt is .Some(d) {
+        d.token_endpoint.clone()
+    } else {
+        ""
+    }
+    let jwks_ep = if !prov.jwks_url.is_empty() {
+        prov.jwks_url.clone()
+    } else if disc_opt is .Some(d) {
+        d.jwks_uri.clone()
+    } else {
+        ""
+    }
+
     let verifier = auth.random_token("")?
     let chal_digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
     let code_challenge = std.enc.base64_str(chal_digest, .UrlNoPad)
     let nonce = auth.random_token("")?
     let raw_state = auth.random_token("oas_")?
     let state_hash = auth.sha256_str_hex(raw_state)
+    let binding_tok = auth.random_token("obind_")?
+    let binding_hash = auth.sha256_str_hex(binding_tok)
     let redir = match input.redirect_uri {
         .Some(u) => u,
         .None => "${config.base_url}/api/auth/oauth/callback/${prov.id}",
@@ -276,6 +378,9 @@ pub fn handle_oauth_authorize(
         code_verifier: verifier,
         nonce: nonce.clone(),
         redirect_uri: redir.clone(),
+        binding_hash,
+        token_url: tok_ep,
+        jwks_url: jwks_ep,
     })
     let aad = "blood-auth.oauth-state.v1|$state_hash"
     let enc_payload = auth.seal_field(config, aad, std.bytes.of_str(state_payload).view_of())?
@@ -285,11 +390,13 @@ pub fn handle_oauth_authorize(
     if (try sql"INSERT INTO auth_verifications(id, identifier, kind, target_id, token_hash, payload_json, expires_at_ms, consumed_at_ms, created_at_ms) VALUES($vid, ${prov.id}, ${"oauth_state"}, ${Option<str>.None}, $state_hash, ${Option<str>.Some(enc_payload)}, $exp, ${Option<i64>.None}, $ts)".exec()).is_err() {
         fail auth.Error.Internal
     }
-    let url = "${prov.authorize_url}?response_type=code&client_id=${percent_encode_component(prov.client_id)}&redirect_uri=${percent_encode_component(redir)}&scope=${percent_encode_component(scope_str)}&state=${percent_encode_component(raw_state)}&code_challenge=${percent_encode_component(code_challenge)}&code_challenge_method=S256&nonce=${percent_encode_component(nonce)}"
-    http.Response.json(200, OAuthAuthorizeOutput {
+    let sep = if authz_ep.contains("?") { "&" } else { "?" }
+    let url = "${authz_ep}${sep}response_type=code&client_id=${percent_encode_component(prov.client_id)}&redirect_uri=${percent_encode_component(redir)}&scope=${percent_encode_component(scope_str)}&state=${percent_encode_component(raw_state)}&code_challenge=${percent_encode_component(code_challenge)}&code_challenge_method=S256&nonce=${percent_encode_component(nonce)}"
+    let resp = http.Response.json(200, OAuthAuthorizeOutput {
         authorization_url: url,
         state: raw_state,
     })
+    auth.attach_oauth_state_cookie(move resp, config, binding_tok)
 }
 
 pub struct Ed25519OidcExpectations {
@@ -452,9 +559,31 @@ pub fn fetch_and_verify_oidc_jwks(
     verify_oidc_id_token_with_jwks(id_token, jwks, expect)?
 }
 
+priv fn decode_stored_oauth_state(
+    config: auth.Config,
+    raw_state: str,
+    ver: auth.VerificationRow,
+) -> StoredOAuthState needs { crypto.Crypto } fails { auth.Error } {
+    let .Some(enc_state) = ver.payload_json else {
+        fail auth.Error.Unauthorized
+    }
+    let state_hash = auth.sha256_str_hex(raw_state)
+    let aad = "blood-auth.oauth-state.v1|$state_hash"
+    let plain_bytes = auth.open_field(config, aad, enc_state)?
+    let state_str_opt: Option<str> = try std.text.from_utf8(plain_bytes)
+    let .Some(state_str) = state_str_opt else { fail auth.Error.Unauthorized }
+    let st_opt: Option<StoredOAuthState> = try std.json.decode<StoredOAuthState>(state_str)
+    match st_opt {
+        .Some(st) => st,
+        .None => fail auth.Error.Unauthorized,
+    }
+}
+
 priv fn complete_oauth_callback(
     snap: auth.CatalogSnapshot,
+    req: http.Request,
     input: OAuthCallbackInput,
+    require_browser_cookie: bool,
 ) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     if input.provider.is_empty() || input.code.is_empty() || input.state.is_empty() {
         fail auth.Error.BadRequest
@@ -463,23 +592,23 @@ priv fn complete_oauth_callback(
     let .Some(prov) = find_oauth_provider(config, input.provider) else {
         fail auth.Error.NotFound
     }
-    let ver = auth.consume_verification("oauth_state", input.state)?
-    let .Some(enc_state) = ver.payload_json else {
-        fail auth.Error.Unauthorized
-    }
-    let state_hash = auth.sha256_str_hex(input.state)
-    let aad = "blood-auth.oauth-state.v1|$state_hash"
-    let plain_bytes = auth.open_field(config, aad, enc_state)?
-    let state_str_opt: Option<str> = try std.text.from_utf8(plain_bytes)
-    let .Some(state_str) = state_str_opt else { fail auth.Error.Unauthorized }
-    let st_opt: Option<StoredOAuthState> = try std.json.decode<StoredOAuthState>(state_str)
-    let .Some(st) = st_opt else { fail auth.Error.Unauthorized }
+    let peeked = auth.peek_verification("oauth_state", input.state)?
+    let st = decode_stored_oauth_state(config, input.state, peeked)?
     if st.provider != prov.id {
         fail auth.Error.Unauthorized
     }
+    let has_state_cookie = match req.header("Cookie") {
+        .Some(ch) => auth.parse_cookie_value(ch, auth.oauth_state_cookie_name(config)).is_some(),
+        .None => false,
+    }
+    if require_browser_cookie || has_state_cookie {
+        auth.verify_oauth_state_cookie(config, req, st.binding_hash)?
+    }
+    let _consumed = auth.consume_verification("oauth_state", input.state)?
 
+    let effective_token_url = if !prov.token_url.is_empty() { prov.token_url } else { st.token_url }
     let tok_resp = exchange_oauth_authorization_code(OAuthTokenFormParams {
-        token_url: prov.token_url,
+        token_url: effective_token_url,
         code: input.code.clone(),
         client_id: prov.client_id.clone(),
         client_secret: prov.client_secret.clone(),
@@ -502,8 +631,10 @@ priv fn complete_oauth_callback(
     } else {
         let jwks_endpoint = if !prov.jwks_url.is_empty() {
             prov.jwks_url
+        } else if !st.jwks_url.is_empty() {
+            st.jwks_url
         } else if !prov.issuer.is_empty() {
-            "${prov.issuer}/jwks"
+            resolve_oidc_endpoints(prov.issuer, config.allow_loopback_http_idp)?.jwks_uri
         } else {
             ""
         }
@@ -528,15 +659,20 @@ priv fn complete_oauth_callback(
         tok_resp.expires_in,
         tok_resp.scope,
     )?
-    issue_session_response(snap, 200, user, .None, .None)?
+    let resp = issue_session_response(snap, 200, user, .None, .None)?
+    if require_browser_cookie || has_state_cookie {
+        return auth.clear_oauth_state_cookie(move resp, config)
+    }
+    resp
 }
 
 pub fn handle_oauth_callback(
     snap: auth.CatalogSnapshot,
     req: http.Request,
 ) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    require_json_post_csrf_safe(auth.Settings.get(), req)?
     let input = decode_body<OAuthCallbackInput>(req)?
-    complete_oauth_callback(snap, input)?
+    complete_oauth_callback(snap, req, input, false)?
 }
 
 pub fn handle_oauth_get_callback(
@@ -546,7 +682,7 @@ pub fn handle_oauth_get_callback(
     let .Some(provider) = req.param(0) else { fail auth.Error.BadRequest }
     let .Some(code) = query_param(req, "code") else { fail auth.Error.BadRequest }
     let .Some(state) = query_param(req, "state") else { fail auth.Error.BadRequest }
-    complete_oauth_callback(snap, OAuthCallbackInput { provider, code, state })?
+    complete_oauth_callback(snap, req, OAuthCallbackInput { provider, code, state }, true)?
 }
 
 pub fn upsert_oauth_account_and_user(
@@ -574,7 +710,7 @@ pub fn upsert_oauth_account_and_user(
                     if !idp_verified {
                         fail auth.Error.Forbidden
                     }
-                    existing_user
+                    reclaim_unverified_user_on_verified_login(existing_user)?
                 },
                 .None => {
                     let display = claims.name ?? raw_email.clone()

@@ -66,4 +66,27 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         let m = auth.catalog_manifest("/api/auth")?
         assert m.endpoints.len() == 7
     }
+
+    // `Manifest` JSON round-trip preserves 2FA discriminated-union codegen in `generate_typescript_client(manifest)`
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        crypto.Unaudited,
+        auth.Pbkdf2Hasher,
+        auth.FileMailer(""),
+        auth.StaticConfig(auth.Config {}),
+        sql.sqlite.Memory,
+        auth.NoApiKeyHook,
+        auth.Core,
+        EmailPasswordPlugin,
+        TwoFactorPlugin,
+    } {
+        let m2 = auth.catalog_manifest("/api/auth")?
+        let m2_json = std.json.encode(m2)
+        let decoded_m2 = std.json.decode<auth.Manifest>(m2_json)?
+        let ts_union = auth.generate_typescript_client(decoded_m2)
+        assert ts_union.contains("readonly two_factor_required: true; readonly challenge_token: string;")
+        assert ts_union.contains("readonly two_factor_required?: false;")
+    }
 }

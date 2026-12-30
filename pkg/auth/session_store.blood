@@ -73,6 +73,49 @@ pub fn session_data_cookie_name(config: Config) -> str {
     if config.allow_insecure_http { "auth.session_data" } else { "__Host-auth.session_data" }
 }
 
+pub fn oauth_state_cookie_name(config: Config) -> str {
+    if config.allow_insecure_http { "auth.oauth_state" } else { "__Host-auth.oauth_state" }
+}
+
+pub fn attach_oauth_state_cookie(
+    move resp: http.Response,
+    config: Config,
+    binding_token: str,
+) -> http.Response {
+    let cname = oauth_state_cookie_name(config)
+    resp.with_added_header("Set-Cookie", format_set_cookie(config, cname, binding_token, 600))
+}
+
+pub fn clear_oauth_state_cookie(move resp: http.Response, config: Config) -> http.Response {
+    let cname = oauth_state_cookie_name(config)
+    resp.with_added_header("Set-Cookie", format_set_cookie(config, cname, "", 0))
+}
+
+/// Enforces RFC 6749 §10.12 browser binding on OAuth / SSO-OIDC redirect callbacks.
+pub fn verify_oauth_state_cookie(
+    config: Config,
+    req: http.Request,
+    expected_binding_hash: str,
+) fails { Error } {
+    if expected_binding_hash.is_empty() {
+        fail Error.CsrfRejected
+    }
+    let .Some(cookie_hdr) = req.header("Cookie") else {
+        fail Error.CsrfRejected
+    }
+    let .Some(raw_bind) = parse_cookie_value(cookie_hdr, oauth_state_cookie_name(config)) else {
+        fail Error.CsrfRejected
+    }
+    let actual_hash = sha256_str_hex(raw_bind)
+    let matched = std.crypto.ct_eq(
+        std.bytes.of_str(actual_hash).view_of(),
+        std.bytes.of_str(expected_binding_hash).view_of(),
+    )
+    if !matched {
+        fail Error.CsrfRejected
+    }
+}
+
 pub fn format_set_cookie(config: Config, name: str, value: str, max_age_sec: i64) -> str {
     let attrs = if config.allow_insecure_http {
         "HttpOnly; SameSite=Lax; Path=/; Max-Age=${max_age_sec}"

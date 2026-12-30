@@ -127,7 +127,7 @@ test "core schema topological sort, migration checksum tamper rejection, and cus
         assert m.endpoints.len() == 1
         assert m.endpoints[0].id == "auditLog.ping"
         assert m.session_extensions.contains("audit-log")
-        let ts_out = generate_catalog_typescript_client("/api/auth")?
+        let ts_out = generate_typescript_client(m)
         assert ts_out.contains("readonly audit_log?: { readonly tag: string | null };")
         assert ts_out.contains("readonly auditLog: {")
 

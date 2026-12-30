@@ -192,6 +192,36 @@ pub fn create_user_record(
     }
 }
 
+/// Reclaims a pre-registered unverified local account upon trusted email ownership proof
+/// (`magic-link` or `email_verified=true` OAuth), purging unverified password credentials and
+/// pre-verification sessions so a pre-registering attacker retains zero access.
+pub fn reclaim_unverified_user_on_verified_login(
+    existing: auth.User,
+) -> auth.User needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    if existing.email_verified {
+        return existing.clone()
+    }
+    let ts = auth.now_ms()
+    let uid = existing.id.clone()
+    if (try sql"DELETE FROM auth_accounts WHERE user_id = $uid AND provider_id = ${"credential"}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    auth.revoke_all_user_sessions(uid)?
+    if (try sql"UPDATE auth_users SET email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    auth.User {
+        id: uid,
+        email: existing.email.clone(),
+        email_normalized: existing.email_normalized.clone(),
+        email_verified: true,
+        name: existing.name.clone(),
+        image: existing.image.clone(),
+        created_at_ms: existing.created_at_ms,
+        updated_at_ms: ts,
+    }
+}
+
 pub fn initial_org_extensions(active_org_id: Option<str>) -> Map<str, Map<str, Option<str>>> {
     let exts: Map<str, Map<str, Option<str>>> = Map.new()
     if active_org_id is .Some(oid) {

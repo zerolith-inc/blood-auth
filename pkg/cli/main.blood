@@ -283,45 +283,6 @@ priv fn preset_catalog_manifest(
     }
 }
 
-priv fn preset_catalog_ts_client(
-    preset: str,
-) -> str needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    auth.PasswordHasher,
-    auth.AsymmetricVerifier,
-    crypto.Crypto,
-} fails { auth.Error } {
-    let res: Option<str> = try {
-        provide {
-            auth.FileMailer(""),
-            auth.StaticConfig(auth.Config {}),
-            http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig {}),
-            sql.sqlite.Memory,
-        } {
-            if preset == "core_ep" {
-                provide { plugins.CoreEpBundle } { auth.generate_catalog_typescript_client("/api/auth")? }
-            } else if preset == "b2b_only" {
-                provide { plugins.B2bOnlyBundle } { auth.generate_catalog_typescript_client("/api/auth")? }
-            } else if preset == "full_10" {
-                provide { plugins.Full10Bundle } { auth.generate_catalog_typescript_client("/api/auth")? }
-            } else {
-                fail auth.Error.BadRequest
-            }
-        }
-    }
-    match res {
-        .Some(code) => code,
-        .None => fail auth.Error.BadRequest,
-    }
-}
-
 priv fn serve_preset_on_db(
     preset: str,
     port: u16,
@@ -498,7 +459,8 @@ priv fn dispatch_cli() needs {
     if cmd == "generate-client" {
         let preset = flag_value(args_view, "--preset") ?? "full_10"
         let .Some(out_path) = flag_value(args_view, "--out") else { fail auth.Error.BadRequest }
-        let ts_code = preset_catalog_ts_client(preset)?
+        let manifest = preset_catalog_manifest(preset)?
+        let ts_code = auth.generate_typescript_client(manifest)
         if (try std.sys.write_text(out_path, ts_code)).is_err() {
             fail auth.Error.Internal
         }
