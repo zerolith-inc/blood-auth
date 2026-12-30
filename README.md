@@ -43,23 +43,15 @@ Normative protocol and architecture contracts live in [DESIGN.md](DESIGN.md), co
 
 ### 1. Compose a Blood Backend
 
-Generate a 32-byte (64-hex-character) master secret (for example, `openssl rand -hex 32`) and provide your `auth.Config`, mailer, database, and selected plugin bundle:
+Generate a 32-byte (64-hex-character) master secret (for example, `openssl rand -hex 32`) and provide your `auth.Config`, mailer, database, and selected plugin bundle (see [examples/quickstart](examples/quickstart/main.blood) for a complete runnable server with a `SignedIn`-protected `/api/me` route):
 
 ```blood
 namespace app
 
-pub layer SmtpOrHttpMailer: auth.Mailer needs { http.Client } {
+pub layer LogMailer: auth.Mailer needs { std.sys.Stdio } {
     fn send(kind: str, to: str, token: str) fails { auth.Error } {
-        // Deliver verification, password-reset, magic-link, or org-invite token via your mail provider
+        std.sys.Stdio.eprintln("[mailer:$kind] to=$to token=$token")
     }
-}
-
-pub bundle AuthBundle = {
-    auth.NoApiKeyHook,
-    auth.Core,
-    auth.plugins.EmailPasswordPlugin,
-    auth.plugins.TwoFactorPlugin,
-    auth.plugins.PasskeyPlugin,
 }
 
 pub layer OpenSslAsymmetric: auth.AsymmetricVerifier needs { auth.openssl.Asymmetric } {
@@ -73,9 +65,70 @@ pub layer OpenSslAsymmetric: auth.AsymmetricVerifier needs { auth.openssl.Asymme
         auth.openssl.Asymmetric.verify_ps256(n, e, msg, sig)
     }
 }
+
+pub bundle AuthBundle = {
+    auth.NoApiKeyHook,
+    auth.Core,
+    auth.plugins.EmailPasswordPlugin,
+    auth.plugins.TwoFactorPlugin,
+    auth.plugins.PasskeyPlugin,
+}
+
+priv fn serve_app() needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+} fails { auth.Error } {
+    let config = auth.Config {
+        base_url: "https://app.example.com",
+        trusted_origins: ["https://app.example.com"],
+        master_secret_hex: std.os.env("BLOOD_AUTH_SECRET") ?? "",
+        rp_id: "app.example.com",
+        rp_origin: "https://app.example.com",
+    }
+    auth.validate_config(config)?
+    let ok = try {
+        provide {
+            LogMailer,
+            auth.StaticConfig(config),
+            sql.sqlite.Open("app.sqlite", sql.sqlite.OpenOptions {}),
+            AuthBundle,
+            auth.CatalogApp,
+        } {
+            let _ = auth.run_migrations(auth.Catalog.schemas(), .Sqlite, auth.now_ms())?
+            http.serve(3000)?
+        }
+    }
+    if ok.is_none() { fail auth.Error.Internal }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        auth.openssl.Sys,
+        auth.openssl.Live,
+        OpenSslAsymmetric,
+        auth.Argon2idHasher,
+    } {
+        if (try serve_app()).is_ok() { 0u8 } else { 1u8 }
+    }
+}
 ```
 
-Mount `auth.CatalogApp` directly via `http.serve(port)` or wrap `auth.Catalog` with your own protected application routes using `auth.authenticate_verified_actor`, `auth.require_signed_in_db`, `auth.require_step_up_db`, and `auth.plugins.require_actor_org_permission`.
+Run the bundled quickstart server directly from the workspace:
+
+```sh
+BLOOD_AUTH_SECRET="$(openssl rand -hex 32)" blood run examples/quickstart
+```
+
+Wrap `auth.Catalog` with your own protected application routes using `auth.authenticate_verified_actor`, `auth.require_signed_in_db`, `auth.require_step_up_db`, and `auth.plugins.require_actor_org_permission`.
 
 ### 2. Run Migrations & Generate the TypeScript Client
 
