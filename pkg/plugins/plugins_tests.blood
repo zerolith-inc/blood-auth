@@ -242,31 +242,50 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         let _ = sql"INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES('org_rogue', 'Rogue', 'rogue', 1000)".exec()?
         assert (try ensure_existing_user_affiliated_with_sso(foreign_user, "org_rogue", "sso:sso_rogue")).is_err()
 
-        // 3. 2FA already-enabled user: non-MFA session is rejected with 403 step_up_required on /two-factor/setup
+        // 3. 2FA already-enabled user: non-MFA session is rejected with 403 on BOTH /two-factor/setup and /two-factor/enable;
+        //    even an authorized StepUp /two-factor/setup stages secret without erasing active recovery codes until /enable
         let mfa_owner = create_user_record("mfa@owner.test", "Owner", true)?
         let (plain_mfa_tok, _mrec, _mview) = auth.create_session(snap, mfa_owner, .None, Map.new())?
+        let (stepup_mfa_tok, _smrec, _smview) = auth.create_session(snap, mfa_owner, .Some(auth.now_ms()), Map.new())?
         let _ = sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES(${mfa_owner.id}, 'enc_orig', 1, 1000)".exec()?
         let _ = sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES('rc_orig', ${mfa_owner.id}, 'hash_orig', $none_i64)".exec()?
         let _ = sql"UPDATE auth_users SET two_factor_enabled = ${true} WHERE id = ${mfa_owner.id}".exec()?
         let resetup_resp = http.call(.Post, "/api/auth/two-factor/setup", "Authorization: Bearer $plain_mfa_tok\r\n", "{}")
         assert resetup_resp.status == 403u16
         assert response_body_str(resetup_resp)?.contains("forbidden")
+        let reenable_resp = http.call(.Post, "/api/auth/two-factor/enable", "Authorization: Bearer $plain_mfa_tok\r\nContent-Type: application/json\r\n", "{\"code\":\"123456\"}")
+        assert reenable_resp.status == 403u16
+        // Authorized StepUp re-setup stages without overwriting active recovery codes when abandoned
+        assert http.call(.Post, "/api/auth/two-factor/setup", "Authorization: Bearer $stepup_mfa_tok\r\n", "{}").status == 200u16
         let kept_rc: Option<SsoLinkedAccountRow> = sql"SELECT id FROM auth_recovery_codes WHERE id = 'rc_orig'".query_opt<SsoLinkedAccountRow>()?
         assert kept_rc.is_some()
 
-        // 4. Org `admin` cannot grant `owner`, create custom `organization:delete` role, or remove an `owner`
+        // 4. Org `admin` cannot grant `owner`, grant an owner-defined `organization:delete` custom role (assign/invite/sso),
+        //    assign undefined role names, or remove an `owner`; sole `owner` CAN leave a team while keeping org ownership
         let (owner_tok, _orec, _oview) = auth.create_session(snap, foreign_user, .None, Map.new())?
         let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_o', 'org_rogue', ${foreign_user.id}, '[\"owner\"]', 1000)".exec()?
         let admin_u = create_user_record("admin@foreign.test", "Admin", true)?
         let (admin_tok, _arec, _aview) = auth.create_session(snap, admin_u, .None, Map.new())?
         let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_a', 'org_rogue', ${admin_u.id}, '[\"admin\"]', 1000)".exec()?
+        let owner_hdr = "Authorization: Bearer $owner_tok\r\nContent-Type: application/json\r\n"
         let admin_hdr = "Authorization: Bearer $admin_tok\r\nContent-Type: application/json\r\n"
+
+        // Sole owner creates a team, joins it, and removes self from the team -> 200 OK
+        let _ = sql"INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES('team_1', 'org_rogue', 'Core', 'core', 1000)".exec()?
+        assert http.call(.Post, "/api/auth/team/add-member", owner_hdr, "{\"org_id\":\"org_rogue\",\"team_id\":\"team_1\",\"user_id\":\"${foreign_user.id}\"}").status == 200u16
+        assert http.call(.Post, "/api/auth/team/remove-member", owner_hdr, "{\"org_id\":\"org_rogue\",\"team_id\":\"team_1\",\"user_id\":\"${foreign_user.id}\"}").status == 200u16
+
+        // Owner defines custom role `org_deleter` with `organization:delete`; admin cannot assign, invite, or SSO-register with it
+        assert http.call(.Post, "/api/auth/role/create", owner_hdr, "{\"org_id\":\"org_rogue\",\"name\":\"org_deleter\",\"permissions\":[\"organization:delete\"]}").status == 201u16
         assert http.call(.Post, "/api/auth/role/assign", admin_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${admin_u.id}\",\"role\":\"owner\"}").status == 403u16
+        assert http.call(.Post, "/api/auth/role/assign", admin_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${admin_u.id}\",\"role\":\"org_deleter\"}").status == 403u16
+        assert http.call(.Post, "/api/auth/role/assign", admin_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${admin_u.id}\",\"role\":\"undefined_role\"}").status == 400u16
         assert http.call(.Post, "/api/auth/organization/invite", admin_hdr, "{\"org_id\":\"org_rogue\",\"email\":\"x@foreign.test\",\"role\":\"owner\"}").status == 403u16
+        assert http.call(.Post, "/api/auth/organization/invite", admin_hdr, "{\"org_id\":\"org_rogue\",\"email\":\"x@foreign.test\",\"role\":\"org_deleter\"}").status == 403u16
+        assert http.call(.Post, "/api/auth/sso/register", admin_hdr, "{\"org_id\":\"org_rogue\",\"kind\":\"saml\",\"domain\":\"del.foreign.test\",\"default_role\":\"org_deleter\"}").status == 403u16
         assert http.call(.Post, "/api/auth/role/create", admin_hdr, "{\"org_id\":\"org_rogue\",\"name\":\"stealth_owner\",\"permissions\":[\"organization:delete\"]}").status == 403u16
         assert http.call(.Post, "/api/auth/organization/remove-member", admin_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${foreign_user.id}\"}").status == 403u16
-        // Real owner cannot remove sole remaining owner either, but can promote admin -> owner
-        let owner_hdr = "Authorization: Bearer $owner_tok\r\nContent-Type: application/json\r\n"
+        // Real owner cannot remove sole remaining owner from org either, but can promote admin -> owner
         assert http.call(.Post, "/api/auth/organization/remove-member", owner_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${foreign_user.id}\"}").status == 403u16
         assert http.call(.Post, "/api/auth/role/assign", owner_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${admin_u.id}\",\"role\":\"owner\"}").status == 200u16
 

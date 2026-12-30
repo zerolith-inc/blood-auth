@@ -81,12 +81,27 @@ priv struct TwoFactorRow {
     pub enabled_at_ms: Option<i64>,
 }
 
+@derive(std.Json)
+priv struct PendingTwoFactorSetup {
+    pub secret_enc: str,
+    pub recovery_code_hashes: Vec<str>,
+}
+
+@derive(sql.Row)
+priv struct PendingSetupRow {
+    pub id: str,
+    pub payload_json: Option<str>,
+}
+
 @derive(sql.Row)
 priv struct RecoveryIdRow {
     pub id: str,
 }
 
-priv fn eval_two_factor_setup() -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Random } fails { auth.Error } {
+/// Stages a freshly generated TOTP secret (`enc:v1:` AES-256-GCM) and 10 recovery-code SHA-256 digests
+/// in `auth_verifications` (`DESIGN.md` §5.4 仮保存) without overwriting any currently active
+/// `auth_two_factors` or `auth_recovery_codes` rows until `/two-factor/enable` confirms the code.
+priv fn eval_two_factor_setup() -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let proof = auth.SignedIn.current()
     let config = auth.Settings.get()
     let user = proof.user()
@@ -96,29 +111,30 @@ priv fn eval_two_factor_setup() -> http.Response needs { auth.SignedIn, auth.Set
     let aad = "blood-auth.totp.v1|$uid"
     let secret_enc = auth.seal_field(config, aad, std.bytes.of_str(secret_b32).view_of())?
 
-    if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
-        fail auth.Error.Internal
-    }
-    if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
-        fail auth.Error.Internal
-    }
-    let none_i64: Option<i64> = .None
-    if (try sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES($uid, $secret_enc, ${0i64}, $none_i64)".exec()).is_err() {
-        fail auth.Error.Internal
-    }
-
     let codes: Vec<str> = []
+    let code_hashes: Vec<str> = []
     for _idx in 0..10 {
         let rb = auth.random_bytes(6)?
         let hex_c = std.enc.hex_str(rb.view_of())
         let code_str = "rec_${hex_c}"
-        let code_hash = auth.sha256_str_hex(code_str)
-        let rid = auth.random_id("rc")?
-        if (try sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES($rid, $uid, $code_hash, $none_i64)".exec()).is_err() {
-            fail auth.Error.Internal
-        }
+        code_hashes.push(auth.sha256_str_hex(code_str))
         codes.push(code_str)
     }
+
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_pending_setup"}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let staged_json = std.json.encode(PendingTwoFactorSetup {
+        secret_enc,
+        recovery_code_hashes: code_hashes,
+    })
+    let _tok = auth.issue_verification(
+        user.email_normalized,
+        "two_factor_pending_setup",
+        .Some(uid),
+        .Some(staged_json),
+        600_000,
+    )?
 
     let uri = "otpauth://totp/BloodAuth:${user.email}?secret=$secret_b32&issuer=BloodAuth&algorithm=SHA1&digits=6&period=30"
     http.Response.json(200, TwoFactorSetupOutput {
@@ -148,15 +164,42 @@ priv fn eval_two_factor_enable(
     let user = proof.user()
     let uid = user.id.clone()
     let ses = proof.session()
-    let tf_opt: Option<Option<TwoFactorRow>> = try sql"SELECT secret_enc, last_totp_step, enabled_at_ms FROM auth_two_factors WHERE user_id = $uid".query_opt<TwoFactorRow>()
-    let .Some(.Some(tf)) = tf_opt else { fail auth.Error.BadRequest }
-    let secret_b32 = decrypt_user_totp_secret(config, uid, tf.secret_enc)?
     let ts = auth.now_ms()
-    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, tf.last_totp_step) else {
+    let pending_opt: Option<Option<PendingSetupRow>> = try sql"SELECT id, payload_json FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_pending_setup"} AND consumed_at_ms IS NULL AND expires_at_ms > $ts".query_opt<PendingSetupRow>()
+    let .Some(.Some(pending_row)) = pending_opt else { fail auth.Error.BadRequest }
+    let .Some(raw_payload) = pending_row.payload_json else { fail auth.Error.BadRequest }
+    let staged_opt: Option<PendingTwoFactorSetup> = try std.json.decode<PendingTwoFactorSetup>(raw_payload)
+    let .Some(staged) = staged_opt else { fail auth.Error.BadRequest }
+
+    let prev_tf_opt: Option<Option<TwoFactorRow>> = try sql"SELECT secret_enc, last_totp_step, enabled_at_ms FROM auth_two_factors WHERE user_id = $uid".query_opt<TwoFactorRow>()
+    let prev_step: i64 = match prev_tf_opt {
+        .Some(.Some(prev_tf)) => prev_tf.last_totp_step,
+        _ => 0,
+    }
+    let secret_b32 = decrypt_user_totp_secret(config, uid, staged.secret_enc)?
+    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, prev_step) else {
         fail auth.Error.Unauthorized
     }
-    if (try sql"UPDATE auth_two_factors SET last_totp_step = $step, enabled_at_ms = ${Option<i64>.Some(ts)} WHERE user_id = $uid".exec()).is_err() {
+
+    if (try sql"DELETE FROM auth_verifications WHERE id = ${pending_row.id}".exec()).is_err() {
         fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES($uid, ${staged.secret_enc}, $step, ${Option<i64>.Some(ts)})".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let none_i64: Option<i64> = .None
+    for idx in 0..staged.recovery_code_hashes.len() {
+        let rid = auth.random_id("rc")?
+        let chash = staged.recovery_code_hashes[idx].clone()
+        if (try sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES($rid, $uid, $chash, $none_i64)".exec()).is_err() {
+            fail auth.Error.Internal
+        }
     }
     if (try sql"UPDATE auth_users SET two_factor_enabled = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
         fail auth.Error.Internal
@@ -231,6 +274,9 @@ priv fn eval_two_factor_disable() -> http.Response needs { auth.StepUp, sql.Db, 
     let step_up = auth.StepUp.current()
     let uid = step_up.user().id
     let ts = auth.now_ms()
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_pending_setup"}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
     if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
         fail auth.Error.Internal
     }

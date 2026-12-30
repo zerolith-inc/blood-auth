@@ -376,7 +376,8 @@ priv fn eval_sso_register(
 ) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let proof = auth.SignedIn.current()
     let input = decode_body<SsoRegisterInput>(req)?
-    OrgService.require_admin(proof.user().id, input.org_id)?
+    let def_role = input.default_role ?? "member"
+    OrgService.require_role_grantable(proof.user().id, input.org_id, def_role)?
     let domain = auth.normalize_email(input.domain)
     if domain.is_empty() || (input.kind != "saml" && input.kind != "oidc") {
         fail auth.Error.BadRequest
@@ -396,10 +397,6 @@ priv fn eval_sso_register(
     let dom_tok = auth.random_token("sso_dom_")?
     let dom_tok_hash = auth.sha256_str_hex(dom_tok)
     let ts = auth.now_ms()
-    let def_role = input.default_role ?? "member"
-    if def_role == "owner" {
-        OrgService.require_owner(proof.user().id, input.org_id)?
-    }
     let secret_enc: Option<str> = match input.oidc_client_secret {
         .Some(sec) => if sec.is_empty() { .None } else { .Some(auth.seal_field(config, "blood-auth.sso-oidc.v1|$pid", std.bytes.of_str(sec).view_of())?) },
         .None => .None,
