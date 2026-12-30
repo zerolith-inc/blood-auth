@@ -61,7 +61,24 @@ priv struct InvitationRow {
     pub org_id: str,
     pub email_normalized: str,
     pub role: str,
+    pub inviter_user_id: str,
     pub expires_at_ms: i64,
+    pub accepted_at_ms: Option<i64>,
+    pub revoked_at_ms: Option<i64>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InvitationView {
+    pub id: str,
+    pub org_id: str,
+    pub email: str,
+    pub role: str,
+    pub inviter_user_id: str,
+    pub expires_at_ms: i64,
+    @std.Json(omit_empty)
+    pub accepted_at_ms: Option<i64> = .None,
+    @std.Json(omit_empty)
+    pub revoked_at_ms: Option<i64> = .None,
 }
 
 @derive(sql.Row)
@@ -120,6 +137,100 @@ priv fn count_org_owners(org_id: str) -> u64 needs { sql.Db } fails { auth.Error
         }
     }
     n
+}
+
+priv fn count_org_members(org_id: str) -> u64 needs { sql.Db } fails { auth.Error } {
+    let rows_opt: Option<Vec<MemberRow>> = try sql"SELECT id, org_id, user_id, roles_json, created_at_ms FROM auth_members WHERE org_id = $org_id".query_as<MemberRow>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    rows.len()
+}
+
+pub fn find_organization_by_id(org_id: str) -> Option<Organization> needs { sql.Db } fails { auth.Error } {
+    let res: Option<Option<Organization>> = try sql"SELECT id, name, slug, created_at_ms FROM auth_organizations WHERE id = $org_id".query_opt<Organization>()
+    match res {
+        .Some(opt) => opt,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn user_blocks_deletion_as_sole_org_owner(
+    snap: auth.CatalogSnapshot,
+    user_id: str,
+) -> bool needs { sql.Db } fails { auth.Error } {
+    if !snap.has_plugin("organization") {
+        return false
+    }
+    let rows_opt: Option<Vec<MemberRow>> = try sql"SELECT id, org_id, user_id, roles_json, created_at_ms FROM auth_members WHERE user_id = $user_id".query_as<MemberRow>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if is_org_owner_roles(decode_string_list(r.roles_json)) {
+            if count_org_members(r.org_id.clone())? > 1 && count_org_owners(r.org_id)? <= 1 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn delete_organization_cascade(
+    snap: auth.CatalogSnapshot,
+    org_id: str,
+) -> i64 needs { sql.Db } fails { auth.Error } {
+    if snap.has_plugin("sso") {
+        if (try sql"DELETE FROM auth_sso_replay WHERE provider_id IN (SELECT id FROM auth_sso_providers WHERE org_id = $org_id)".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"DELETE FROM auth_sso_providers WHERE org_id = $org_id".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("api-key") {
+        if (try sql"DELETE FROM auth_api_keys WHERE org_id = $org_id".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("role") {
+        if (try sql"DELETE FROM auth_org_roles WHERE org_id = $org_id".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("team") {
+        if (try sql"DELETE FROM auth_team_members WHERE org_id = $org_id".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"DELETE FROM auth_teams WHERE org_id = $org_id".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if (try sql"DELETE FROM auth_invitations WHERE org_id = $org_id".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_members WHERE org_id = $org_id".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let deleted_opt: Option<i64> = try sql"DELETE FROM auth_organizations WHERE id = $org_id".exec()
+    match deleted_opt {
+        .Some(n) => n,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn cleanup_solo_orgs_before_user_delete(
+    snap: auth.CatalogSnapshot,
+    user_id: str,
+) needs { sql.Db } fails { auth.Error } {
+    if !snap.has_plugin("organization") {
+        return
+    }
+    let rows_opt: Option<Vec<MemberRow>> = try sql"SELECT id, org_id, user_id, roles_json, created_at_ms FROM auth_members WHERE user_id = $user_id".query_as<MemberRow>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    for i in 0..rows.len() {
+        let oid = rows[i].org_id.clone()
+        if count_org_members(oid)? <= 1 {
+            let _ = delete_organization_cascade(snap, oid)?
+        }
+    }
 }
 
 priv fn is_builtin_role_name(name: str) -> bool {
@@ -287,13 +398,43 @@ priv struct OrgListOutput { pub organizations: Vec<Organization> }
 @derive(std.Json)
 priv struct OrgIdInput { pub org_id: str = "" }
 @derive(std.Json)
-priv struct OrgInviteInput { pub org_id: str, pub email: str, pub role: str }
+priv struct OrgUpdateInput {
+    pub org_id: str,
+    pub name: Option<str> = .None,
+    pub slug: Option<str> = .None,
+}
+@derive(std.Json)
+priv struct OrgInviteInput {
+    pub org_id: str,
+    pub email: str,
+    pub role: str,
+    pub callback_url: Option<str> = .None,
+}
 @derive(std.Json)
 priv struct OrgInviteOutput { pub invitation_id: str, pub token: str }
+@derive(std.Json)
+priv struct OrgInvitationsOutput { pub invitations: Vec<InvitationView> }
+@derive(std.Json)
+priv struct OrgInvitationActionInput {
+    pub org_id: str,
+    pub invitation_id: str,
+    pub callback_url: Option<str> = .None,
+}
 @derive(std.Json)
 priv struct AcceptInviteInput { pub token: str }
 @derive(std.Json)
 priv struct AcceptInviteOutput { pub ok: bool, pub org_id: str }
+@derive(std.Json)
+priv struct InvitePreviewOutput {
+    pub valid: bool,
+    pub invitation_id: str,
+    pub org_id: str,
+    pub org_name: str,
+    pub org_slug: str,
+    pub email: str,
+    pub role: str,
+    pub expires_at_ms: i64,
+}
 @derive(std.Json)
 priv struct OrgMembersOutput { pub members: Vec<MemberView> }
 @derive(std.Json)
@@ -419,27 +560,302 @@ priv fn eval_org_set_active(
     refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
 }
 
-priv fn eval_org_invite(
+priv fn eval_org_get(
     req: http.Request,
-) -> http.Response needs { auth.SignedIn, OrgService, auth.Mailer, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
     let proof = auth.SignedIn.current()
-    let input = decode_body<OrgInviteInput>(req)?
-    let inviter_id = proof.user().id
-    OrgService.require_role_grantable(inviter_id, input.org_id, input.role)?
-    let norm_email = auth.normalize_email(input.email)
-    if norm_email.is_empty() || !norm_email.contains("@") {
+    let oid = extract_org_id(req)?
+    let .Some(org) = find_organization_by_id(oid.clone())? else {
+        fail auth.Error.NotFound
+    }
+    if OrgService.member_roles(oid, proof.user().id)?.is_none() {
+        fail auth.Error.Forbidden
+    }
+    http.Response.json(200, OrgCreateOutput { organization: org })
+}
+
+priv fn eval_org_update(
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<OrgUpdateInput>(req)?
+    OrgService.require_admin(proof.user().id, input.org_id.clone())?
+    let .Some(existing) = find_organization_by_id(input.org_id.clone())? else {
+        fail auth.Error.NotFound
+    }
+    let next_name = match input.name {
+        .Some(n) => {
+            let t = n.trim()
+            if t.is_empty() { fail auth.Error.BadRequest }
+            t
+        },
+        .None => existing.name,
+    }
+    let next_slug = match input.slug {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { fail auth.Error.BadRequest }
+            t
+        },
+        .None => existing.slug,
+    }
+    match try sql"UPDATE auth_organizations SET name = $next_name, slug = $next_slug WHERE id = ${input.org_id}".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    http.Response.json(200, OrgCreateOutput {
+        organization: Organization {
+            id: existing.id,
+            name: next_name,
+            slug: next_slug,
+            created_at_ms: existing.created_at_ms,
+        },
+    })
+}
+
+priv fn detach_user_from_org_teams_and_sessions(
+    snap: auth.CatalogSnapshot,
+    org_id: str,
+    user_id: str,
+    ts: i64,
+) needs { sql.Db } fails { auth.Error } {
+    if snap.has_plugin("team") {
+        if (try sql"DELETE FROM auth_team_members WHERE org_id = $org_id AND user_id = $user_id".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE user_id = $user_id AND (org_active_id = $org_id OR team_active_id IN (SELECT id FROM auth_teams WHERE org_id = $org_id))".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE user_id = $user_id AND org_active_id = $org_id".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+}
+
+priv fn clear_cookie_active_org_if_matches(
+    move resp: http.Response,
+    snap: auth.CatalogSnapshot,
+    proof: auth.SignedInProof,
+    org_id: str,
+    ts: i64,
+) -> http.Response needs { auth.Settings, crypto.Crypto, std.sys.Random } {
+    let ses = proof.session()
+    if ses.ext_value("organization", "active_org_id") != .Some(org_id.clone()) {
+        return resp
+    }
+    let next_exts = ses.extensions.clone()
+    auth.set_session_ext(mut next_exts, "organization", "active_org_id", .None)
+    if snap.has_plugin("team") {
+        auth.set_session_ext(mut next_exts, "team", "active_team_id", .None)
+    }
+    let updated_rec = auth.SessionRecord {
+        id: ses.id,
+        user_id: ses.user_id,
+        token_hash: ses.token_hash,
+        expires_at_ms: ses.expires_at_ms,
+        mfa_verified_at_ms: ses.mfa_verified_at_ms,
+        extensions: next_exts,
+        created_at_ms: ses.created_at_ms,
+        updated_at_ms: ts,
+    }
+    refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
+}
+
+priv fn eval_org_delete(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<OrgIdInput>(req)?
+    if input.org_id.is_empty() {
         fail auth.Error.BadRequest
     }
+    let actor = auth.Actor.Session {
+        user: proof.user(),
+        session: proof.session(),
+        raw_token: proof.raw_token(),
+        via_cookie: proof.via_cookie(),
+        from_cache: false,
+    }
+    OrgService.require_permission(actor, input.org_id, "organization:delete")?
+    let ts = auth.now_ms()
+    if snap.has_plugin("team") {
+        if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE org_active_id = ${input.org_id} OR team_active_id IN (SELECT id FROM auth_teams WHERE org_id = ${input.org_id})".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE org_active_id = ${input.org_id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let deleted = delete_organization_cascade(snap, input.org_id)?
+    if deleted == 0 {
+        fail auth.Error.NotFound
+    }
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    clear_cookie_active_org_if_matches(move resp, snap, proof, input.org_id, ts)
+}
+
+priv fn eval_org_invite(
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, auth.Mailer, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<OrgInviteInput>(req)?
+    let inviter = proof.user()
+    OrgService.require_role_grantable(inviter.id.clone(), input.org_id.clone(), input.role.clone())?
+    let .Some(org) = find_organization_by_id(input.org_id.clone())? else {
+        fail auth.Error.NotFound
+    }
+    let norm_email = auth.normalize_email(input.email)
+    if norm_email.is_empty() || !norm_email.contains("@") || auth.is_internal_synthetic_email(norm_email) {
+        fail auth.Error.BadRequest
+    }
+    let config = auth.Settings.get()
+    let valid_cb = validate_optional_callback_url(config, input.callback_url)?
     let inv_id = auth.random_id("inv")?
     let raw_tok = auth.random_token("inv_tok_")?
     let tok_hash = auth.sha256_str_hex(raw_tok)
     let exp = auth.now_ms() + 86_400_000
     let none_i64: Option<i64> = .None
-    if (try sql"INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms) VALUES($inv_id, ${input.org_id}, $norm_email, ${input.role}, $tok_hash, $inviter_id, $exp, $none_i64, $none_i64)".exec()).is_err() {
+    if (try sql"INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms) VALUES($inv_id, ${input.org_id}, $norm_email, ${input.role}, $tok_hash, ${inviter.id}, $exp, $none_i64, $none_i64)".exec()).is_err() {
         fail auth.Error.Internal
     }
-    auth.Mailer.send("org_invite", input.email.trim(), raw_tok)?
+    let invite_base = match valid_cb {
+        .Some(cb) => expand_callback_url(config, cb),
+        .None => "${config.base_url}/api/auth/organization/accept-invite",
+    }
+    let invite_url = build_action_mail_url(invite_base, raw_tok)
+    auth.Mailer.send(auth.MailMessage {
+        to: input.email.trim(),
+        expires_at_ms: exp,
+        payload: .OrganizationInvite {
+            org_id: org.id,
+            org_name: org.name,
+            org_slug: org.slug,
+            role: input.role,
+            inviter_name: inviter.name,
+            inviter_email: inviter.email,
+            token: raw_tok.clone(),
+            url: invite_url,
+        },
+    })?
     http.Response.json(201, OrgInviteOutput { invitation_id: inv_id, token: raw_tok })
+}
+
+priv fn eval_org_invitations(
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let oid = extract_org_id(req)?
+    OrgService.require_admin(proof.user().id, oid.clone())?
+    let rows_opt: Option<Vec<InvitationRow>> = try sql"SELECT id, org_id, email_normalized, role, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms FROM auth_invitations WHERE org_id = $oid ORDER BY id ASC".query_as<InvitationRow>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    let out: Vec<InvitationView> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push(InvitationView {
+            id: r.id,
+            org_id: r.org_id,
+            email: r.email_normalized,
+            role: r.role,
+            inviter_user_id: r.inviter_user_id,
+            expires_at_ms: r.expires_at_ms,
+            accepted_at_ms: r.accepted_at_ms,
+            revoked_at_ms: r.revoked_at_ms,
+        })
+    }
+    http.Response.json(200, OrgInvitationsOutput { invitations: out })
+}
+
+priv fn eval_org_cancel_invite(
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<OrgInvitationActionInput>(req)?
+    OrgService.require_admin(proof.user().id, input.org_id.clone())?
+    let ts = auth.now_ms()
+    let upd_opt: Option<i64> = try sql"UPDATE auth_invitations SET revoked_at_ms = ${Option<i64>.Some(ts)} WHERE id = ${input.invitation_id} AND org_id = ${input.org_id} AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL".exec()
+    if (upd_opt ?? 0) != 1 {
+        fail auth.Error.NotFound
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+priv fn eval_org_resend_invite(
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, auth.Mailer, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<OrgInvitationActionInput>(req)?
+    let inviter = proof.user()
+    OrgService.require_admin(inviter.id.clone(), input.org_id.clone())?
+    let .Some(org) = find_organization_by_id(input.org_id.clone())? else {
+        fail auth.Error.NotFound
+    }
+    let inv_opt: Option<Option<InvitationRow>> = try sql"SELECT id, org_id, email_normalized, role, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms FROM auth_invitations WHERE id = ${input.invitation_id} AND org_id = ${input.org_id} AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL".query_opt<InvitationRow>()
+    let .Some(.Some(inv)) = inv_opt else {
+        fail auth.Error.NotFound
+    }
+    OrgService.require_role_grantable(inviter.id, input.org_id.clone(), inv.role.clone())?
+    let config = auth.Settings.get()
+    let valid_cb = validate_optional_callback_url(config, input.callback_url)?
+    let raw_tok = auth.random_token("inv_tok_")?
+    let tok_hash = auth.sha256_str_hex(raw_tok)
+    let exp = auth.now_ms() + 86_400_000
+    let upd_opt: Option<i64> = try sql"UPDATE auth_invitations SET token_hash = $tok_hash, expires_at_ms = $exp WHERE id = ${inv.id} AND org_id = ${input.org_id} AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL".exec()
+    if (upd_opt ?? 0) != 1 {
+        fail auth.Error.Conflict
+    }
+    let invite_base = match valid_cb {
+        .Some(cb) => expand_callback_url(config, cb),
+        .None => "${config.base_url}/api/auth/organization/accept-invite",
+    }
+    let invite_url = build_action_mail_url(invite_base, raw_tok)
+    auth.Mailer.send(auth.MailMessage {
+        to: inv.email_normalized,
+        expires_at_ms: exp,
+        payload: .OrganizationInvite {
+            org_id: org.id,
+            org_name: org.name,
+            org_slug: org.slug,
+            role: inv.role,
+            inviter_name: inviter.name,
+            inviter_email: inviter.email,
+            token: raw_tok.clone(),
+            url: invite_url,
+        },
+    })?
+    http.Response.json(200, OrgInviteOutput { invitation_id: inv.id, token: raw_tok })
+}
+
+pub fn handle_org_accept_invite_get(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let .Some(token) = query_param(req, "token") else { fail auth.Error.BadRequest }
+    let ts = auth.now_ms()
+    let tok_hash = auth.sha256_str_hex(token)
+    let inv_opt: Option<Option<InvitationRow>> = try sql"SELECT id, org_id, email_normalized, role, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms FROM auth_invitations WHERE token_hash = $tok_hash AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL AND expires_at_ms > $ts".query_opt<InvitationRow>()
+    let .Some(.Some(inv)) = inv_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let .Some(org) = find_organization_by_id(inv.org_id)? else {
+        fail auth.Error.NotFound
+    }
+    let config = auth.Settings.get()
+    if query_param(req, "callback_url") is .Some(qcb) {
+        if validate_optional_callback_url(config, .Some(qcb))? is .Some(cb) {
+            return http.Response.empty(302).with_header("Location", build_action_mail_url(cb, token))
+        }
+    }
+    http.Response.json(200, InvitePreviewOutput {
+        valid: true,
+        invitation_id: inv.id,
+        org_id: org.id,
+        org_name: org.name,
+        org_slug: org.slug,
+        email: inv.email_normalized,
+        role: inv.role,
+        expires_at_ms: inv.expires_at_ms,
+    })
 }
 
 priv fn eval_org_accept_invite(
@@ -453,14 +869,14 @@ priv fn eval_org_accept_invite(
     let user = proof.user()
     let ts = auth.now_ms()
     let tok_hash = auth.sha256_str_hex(input.token)
-    let inv_opt: Option<Option<InvitationRow>> = try sql"SELECT id, org_id, email_normalized, role, expires_at_ms FROM auth_invitations WHERE token_hash = $tok_hash AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL AND expires_at_ms > $ts".query_opt<InvitationRow>()
+    let inv_opt: Option<Option<InvitationRow>> = try sql"SELECT id, org_id, email_normalized, role, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms FROM auth_invitations WHERE token_hash = $tok_hash AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL AND expires_at_ms > $ts".query_opt<InvitationRow>()
     let .Some(.Some(inv)) = inv_opt else {
         fail auth.Error.Unauthorized
     }
     if inv.email_normalized != user.email_normalized {
         fail auth.Error.Forbidden
     }
-    let claimed_opt: Option<i64> = try sql"UPDATE auth_invitations SET accepted_at_ms = ${Option<i64>.Some(ts)} WHERE id = ${inv.id} AND accepted_at_ms IS NULL".exec()
+    let claimed_opt: Option<i64> = try sql"UPDATE auth_invitations SET accepted_at_ms = ${Option<i64>.Some(ts)} WHERE id = ${inv.id} AND token_hash = $tok_hash AND accepted_at_ms IS NULL AND revoked_at_ms IS NULL AND expires_at_ms > $ts".exec()
     if (claimed_opt ?? 0) != 1 {
         fail auth.Error.Unauthorized
     }
@@ -509,41 +925,45 @@ priv fn eval_org_remove_member(
         }
     }
     let ts = auth.now_ms()
-    if snap.has_plugin("team") {
-        if (try sql"DELETE FROM auth_team_members WHERE org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
-            fail auth.Error.Internal
-        }
-        if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE user_id = ${input.user_id} AND (org_active_id = ${input.org_id} OR team_active_id IN (SELECT id FROM auth_teams WHERE org_id = ${input.org_id}))".exec()).is_err() {
-            fail auth.Error.Internal
-        }
-    }
-    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE user_id = ${input.user_id} AND org_active_id = ${input.org_id}".exec()).is_err() {
-        fail auth.Error.Internal
-    }
+    detach_user_from_org_teams_and_sessions(snap, input.org_id, input.user_id, ts)?
     if (try sql"DELETE FROM auth_members WHERE org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
         fail auth.Error.Internal
     }
     let resp = http.Response.json(200, OkEnvelope { ok: true })
-    let ses = proof.session()
-    if actor_uid == input.user_id && ses.ext_value("organization", "active_org_id") == .Some(input.org_id) {
-        let next_exts = ses.extensions.clone()
-        auth.set_session_ext(mut next_exts, "organization", "active_org_id", .None)
-        if snap.has_plugin("team") {
-            auth.set_session_ext(mut next_exts, "team", "active_team_id", .None)
-        }
-        let updated_rec = auth.SessionRecord {
-            id: ses.id,
-            user_id: ses.user_id,
-            token_hash: ses.token_hash,
-            expires_at_ms: ses.expires_at_ms,
-            mfa_verified_at_ms: ses.mfa_verified_at_ms,
-            extensions: next_exts,
-            created_at_ms: ses.created_at_ms,
-            updated_at_ms: ts,
-        }
-        return refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
+    if actor_uid == input.user_id {
+        return clear_cookie_active_org_if_matches(move resp, snap, proof, input.org_id, ts)
     }
     resp
+}
+
+priv fn eval_org_leave(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<OrgIdInput>(req)?
+    if input.org_id.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let uid = proof.user().id
+    let .Some(my_roles) = OrgService.member_roles(input.org_id, uid)? else {
+        fail auth.Error.Forbidden
+    }
+    let mem_count = count_org_members(input.org_id)?
+    if mem_count > 1 && is_org_owner_roles(my_roles) && count_org_owners(input.org_id)? <= 1 {
+        fail auth.Error.Conflict
+    }
+    let ts = auth.now_ms()
+    detach_user_from_org_teams_and_sessions(snap, input.org_id, uid, ts)?
+    if mem_count <= 1 {
+        let _ = delete_organization_cascade(snap, input.org_id)?
+    } else {
+        if (try sql"DELETE FROM auth_members WHERE org_id = ${input.org_id} AND user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    clear_cookie_active_org_if_matches(move resp, snap, proof, input.org_id, ts)
 }
 
 pub fn organization_schema() -> auth.PluginSchema {
@@ -605,11 +1025,18 @@ pub fn organization_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("organization", "create", .Post, "/organization/create", [auth.req_field("name", "string"), auth.req_field("slug", "string")], [auth.req_field("organization", "Organization")]),
         ep("organization", "list", .Get, "/organization/list", [], [auth.req_field("organizations", "Organization[]")]),
+        ep("organization", "get", .Get, "/organization/get", [auth.req_field("org_id", "string")], [auth.req_field("organization", "Organization")]),
+        ep("organization", "update", .Post, "/organization/update", [auth.req_field("org_id", "string"), auth.opt_field("name", "string"), auth.opt_field("slug", "string")], [auth.req_field("organization", "Organization")]),
+        ep("organization", "delete", .Post, "/organization/delete", [auth.req_field("org_id", "string")], [auth.req_field("ok", "boolean")]),
         ep("organization", "setActive", .Post, "/organization/set-active", [auth.req_field("org_id", "string")], [auth.req_field("ok", "boolean")]),
-        ep("organization", "invite", .Post, "/organization/invite", [auth.req_field("org_id", "string"), auth.req_field("email", "string"), auth.req_field("role", "string")], [auth.req_field("invitation_id", "string"), auth.req_field("token", "string")]),
+        ep("organization", "invite", .Post, "/organization/invite", [auth.req_field("org_id", "string"), auth.req_field("email", "string"), auth.req_field("role", "string"), auth.opt_field("callback_url", "string")], [auth.req_field("invitation_id", "string"), auth.req_field("token", "string")]),
+        ep("organization", "invitations", .Get, "/organization/invitations", [auth.req_field("org_id", "string")], [auth.req_field("invitations", "Invitation[]")]),
+        ep("organization", "cancelInvite", .Post, "/organization/cancel-invite", [auth.req_field("org_id", "string"), auth.req_field("invitation_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("organization", "resendInvite", .Post, "/organization/resend-invite", [auth.req_field("org_id", "string"), auth.req_field("invitation_id", "string"), auth.opt_field("callback_url", "string")], [auth.req_field("invitation_id", "string"), auth.req_field("token", "string")]),
         ep("organization", "acceptInvite", .Post, "/organization/accept-invite", [auth.req_field("token", "string")], [auth.req_field("ok", "boolean"), auth.req_field("org_id", "string")]),
         ep("organization", "members", .Get, "/organization/members", [auth.req_field("org_id", "string")], [auth.req_field("members", "Member[]")]),
         ep("organization", "removeMember", .Post, "/organization/remove-member", [auth.req_field("org_id", "string"), auth.req_field("user_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("organization", "leave", .Post, "/organization/leave", [auth.req_field("org_id", "string")], [auth.req_field("ok", "boolean")]),
     ]
 }
 
@@ -660,9 +1087,13 @@ pub layer OrganizationPlugin: auth.Catalog needs {
         auth.Catalog.routes(mut b)?
         let specs = organization_endpoints()
         auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+        b.add(.Get, "/api/auth/organization/accept-invite", auth.route_key(.Get, "/api/auth/organization/accept-invite"))?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.route_key(.Get, "/api/auth/organization/accept-invite") {
+            return .Some(handle_org_accept_invite_get(req)?)
+        }
         if route_id == auth.endpoint_id_key("organization.create") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_create(snap, req)? }
@@ -673,6 +1104,21 @@ pub layer OrganizationPlugin: auth.Catalog needs {
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_list()? }
             return .Some(resp)
         }
+        if route_id == auth.endpoint_id_key("organization.get") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_get(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("organization.update") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_update(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("organization.delete") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_delete(snap, req)? }
+            return .Some(resp)
+        }
         if route_id == auth.endpoint_id_key("organization.setActive") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_set_active(snap, req)? }
@@ -681,6 +1127,21 @@ pub layer OrganizationPlugin: auth.Catalog needs {
         if route_id == auth.endpoint_id_key("organization.invite") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_invite(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("organization.invitations") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_invitations(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("organization.cancelInvite") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_cancel_invite(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("organization.resendInvite") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_resend_invite(req)? }
             return .Some(resp)
         }
         if route_id == auth.endpoint_id_key("organization.acceptInvite") {
@@ -696,6 +1157,11 @@ pub layer OrganizationPlugin: auth.Catalog needs {
         if route_id == auth.endpoint_id_key("organization.removeMember") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_remove_member(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("organization.leave") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_leave(snap, req)? }
             return .Some(resp)
         }
         auth.Catalog.dispatch(snap, route_id, req)?

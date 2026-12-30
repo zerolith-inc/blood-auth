@@ -103,7 +103,7 @@ test "core schema topological sort, migration checksum tamper rejection, and cus
         assert ordered[1].id == "organization"
 
         let applied1 = run_migrations([s_org.clone(), s_core.clone()], .Sqlite, 1000)?
-        assert applied1 == 2
+        assert applied1 == 3
         let applied2 = run_migrations([s_org.clone(), s_core.clone()], .Sqlite, 2000)?
         assert applied2 == 0
 

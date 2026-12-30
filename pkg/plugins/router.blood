@@ -1,10 +1,12 @@
-/// Official preset `bundle` definitions (`CoreEpBundle`, `B2bOnlyBundle`, `Full10Bundle`)
+/// Official preset `bundle` definitions (`CoreEpBundle`, `B2bOnlyBundle`, `Full14Bundle`)
 /// composing `auth.Core` and official plugins without demo or test application routes (`DESIGN.md` §2.1).
 namespace auth.plugins
 
 /// Minimal Core + `email-password` composition bundle (`core_ep`).
 pub bundle CoreEpBundle = {
     auth.NoApiKeyHook,
+    auth.NoAuthHooks,
+    auth.NoRateLimitHook,
     auth.Core,
     EmailPasswordPlugin,
 }
@@ -12,6 +14,8 @@ pub bundle CoreEpBundle = {
 /// B2B multi-tenant RBAC + API key + SSO composition bundle (`b2b_only`).
 pub bundle B2bOnlyBundle = {
     LiveApiKeyHook,
+    auth.NoAuthHooks,
+    auth.NoRateLimitHook,
     OrgLive,
     auth.Core,
     EmailPasswordPlugin,
@@ -22,9 +26,11 @@ pub bundle B2bOnlyBundle = {
     SsoPlugin,
 }
 
-/// Full 10-plugin composition bundle (`full_10`).
-pub bundle Full10Bundle = {
+/// Full 14-plugin composition bundle (`full_14`).
+pub bundle Full14Bundle = {
     LiveApiKeyHook,
+    auth.NoAuthHooks,
+    auth.NoRateLimitHook,
     OrgLive,
     auth.Core,
     EmailPasswordPlugin,
@@ -37,4 +43,8 @@ pub bundle Full10Bundle = {
     RolePlugin,
     ApiKeyPlugin,
     SsoPlugin,
+    AccountPlugin,
+    EmailOtpPlugin,
+    AdminPlugin,
+    AnonymousPlugin,
 }

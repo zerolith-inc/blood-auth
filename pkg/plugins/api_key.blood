@@ -147,6 +147,9 @@ pub layer LiveApiKeyHook: auth.ApiKeyHook needs { auth.Settings, sql.Db } {
         let .Some(row) = verify_api_key_record(config.api_key_prefix, raw_key, now_ms) else {
             fail auth.Error.Unauthorized
         }
+        if auth.is_user_disabled(row.owner_user_id.clone())? {
+            fail auth.Error.Forbidden
+        }
         if row.rate_limit_max is .Some(max_req) {
             let win_ms = row.rate_limit_window_ms ?? 60_000
             if max_req <= 0 || win_ms <= 0 {
@@ -260,7 +263,15 @@ pub fn handle_api_key_verify(
     let input = decode_body<ApiKeyVerifyInput>(req)?
     let config = auth.Settings.get()
     let ts = auth.now_ms()
-    let valid = verify_api_key_record(config.api_key_prefix, input.key, ts).is_some()
+    let valid = match verify_api_key_record(config.api_key_prefix, input.key, ts) {
+        .Some(row) => {
+            if auth.is_user_disabled(row.owner_user_id)? {
+                fail auth.Error.Forbidden
+            }
+            true
+        },
+        .None => false,
+    }
     http.Response.json(200, ApiKeyVerifyOutput { valid })
 }
 

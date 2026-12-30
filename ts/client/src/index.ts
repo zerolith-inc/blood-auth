@@ -79,6 +79,51 @@ export interface AuthSsoProviderMeta {
   readonly created_at_ms: number;
 }
 
+export interface AuthSessionInfo {
+  readonly id: string;
+  readonly user_id: string;
+  readonly ip_address?: string | null;
+  readonly user_agent?: string | null;
+  readonly expires_at_ms: number;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly current: boolean;
+}
+
+export interface AuthLinkedAccount {
+  readonly id: string;
+  readonly provider_id: string;
+  readonly account_id: string;
+  readonly scope?: string | null;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface AuthInvitationMeta {
+  readonly id: string;
+  readonly org_id: string;
+  readonly email: string;
+  readonly role: string;
+  readonly inviter_user_id: string;
+  readonly expires_at_ms: number;
+  readonly accepted_at_ms?: number | null;
+  readonly revoked_at_ms?: number | null;
+}
+
+export interface AuthAdminUser {
+  readonly id: string;
+  readonly email: string;
+  readonly email_verified: boolean;
+  readonly name: string;
+  readonly image?: string | null;
+  readonly is_admin: boolean;
+  readonly disabled: boolean;
+  readonly banned_at_ms?: number | null;
+  readonly ban_reason?: string | null;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
 export interface AuthClientOptions {
   readonly baseUrl: string;
   readonly origin?: string;

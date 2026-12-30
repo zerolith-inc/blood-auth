@@ -1,0 +1,545 @@
+/// Official `account` wrapping `Catalog` plugin (`listSessions`, `revokeSession`,
+/// `revokeOtherSessions`, `updateProfile` with cookie-cache refresh, `requestEmailChange` &
+/// `verifyEmailChange`, `listAccounts`, `unlinkAccount` with last-credential lockout defense, and
+/// `deleteUser` with sole-owner protection and `AuthHooks` lifecycle callbacks).
+namespace auth.plugins
+
+@derive(sql.Row)
+priv struct SessionMetaRow {
+    pub id: str,
+    pub user_id: str,
+    pub ip_address: Option<str>,
+    pub user_agent: Option<str>,
+    pub expires_at_ms: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionInfoView {
+    pub id: str,
+    pub user_id: str,
+    @std.Json(omit_empty)
+    pub ip_address: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub user_agent: Option<str> = .None,
+    pub expires_at_ms: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub current: bool,
+}
+
+@derive(std.Json)
+priv struct ListSessionsOutput {
+    pub sessions: Vec<SessionInfoView>,
+}
+
+@derive(std.Json)
+priv struct RevokeSessionInput {
+    pub session_id: str,
+}
+
+@derive(std.Json)
+priv struct UpdateProfileInput {
+    pub name: Option<str> = .None,
+    pub image: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct UserEnvelope {
+    pub user: auth.User,
+}
+
+@derive(std.Json)
+priv struct RequestEmailChangeInput {
+    pub new_email: str,
+    pub callback_url: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct VerifyEmailChangeInput {
+    pub token: str,
+}
+
+@derive(std.Json)
+priv struct EmailChangePayload {
+    pub display_email: str,
+    pub initiating_session_id: str,
+    pub callback_url: str = "",
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct LinkedAccountView {
+    pub id: str,
+    pub provider_id: str,
+    pub account_id: str,
+    @std.Json(omit_empty)
+    pub scope: Option<str> = .None,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+@derive(std.Json)
+priv struct LinkedAccountsOutput {
+    pub accounts: Vec<LinkedAccountView>,
+}
+
+@derive(std.Json)
+priv struct UnlinkAccountInput {
+    pub provider_id: str,
+}
+
+@derive(sql.Row)
+priv struct AccountIdOnlyRow {
+    pub id: str,
+}
+
+priv fn require_step_up_if_2fa_enabled(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+    proof: auth.SignedInProof,
+) needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    if proof.session().ext_value("admin", "impersonated_by").is_some() {
+        fail auth.Error.Forbidden
+    }
+    if snap.has_plugin("two-factor") && user_has_two_factor_enabled(proof.user().id)? {
+        let _ = auth.require_step_up_db(snap, req)?
+    }
+}
+
+priv fn eval_account_list_sessions() -> http.Response needs { auth.SignedIn, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let uid = proof.user().id
+    let cur_sid = proof.session().id
+    let ts = auth.now_ms()
+    let rows_opt: Option<Vec<SessionMetaRow>> = try sql"SELECT id, user_id, ip_address, user_agent, expires_at_ms, created_at_ms, updated_at_ms FROM auth_sessions WHERE user_id = $uid AND expires_at_ms > $ts ORDER BY created_at_ms ASC".query_as<SessionMetaRow>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    let out: Vec<SessionInfoView> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let is_cur = r.id == cur_sid
+        out.push(SessionInfoView {
+            id: r.id,
+            user_id: r.user_id,
+            ip_address: r.ip_address,
+            user_agent: r.user_agent,
+            expires_at_ms: r.expires_at_ms,
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+            current: is_cur,
+        })
+    }
+    http.Response.json(200, ListSessionsOutput { sessions: out })
+}
+
+priv fn eval_account_revoke_session(
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<RevokeSessionInput>(req)?
+    if input.session_id.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let uid = proof.user().id
+    let cur_sid = proof.session().id
+    let del_opt: Option<i64> = try sql"DELETE FROM auth_sessions WHERE id = ${input.session_id} AND user_id = $uid".exec()
+    if (del_opt ?? 0) == 0 {
+        fail auth.Error.NotFound
+    }
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    if input.session_id == cur_sid && proof.via_cookie() {
+        return auth.clear_session_cookies(move resp, auth.Settings.get())
+    }
+    resp
+}
+
+priv fn eval_account_revoke_other_sessions() -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let uid = proof.user().id
+    let cur_sid = proof.session().id
+    if (try sql"DELETE FROM auth_sessions WHERE user_id = $uid AND id != $cur_sid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+priv fn eval_account_update_profile(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<UpdateProfileInput>(req)?
+    let user = proof.user()
+    let next_name = match input.name {
+        .Some(n) => {
+            let trimmed = n.trim()
+            if trimmed.is_empty() { fail auth.Error.BadRequest }
+            trimmed
+        },
+        .None => user.name.clone(),
+    }
+    let next_image: Option<str> = match input.image {
+        .Some(img) => {
+            let trimmed = img.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => user.image.clone(),
+    }
+    let ts = auth.now_ms()
+    if (try sql"UPDATE auth_users SET name = $next_name, image = $next_image, updated_at_ms = $ts WHERE id = ${user.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let updated_user = auth.User {
+        id: user.id,
+        email: user.email,
+        email_normalized: user.email_normalized,
+        email_verified: user.email_verified,
+        name: next_name,
+        image: next_image,
+        created_at_ms: user.created_at_ms,
+        updated_at_ms: ts,
+    }
+    let resp = http.Response.json(200, UserEnvelope { user: updated_user.clone() })
+    if !proof.via_cookie() {
+        return resp
+    }
+    let view = auth.session_to_view(proof.session(), snap.session_ext_columns.view_of())
+    auth.attach_session_cookies(move resp, auth.Settings.get(), proof.raw_token(), updated_user, view, ts)
+}
+
+priv fn eval_account_request_email_change(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, auth.ApiKeyHook, auth.RateLimitHook, auth.Mailer, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    require_step_up_if_2fa_enabled(snap, req, proof.clone())?
+    let input = decode_body<RequestEmailChangeInput>(req)?
+    let trimmed = input.new_email.trim()
+    let norm = auth.normalize_email(trimmed)
+    if norm.is_empty() || !norm.contains("@") || auth.is_internal_synthetic_email(norm) {
+        fail auth.Error.BadRequest
+    }
+    let config = auth.Settings.get()
+    let ts = auth.now_ms()
+    let user = proof.user()
+    auth.RateLimitHook.check("account.request_email_change", user.id.clone(), ts)?
+    if find_user_by_email(norm.clone())? is .Some(existing) {
+        if existing.id != user.id {
+            fail auth.Error.Conflict
+        }
+    }
+    let valid_cb = validate_optional_callback_url(config, input.callback_url)?
+    let payload_str = std.json.encode(EmailChangePayload {
+        display_email: trimmed.clone(),
+        initiating_session_id: proof.session().id,
+        callback_url: valid_cb ?? "",
+    })
+    let tok = auth.issue_verification(norm, "email_change", .Some(user.id.clone()), .Some(payload_str), 1_800_000)?
+    let url = build_action_mail_url("${config.base_url}/api/auth/account/verify-email-change", tok.clone())
+    auth.Mailer.send(auth.MailMessage {
+        to: trimmed.clone(),
+        expires_at_ms: ts + 1_800_000,
+        payload: .EmailChangeVerification {
+            user_id: user.id,
+            user_name: user.name,
+            new_email: trimmed,
+            token: tok,
+            url,
+        },
+    })?
+    http.Response.json(200, SentEnvelope { sent: true })
+}
+
+priv fn complete_verify_email_change_token(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+    token: str,
+    redirect_if_configured: bool,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let ver = auth.consume_verification("email_change", token)?
+    let .Some(uid) = ver.target_id else {
+        fail auth.Error.Unauthorized
+    }
+    let norm_new = ver.identifier.clone()
+    let .Some(raw_p) = ver.payload_json else {
+        fail auth.Error.Unauthorized
+    }
+    let .Ok(ep_obj) = (try std.json.decode<EmailChangePayload>(raw_p)) else {
+        fail auth.Error.Unauthorized
+    }
+    let display_email = if ep_obj.display_email.is_empty() { norm_new.clone() } else { ep_obj.display_email }
+    let init_sid: Option<str> = if ep_obj.initiating_session_id.is_empty() { .None } else { .Some(ep_obj.initiating_session_id) }
+    let stored_cb = ep_obj.callback_url
+    let ts = auth.now_ms()
+    match try sql"UPDATE auth_users SET email = $display_email, email_normalized = $norm_new, email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec() {
+        .Ok(n) => if n == 0 { fail auth.Error.NotFound },
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    let .Some(updated_user) = find_user_by_id(uid)? else {
+        fail auth.Error.NotFound
+    }
+    let config = auth.Settings.get()
+    let caller_sid: Option<str> = if req.bearer() is .Some(btok) {
+        match auth.lookup_session_db(snap, btok, ts)? {
+            .Some((u, s)) => if u.id == uid { .Some(s.id) } else { .None },
+            .None => .None,
+        }
+    } else if req.header("Cookie") is .Some(chdr) {
+        match auth.parse_cookie_value(chdr, auth.session_token_cookie_name(config)) {
+            .Some(ctok) => match auth.lookup_session_db(snap, ctok, ts)? {
+                .Some((u, s)) => if u.id == uid { .Some(s.id) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let keep_sid: Option<str> = match caller_sid {
+        .Some(sid) => .Some(sid),
+        .None => init_sid,
+    }
+    match keep_sid {
+        .Some(sid) => {
+            if (try sql"DELETE FROM auth_sessions WHERE user_id = $uid AND id != $sid".exec()).is_err() {
+                fail auth.Error.Internal
+            }
+        },
+        .None => auth.revoke_all_user_sessions(uid)?,
+    }
+    let resp = if redirect_if_configured && !stored_cb.is_empty() {
+        http.Response.empty(302).with_header("Location", stored_cb)
+    } else {
+        http.Response.json(200, UserEnvelope { user: updated_user.clone() })
+    }
+    if req.header("Cookie") is .Some(cookie_hdr) {
+        let tok_name = auth.session_token_cookie_name(config)
+        if auth.parse_cookie_value(cookie_hdr, tok_name) is .Some(cookie_tok) {
+            if auth.lookup_session_db(snap, cookie_tok, ts)? is .Some((fresh_u, fresh_s)) {
+                if fresh_u.id == uid {
+                    let view = auth.session_to_view(fresh_s, snap.session_ext_columns.view_of())
+                    return auth.attach_session_cookies(move resp, config, cookie_tok, updated_user, view, ts)
+                }
+            }
+        }
+    }
+    resp
+}
+
+pub fn handle_account_verify_email_change(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<VerifyEmailChangeInput>(req)?
+    complete_verify_email_change_token(snap, req, input.token, false)?
+}
+
+pub fn handle_account_verify_email_change_get(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let .Some(token) = query_param(req, "token") else { fail auth.Error.BadRequest }
+    complete_verify_email_change_token(snap, req, token, true)?
+}
+
+priv fn eval_account_list_linked() -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let uid = proof.user().id
+    let rows_opt: Option<Vec<LinkedAccountView>> = try sql"SELECT id, provider_id, account_id, scope, created_at_ms, updated_at_ms FROM auth_accounts WHERE user_id = $uid ORDER BY created_at_ms ASC".query_as<LinkedAccountView>()
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    http.Response.json(200, LinkedAccountsOutput { accounts: rows })
+}
+
+priv fn eval_account_unlink(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    if proof.session().ext_value("admin", "impersonated_by").is_some() {
+        fail auth.Error.Forbidden
+    }
+    let input = decode_body<UnlinkAccountInput>(req)?
+    if input.provider_id.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let uid = proof.user().id
+    let found_opt: Option<Option<AccountIdOnlyRow>> = try sql"SELECT id FROM auth_accounts WHERE user_id = $uid AND provider_id = ${input.provider_id}".query_opt<AccountIdOnlyRow>()
+    let .Some(.Some(_)) = found_opt else {
+        fail auth.Error.NotFound
+    }
+    if count_user_interactive_credentials(snap, uid.clone())? <= 1 {
+        fail auth.Error.Conflict
+    }
+    if (try sql"DELETE FROM auth_accounts WHERE user_id = $uid AND provider_id = ${input.provider_id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+priv fn eval_account_delete_user(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, auth.ApiKeyHook, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    require_step_up_if_2fa_enabled(snap.clone(), req, proof.clone())?
+    let user = proof.user()
+    let uid = user.id.clone()
+    if user_blocks_deletion_as_sole_org_owner(snap.clone(), uid.clone())? {
+        fail auth.Error.Conflict
+    }
+    auth.AuthHooks.before_user_delete(user)?
+    cleanup_solo_orgs_before_user_delete(snap, uid)?
+    if snap.has_plugin("team") {
+        if (try sql"DELETE FROM auth_team_members WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("organization") {
+        if (try sql"DELETE FROM auth_invitations WHERE inviter_user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"DELETE FROM auth_members WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("api-key") {
+        if (try sql"DELETE FROM auth_api_keys WHERE owner_user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("passkey") {
+        if (try sql"DELETE FROM auth_passkeys WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("two-factor") {
+        if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    auth.revoke_all_user_sessions(uid)?
+    if (try sql"DELETE FROM auth_accounts WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_users WHERE id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    auth.AuthHooks.after_user_delete(uid)?
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    if proof.via_cookie() {
+        return auth.clear_session_cookies(move resp, auth.Settings.get())
+    }
+    resp
+}
+
+pub fn account_endpoints() -> Vec<auth.PluginEndpoint> {
+    [
+        ep("account", "listSessions", .Get, "/account/sessions", [], [auth.req_field("sessions", "SessionInfo[]")]),
+        ep("account", "revokeSession", .Post, "/account/revoke-session", [auth.req_field("session_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("account", "revokeOtherSessions", .Post, "/account/revoke-other-sessions", [], [auth.req_field("ok", "boolean")]),
+        ep("account", "updateProfile", .Post, "/account/update-profile", [auth.opt_field("name", "string"), auth.opt_field("image", "string")], [auth.req_field("user", "User")]),
+        ep("account", "requestEmailChange", .Post, "/account/request-email-change", [auth.req_field("new_email", "string"), auth.opt_field("callback_url", "string")], [auth.req_field("sent", "boolean")]),
+        ep("account", "verifyEmailChange", .Post, "/account/verify-email-change", [auth.req_field("token", "string")], [auth.req_field("user", "User")]),
+        ep("account", "listAccounts", .Get, "/account/linked-accounts", [], [auth.req_field("accounts", "LinkedAccount[]")]),
+        ep("account", "unlinkAccount", .Post, "/account/unlink-account", [auth.req_field("provider_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("account", "deleteUser", .Post, "/account/delete-user", [], [auth.req_field("ok", "boolean")]),
+    ]
+}
+
+/// Composable `account` wrapping `Catalog` layer (`DESIGN.md` §5.11).
+pub layer AccountPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    auth.AuthHooks,
+    auth.RateLimitHook,
+    auth.Mailer,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("account")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(auth.PluginSchema { id: "account", depends_on: ["core"], migrations: [] })
+        out
+    }
+
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
+        let specs = account_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = account_endpoints()
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+        b.add(.Get, "/api/auth/account/verify-email-change", auth.route_key(.Get, "/api/auth/account/verify-email-change"))?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.route_key(.Get, "/api/auth/account/verify-email-change") {
+            return .Some(handle_account_verify_email_change_get(snap, req)?)
+        }
+        if route_id == auth.endpoint_id_key("account.listSessions") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_list_sessions()? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("account.revokeSession") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_revoke_session(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("account.revokeOtherSessions") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_revoke_other_sessions()? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("account.updateProfile") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_update_profile(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("account.requestEmailChange") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_request_email_change(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("account.verifyEmailChange") {
+            return .Some(handle_account_verify_email_change(snap, req)?)
+        }
+        if route_id == auth.endpoint_id_key("account.listAccounts") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_list_linked()? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("account.unlinkAccount") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_unlink(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("account.deleteUser") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_delete_user(snap, req)? }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}

@@ -1,0 +1,246 @@
+/// Official `email-otp` wrapping `Catalog` plugin (`send` & `verify` 6-digit CSPRNG email OTPs
+/// hashed with master-secret HMAC-SHA256, enforcing a 5-attempt permanent invalidation ceiling
+/// and 2FA challenge handoff).
+namespace auth.plugins
+
+@derive(std.Json)
+priv struct EmailOtpSendInput {
+    pub email: str,
+    pub purpose: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct EmailOtpVerifyInput {
+    pub email: str,
+    pub code: str,
+    pub purpose: Option<str> = .None,
+}
+
+@derive(sql.Row)
+priv struct EmailOtpRow {
+    pub id: str,
+    pub email_normalized: str,
+    pub purpose: str,
+    pub code_hash: str,
+    pub attempts: i64,
+    pub max_attempts: i64,
+}
+
+priv fn generate_six_digit_otp() -> str needs { std.sys.Random } fails { auth.Error } {
+    for _attempt in 0..32 {
+        let raw = auth.random_bytes(4)?
+        let val: u32 = (raw[0].to_u32() << 24)
+            | (raw[1].to_u32() << 16)
+            | (raw[2].to_u32() << 8)
+            | raw[3].to_u32()
+        if val < 4_290_000_000u32 {
+            let num = val % 1_000_000u32
+            let digits: [u8; 6] = [
+                ('0' + ((num / 100_000u32) % 10u32).to_u8()),
+                ('0' + ((num / 10_000u32) % 10u32).to_u8()),
+                ('0' + ((num / 1_000u32) % 10u32).to_u8()),
+                ('0' + ((num / 100u32) % 10u32).to_u8()),
+                ('0' + ((num / 10u32) % 10u32).to_u8()),
+                ('0' + (num % 10u32).to_u8()),
+            ]
+            if (try std.bytes.to_str(digits)) is .Ok(code_str) {
+                return code_str
+            }
+        }
+    }
+    fail auth.Error.Internal
+}
+
+priv struct EmailOtpHmacParams {
+    pub otp_id: str,
+    pub email_norm: str,
+    pub purpose: str,
+    pub code: str,
+}
+
+priv fn compute_email_otp_hmac(
+    config: auth.Config,
+    params: EmailOtpHmacParams,
+) -> str needs { crypto.Crypto } fails { auth.Error } {
+    let master = auth.master_secret_bytes(config)?
+    let msg = "blood-auth.email-otp.v1|${params.otp_id}|${params.email_norm}|${params.purpose}|${params.code}"
+    let .Ok(digest) = (try crypto.Crypto.hmac_sha256(master, std.bytes.of_str(msg).view_of())) else {
+        fail auth.Error.Internal
+    }
+    std.enc.hex_32(digest)
+}
+
+pub fn handle_email_otp_send(
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.RateLimitHook, auth.Mailer, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<EmailOtpSendInput>(req)?
+    let trimmed = input.email.trim()
+    let norm = auth.normalize_email(trimmed)
+    if norm.is_empty() || !norm.contains("@") || auth.is_internal_synthetic_email(norm) {
+        fail auth.Error.BadRequest
+    }
+    let purpose = match input.purpose {
+        .Some(p) => if p.trim().is_empty() { "sign_in" } else { p.trim() },
+        .None => "sign_in",
+    }
+    let config = auth.Settings.get()
+    let ts = auth.now_ms()
+    auth.RateLimitHook.check("email_otp.send", norm.clone(), ts)?
+
+    if (try sql"UPDATE auth_email_otps SET consumed_at_ms = ${Option<i64>.Some(ts)} WHERE email_normalized = $norm AND purpose = $purpose AND consumed_at_ms IS NULL".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let otp_id = auth.random_id("otp")?
+    let code = generate_six_digit_otp()?
+    let code_hash = compute_email_otp_hmac(config, EmailOtpHmacParams {
+        otp_id: otp_id.clone(),
+        email_norm: norm.clone(),
+        purpose: purpose.clone(),
+        code: code.clone(),
+    })?
+    let exp = ts + 600_000
+    let none_i64: Option<i64> = .None
+    if (try sql"INSERT INTO auth_email_otps(id, email_normalized, purpose, code_hash, attempts, max_attempts, expires_at_ms, consumed_at_ms, created_at_ms) VALUES($otp_id, $norm, $purpose, $code_hash, ${0i64}, ${5i64}, $exp, $none_i64, $ts)".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    auth.Mailer.send(auth.MailMessage {
+        to: trimmed,
+        expires_at_ms: exp,
+        payload: .EmailOtp { purpose, code },
+    })?
+    http.Response.json(200, SentEnvelope { sent: true })
+}
+
+pub fn handle_email_otp_verify(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.AuthHooks, auth.RateLimitHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<EmailOtpVerifyInput>(req)?
+    let trimmed = input.email.trim()
+    let norm = auth.normalize_email(trimmed)
+    let code_in = input.code.trim()
+    if norm.is_empty() || !norm.contains("@") || code_in.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let purpose = match input.purpose {
+        .Some(p) => if p.trim().is_empty() { "sign_in" } else { p.trim() },
+        .None => "sign_in",
+    }
+    let config = auth.Settings.get()
+    let ts = auth.now_ms()
+    auth.RateLimitHook.check("email_otp.verify", norm.clone(), ts)?
+
+    let row_opt: Option<Option<EmailOtpRow>> = try sql"SELECT id, email_normalized, purpose, code_hash, attempts, max_attempts FROM auth_email_otps WHERE email_normalized = $norm AND purpose = $purpose AND consumed_at_ms IS NULL AND expires_at_ms > $ts AND attempts < max_attempts ORDER BY created_at_ms DESC LIMIT 1".query_opt<EmailOtpRow>()
+    let .Some(.Some(row)) = row_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let candidate_hash = compute_email_otp_hmac(config, EmailOtpHmacParams {
+        otp_id: row.id.clone(),
+        email_norm: row.email_normalized.clone(),
+        purpose: row.purpose.clone(),
+        code: code_in.clone(),
+    })?
+    let matched = std.crypto.ct_eq(
+        std.bytes.of_str(candidate_hash).view_of(),
+        std.bytes.of_str(row.code_hash).view_of(),
+    )
+    if !matched {
+        let next_attempts = row.attempts + 1
+        let burn_ts: Option<i64> = if next_attempts >= row.max_attempts { .Some(ts) } else { .None }
+        if (try sql"UPDATE auth_email_otps SET attempts = $next_attempts, consumed_at_ms = $burn_ts WHERE id = ${row.id} AND consumed_at_ms IS NULL".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        fail auth.Error.Unauthorized
+    }
+    let claimed_opt: Option<i64> = try sql"UPDATE auth_email_otps SET consumed_at_ms = ${Option<i64>.Some(ts)} WHERE id = ${row.id} AND consumed_at_ms IS NULL AND attempts < max_attempts".exec()
+    if (claimed_opt ?? 0) != 1 {
+        fail auth.Error.Unauthorized
+    }
+    let user = match find_user_by_email(norm.clone())? {
+        .Some(existing) => reclaim_unverified_user_on_verified_login(snap, existing)?,
+        .None => create_user_record(trimmed, trimmed, true, "email_otp")?,
+    }
+    let meta = auth.extract_request_meta(config, req)
+    issue_session_or_2fa_challenge(snap, 200, user, meta)?
+}
+
+pub fn email_otp_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "email-otp",
+        depends_on: ["core"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_email_otps",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_email_otps",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "email_normalized", col_type: .Text },
+                            auth.ColumnDef { name: "purpose", col_type: .Text },
+                            auth.ColumnDef { name: "code_hash", col_type: .Text },
+                            auth.ColumnDef { name: "attempts", col_type: .Int64 },
+                            auth.ColumnDef { name: "max_attempts", col_type: .Int64 },
+                            auth.ColumnDef { name: "expires_at_ms", col_type: .Int64 },
+                            auth.ColumnDef { name: "consumed_at_ms", col_type: .Int64, nullable: true },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn email_otp_endpoints() -> Vec<auth.PluginEndpoint> {
+    [
+        ep("emailOtp", "send", .Post, "/email-otp/send", [auth.req_field("email", "string"), auth.opt_field("purpose", "string")], [auth.req_field("sent", "boolean")]),
+        handoff_ep("emailOtp", "verify", .Post, "/email-otp/verify", [auth.req_field("email", "string"), auth.req_field("code", "string"), auth.opt_field("purpose", "string")], session_resp_fields(), "mfa_challenge"),
+    ]
+}
+
+/// Composable `email-otp` wrapping `Catalog` layer (`DESIGN.md` §5.12).
+pub layer EmailOtpPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.AuthHooks,
+    auth.RateLimitHook,
+    auth.Mailer,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("email-otp")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(email_otp_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
+        let specs = email_otp_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = email_otp_endpoints()
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_id_key("emailOtp.send") { return .Some(handle_email_otp_send(req)?) }
+        if route_id == auth.endpoint_id_key("emailOtp.verify") { return .Some(handle_email_otp_verify(snap, req)?) }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}

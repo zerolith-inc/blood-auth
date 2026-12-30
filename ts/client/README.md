@@ -10,10 +10,12 @@ pnpm add blood-auth
 
 ## Usage
 
-Generate a plugin-exact client module from your Blood backend configuration:
+Generate a plugin-exact client module (`AuthManifest` `schema_version: 2`) from your Blood backend configuration:
 
 ```sh
-./target/blood-auth generate-client --plugins email-password,two-factor,passkey --out ./src/auth-client.ts
+./target/blood-auth generate-client --plugins email-password,oauth,two-factor,passkey,account --out ./src/auth-client.ts
+# Or generate the full 14-plugin client:
+./target/blood-auth generate-client --preset full_14 --out ./src/auth-client.ts
 ```
 
 Consume the generated client and reactive session stores:
@@ -31,7 +33,7 @@ export const solidSession = createAuthSolid(auth);
 export const reactSession = createAuthReact(auth);
 ```
 
-Full backend, plugin, migration, and verification documentation is available at [github.com/zerolith-inc/blood-auth](https://github.com/zerolith-inc/blood-auth).
+Full backend, 14-plugin catalog, OAuth preset, migration, and formal verification documentation is available at [github.com/zerolith-inc/blood-auth](https://github.com/zerolith-inc/blood-auth).
 
 ## License
 

@@ -19,6 +19,7 @@ Package {
             "blood_auth_ossl_aes_gcm_seal",
             "blood_auth_ossl_aes_gcm_open",
             "blood_auth_ossl_es256_verify",
+            "blood_auth_ossl_es256_sign_pkcs8",
             "blood_auth_ossl_rs256_verify",
             "blood_auth_ossl_ps256_verify",
         ]

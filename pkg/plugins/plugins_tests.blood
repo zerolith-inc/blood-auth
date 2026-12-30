@@ -118,6 +118,8 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         auth.StaticConfig(auth.Config {}),
         sql.sqlite.Memory,
         auth.NoApiKeyHook,
+        auth.NoAuthHooks,
+        auth.NoRateLimitHook,
         auth.Core,
         EmailPasswordPlugin,
         TwoFactorPlugin,
@@ -129,12 +131,49 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         assert ts_union.contains("readonly two_factor_required: true; readonly challenge_token: string;")
         assert ts_union.contains("readonly two_factor_required?: false;")
     }
+
+    // First-party OAuth preset constructors & Microsoft `{tenantid}` / Apple `form_post` helpers
+    let goog = normalize_oauth_provider(oauth_google("gid", "gsec"))?
+    assert goog.mode == "oidc" && goog.issuer == "https://accounts.google.com"
+    let gh = normalize_oauth_provider(oauth_github("ghid", "ghsec"))?
+    assert gh.mode == "oauth2_userinfo" && gh.emails_url == "https://api.github.com/user/emails"
+    let ms = normalize_oauth_provider(oauth_microsoft("msid", "mssec", "organizations"))?
+    assert ms.microsoft_tenant == "organizations"
+    assert (try validate_microsoft_tid_issuer(
+        "organizations",
+        ms.issuer,
+        "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+        .Some("11111111-2222-3333-4444-555555555555"),
+    )).is_ok()
+    assert (try validate_microsoft_tid_issuer(
+        "organizations",
+        ms.issuer,
+        "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+        .Some("9188040d-6c67-4c5b-b112-36a304b66dad"),
+    )).is_err()
+    let ap = normalize_oauth_provider(oauth_apple(AppleOAuthOptions {
+        client_id: "com.example.app",
+        team_id: "TEAM1",
+        key_id: "KEY1",
+        private_key_pem: "pem",
+    }))?
+    assert ap.response_mode == "form_post"
+    assert extract_apple_form_user_name("{\"name\":{\"firstName\":\"Ada\",\"lastName\":\"Lovelace\"}}") == .Some("Ada Lovelace")
+    let disc = normalize_oauth_provider(oauth_discord("did", "dsec"))?
+    assert disc.mode == "oauth2_userinfo"
+    let fb = normalize_oauth_provider(oauth_facebook("fbid", "fbsec"))?
+    assert fb.mode == "oauth2_userinfo"
+    let xp = normalize_oauth_provider(oauth_x("xid", "xsec"))?
+    assert xp.token_auth_method == "client_secret_basic"
 }
 
 priv layer NoopAsymmetric: auth.AsymmetricVerifier {
     fn verify_es256(_pub_key: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
     fn verify_rs256(_n: [u8], _e: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
     fn verify_ps256(_n: [u8], _e: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
+    fn sign_es256_pkcs8(_pkcs8_pem: [u8], _msg: [u8]) -> [u8; 64] fails { auth.CryptoError } {
+        fail auth.CryptoError.Backend
+    }
 }
 
 priv fn response_body_str(resp: http.Response) -> str fails { std.Malformed } {
@@ -207,7 +246,13 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
     let cfg = auth.Config {
         master_secret_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         trusted_origins: ["https://app.example.test"],
+        admin_emails: ["ceo@foreign.test"],
         oauth_providers: [
+            auth.OAuthProviderConfig {
+                preset: "google",
+                client_id: "preset_only_cid",
+                client_secret: "preset_only_sec",
+            },
             auth.OAuthProviderConfig {
                 id: "corp",
                 issuer: "https://idp.corp.test",
@@ -240,7 +285,7 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         auth.FileMailer(""),
         auth.StaticConfig(cfg),
         sql.sqlite.Memory,
-        Full10Bundle,
+        Full14Bundle,
         TestActorProbe,
         auth.CatalogApp,
     } {
@@ -478,6 +523,51 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         )
         assert ok_headless_cb.status == 200u16
         assert !ok_headless_cb.headers.contains("Set-Cookie:")
+
+        // 6. Preset-only OAuth config (`preset: "google"` with `id` omitted) resolves default `id`,
+        //    `GET /admin/users?query=...&limit=1` filters in SQL before `LIMIT`,
+        //    sole-member `organization/leave` cascades `auth_api_keys` cleanup,
+        //    and browser `GET` mail action links + `callback_url` redirects succeed without 404/405
+        assert http.call(.Post, "/api/auth/oauth/authorize", json_hdrs, "{\"provider\":\"google\"}").status == 200u16
+
+        let q_admin_resp = http.call(.Get, "/api/auth/admin/users?query=headless&limit=1", "Authorization: Bearer $owner_tok\r\n")
+        assert q_admin_resp.status == 200u16
+        assert response_body_str(q_admin_resp)?.contains("\"email\":\"headless@corp.test\"")
+
+        assert http.call(.Post, "/api/auth/organization/create", other_hdr, "{\"name\":\"SoloClub\",\"slug\":\"solo-club\"}").status == 201u16
+        let solo_org = find_organization_by_id(
+            match sql"SELECT id, name, slug, created_at_ms FROM auth_organizations WHERE slug = 'solo-club'".query_opt<Organization>()? {
+                .Some(o) => o.id,
+                .None => "",
+            },
+        )?
+        let .Some(solo_o) = solo_org else { fail auth.Error.Internal }
+        assert http.call(.Post, "/api/auth/api-key/create", other_hdr, "{\"name\":\"SoloKey\",\"org_id\":\"${solo_o.id}\",\"scopes\":[\"projects:read\"]}").status == 201u16
+        assert http.call(.Post, "/api/auth/organization/leave", other_hdr, "{\"org_id\":\"${solo_o.id}\"}").status == 200u16
+        let keys_after_leave = response_body_str(http.call(.Get, "/api/auth/api-key/list", "Authorization: Bearer $other_tok\r\n"))?
+        assert !keys_after_leave.contains(solo_o.id)
+
+        let ev_get_tok = auth.issue_verification("member@other.test", "email_verify", .Some(other_u.id.clone()), .Some("/verified-ok"), 600_000)?
+        let ev_get_resp = http.call(.Get, "/api/auth/email-password/verify-email?token=$ev_get_tok")
+        assert ev_get_resp.status == 302u16
+        assert ev_get_resp.headers.contains("Location: /verified-ok")
+
+        let pr_get_tok = auth.issue_verification("member@other.test", "password_reset", .Some(other_u.id), .None, 600_000)?
+        assert http.call(.Get, "/api/auth/email-password/reset-password?token=$pr_get_tok").status == 200u16
+
+        let ml_get_tok = auth.issue_verification("member@other.test", "magic_link", .None, .Some("/ml-home"), 600_000)?
+        let ml_get_resp = http.call(.Get, "/api/auth/magic-link/verify?token=$ml_get_tok")
+        assert ml_get_resp.status == 302u16
+        assert ml_get_resp.headers.contains("Location: /ml-home")
+
+        // UTF-8 non-ASCII user search & RFC 3986 fragment-preserving mail URL builder
+        assert build_action_mail_url("/reset?lang=ja#form", "tok_1") == "/reset?lang=ja&token=tok_1#form"
+        assert build_action_mail_url("https://app.example.test/accept#invite", "tok_2") == "https://app.example.test/accept?token=tok_2#invite"
+        let _ = create_user_record("hana@example.test", "山田花子", true)?
+        let jp_hit = response_body_str(http.call(.Get, "/api/auth/admin/users?query=%E5%B1%B1%E7%94%B0&limit=1", "Authorization: Bearer $owner_tok\r\n"))?
+        assert jp_hit.contains("\"email\":\"hana@example.test\"")
+        let jp_miss = response_body_str(http.call(.Get, "/api/auth/admin/users?query=%E9%88%B4%E6%9C%A8&limit=1", "Authorization: Bearer $owner_tok\r\n"))?
+        assert jp_miss == "{\"users\":[]}"
     }
 }
 

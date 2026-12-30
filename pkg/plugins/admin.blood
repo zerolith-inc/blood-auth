@@ -1,0 +1,356 @@
+/// Official `admin` wrapping `Catalog` plugin (`listUsers`, `setRole`, `banUser` with immediate
+/// session/challenge/API-key/login cutoff, `unbanUser`, and audited `impersonate` /
+/// `stopImpersonating` via `session.plugins.admin.impersonated_by`).
+namespace auth.plugins
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct AdminUserView {
+    pub id: str,
+    pub email: str,
+    pub email_verified: bool,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub image: Option<str> = .None,
+    pub is_admin: bool,
+    pub disabled: bool,
+    @std.Json(omit_empty)
+    pub banned_at_ms: Option<i64> = .None,
+    @std.Json(omit_empty)
+    pub ban_reason: Option<str> = .None,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+@derive(std.Json)
+priv struct AdminUsersOutput {
+    pub users: Vec<AdminUserView>,
+}
+
+@derive(std.Json)
+priv struct AdminSetRoleInput {
+    pub user_id: str,
+    pub is_admin: bool,
+}
+
+@derive(std.Json)
+priv struct AdminBanInput {
+    pub user_id: str,
+    pub reason: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AdminUserIdInput {
+    pub user_id: str,
+}
+
+priv fn require_live_system_admin(
+    snap: auth.CatalogSnapshot,
+    proof: auth.SignedInProof,
+) needs { auth.Settings, sql.Db } fails { auth.Error } {
+    if proof.session().ext_value("admin", "impersonated_by").is_some() {
+        fail auth.Error.Forbidden
+    }
+    if !user_is_system_admin(snap, auth.Settings.get(), proof.user()) {
+        fail auth.Error.Forbidden
+    }
+}
+
+priv fn escape_sql_like_pattern(raw: str) -> str {
+    let escaped = raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%$escaped%"
+}
+
+priv fn eval_admin_list_users(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    require_live_system_admin(snap, proof)?
+    let q_filter = match query_param(req, "query") {
+        .Some(q) => auth.normalize_email(q),
+        .None => "",
+    }
+    let lim: i64 = match query_param(req, "limit") {
+        .Some(raw_lim) => {
+            let parsed_opt: Option<u64> = try std.num.parse_u64(raw_lim)
+            match parsed_opt {
+                .Some(n) => if n == 0 { 1i64 } else if n > 200 { 200i64 } else { n.to_i64() },
+                .None => 100i64,
+            }
+        },
+        .None => 100i64,
+    }
+    let rows_opt: Option<Vec<AdminUserView>> = if q_filter.is_empty() {
+        try sql"SELECT id, email, email_verified, name, image, is_admin, disabled, banned_at_ms, ban_reason, created_at_ms, updated_at_ms FROM auth_users ORDER BY created_at_ms ASC LIMIT $lim".query_as<AdminUserView>()
+    } else {
+        let pat = escape_sql_like_pattern(q_filter)
+        try sql"SELECT id, email, email_verified, name, image, is_admin, disabled, banned_at_ms, ban_reason, created_at_ms, updated_at_ms FROM auth_users WHERE LOWER(email) LIKE $pat ESCAPE '\\' OR LOWER(name) LIKE $pat ESCAPE '\\' ORDER BY created_at_ms ASC LIMIT $lim".query_as<AdminUserView>()
+    }
+    let .Some(rows) = rows_opt else { fail auth.Error.Internal }
+    let config = auth.Settings.get()
+    let out: Vec<AdminUserView> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let u_obj = auth.User {
+            id: r.id.clone(),
+            email: r.email.clone(),
+            email_normalized: auth.normalize_email(r.email),
+            email_verified: r.email_verified,
+            name: r.name.clone(),
+            image: r.image.clone(),
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+        }
+        let eff_admin = r.is_admin || user_is_system_admin(snap, config, u_obj)
+        out.push(AdminUserView {
+            id: r.id,
+            email: r.email,
+            email_verified: r.email_verified,
+            name: r.name,
+            image: r.image,
+            is_admin: eff_admin,
+            disabled: r.disabled,
+            banned_at_ms: r.banned_at_ms,
+            ban_reason: r.ban_reason,
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+        })
+    }
+    http.Response.json(200, AdminUsersOutput { users: out })
+}
+
+priv fn eval_admin_set_role(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    require_live_system_admin(snap, proof)?
+    let input = decode_body<AdminSetRoleInput>(req)?
+    let ts = auth.now_ms()
+    let upd_opt: Option<i64> = try sql"UPDATE auth_users SET is_admin = ${input.is_admin}, updated_at_ms = $ts WHERE id = ${input.user_id}".exec()
+    if (upd_opt ?? 0) == 0 {
+        fail auth.Error.NotFound
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+priv fn eval_admin_ban_user(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    require_live_system_admin(snap, proof.clone())?
+    let input = decode_body<AdminBanInput>(req)?
+    if input.user_id.is_empty() || input.user_id == proof.user().id {
+        fail auth.Error.BadRequest
+    }
+    let ts = auth.now_ms()
+    let upd_opt: Option<i64> = try sql"UPDATE auth_users SET disabled = ${true}, banned_at_ms = ${Option<i64>.Some(ts)}, ban_reason = ${input.reason}, updated_at_ms = $ts WHERE id = ${input.user_id}".exec()
+    if (upd_opt ?? 0) == 0 {
+        fail auth.Error.NotFound
+    }
+    auth.revoke_all_user_sessions(input.user_id.clone())?
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = ${input.user_id} AND consumed_at_ms IS NULL".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+priv fn eval_admin_unban_user(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    require_live_system_admin(snap, proof)?
+    let input = decode_body<AdminUserIdInput>(req)?
+    let ts = auth.now_ms()
+    let none_i64: Option<i64> = .None
+    let none_str: Option<str> = .None
+    let upd_opt: Option<i64> = try sql"UPDATE auth_users SET disabled = ${false}, banned_at_ms = $none_i64, ban_reason = $none_str, updated_at_ms = $ts WHERE id = ${input.user_id}".exec()
+    if (upd_opt ?? 0) == 0 {
+        fail auth.Error.NotFound
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+priv fn eval_admin_impersonate(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    require_live_system_admin(snap.clone(), proof.clone())?
+    let input = decode_body<AdminUserIdInput>(req)?
+    let config = auth.Settings.get()
+    let admin_user = proof.user()
+    if input.user_id.is_empty() || input.user_id == admin_user.id {
+        fail auth.Error.BadRequest
+    }
+    let .Some(target) = find_user_by_id(input.user_id)? else {
+        fail auth.Error.NotFound
+    }
+    if auth.is_user_disabled(target.id)? || user_is_system_admin(snap, config, target) {
+        fail auth.Error.Forbidden
+    }
+    let exts: Map<str, Map<str, Option<str>>> = Map.new()
+    auth.set_session_ext(mut exts, "admin", "impersonated_by", .Some(admin_user.id))
+    let meta = auth.extract_request_meta(config.clone(), req)
+    let (raw_tok, _rec, view) = auth.create_session(snap, target.clone(), .None, exts, meta.ip_address, meta.user_agent)?
+    let resp = http.Response.json(200, SessionEnvelope {
+        user: target.clone(),
+        session: view.clone(),
+        token: raw_tok.clone(),
+    })
+    if !proof.via_cookie() {
+        return resp
+    }
+    auth.attach_session_cookies(move resp, config, raw_tok, target, view, auth.now_ms())
+}
+
+priv fn eval_admin_stop_impersonating(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let .Some(orig_admin_id) = proof.session().ext_value("admin", "impersonated_by") else {
+        fail auth.Error.BadRequest
+    }
+    let config = auth.Settings.get()
+    let .Some(orig_admin) = find_user_by_id(orig_admin_id)? else {
+        fail auth.Error.Forbidden
+    }
+    if auth.is_user_disabled(orig_admin.id)? || !user_is_system_admin(snap, config, orig_admin) {
+        fail auth.Error.Forbidden
+    }
+    auth.revoke_session_by_token(proof.raw_token())?
+    let meta = auth.extract_request_meta(config, req)
+    issue_session_response_with_cookies(snap, 200, orig_admin, .None, .None, proof.via_cookie(), meta)?
+}
+
+pub fn admin_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "admin",
+        depends_on: ["core"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "add_admin_columns",
+                alter_columns: [
+                    auth.AlterColumnDef {
+                        table: "auth_users",
+                        column: auth.ColumnDef {
+                            name: "is_admin",
+                            col_type: .Bool,
+                            nullable: false,
+                            default_bool: .Some(false),
+                        },
+                    },
+                    auth.AlterColumnDef {
+                        table: "auth_users",
+                        column: auth.ColumnDef { name: "banned_at_ms", col_type: .Int64, nullable: true },
+                    },
+                    auth.AlterColumnDef {
+                        table: "auth_users",
+                        column: auth.ColumnDef { name: "ban_reason", col_type: .Text, nullable: true },
+                    },
+                    auth.AlterColumnDef {
+                        table: "auth_sessions",
+                        column: auth.ColumnDef { name: "impersonated_by", col_type: .Id, nullable: true },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn admin_endpoints() -> Vec<auth.PluginEndpoint> {
+    [
+        ep("admin", "listUsers", .Get, "/admin/users", [auth.opt_field("query", "string"), auth.opt_field("limit", "number")], [auth.req_field("users", "AdminUser[]")]),
+        ep("admin", "setRole", .Post, "/admin/set-role", [auth.req_field("user_id", "string"), auth.req_field("is_admin", "boolean")], [auth.req_field("ok", "boolean")]),
+        ep("admin", "banUser", .Post, "/admin/ban-user", [auth.req_field("user_id", "string"), auth.opt_field("reason", "string")], [auth.req_field("ok", "boolean")]),
+        ep("admin", "unbanUser", .Post, "/admin/unban-user", [auth.req_field("user_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("admin", "impersonate", .Post, "/admin/impersonate", [auth.req_field("user_id", "string")], session_resp_fields()),
+        ep("admin", "stopImpersonating", .Post, "/admin/stop-impersonating", [], session_resp_fields()),
+    ]
+}
+
+/// Composable `admin` wrapping `Catalog` layer (`DESIGN.md` §5.13).
+pub layer AdminPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    auth.AuthHooks,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("admin")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(admin_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
+        let specs = admin_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        let out = auth.Catalog.session_ext_columns()
+        out.push(auth.SessionExtColumn {
+            plugin_id: "admin",
+            field_name: "impersonated_by",
+            db_column: "impersonated_by",
+            blocks_step_up: true,
+        })
+        out
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = admin_endpoints()
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_id_key("admin.listUsers") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_admin_list_users(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("admin.setRole") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_admin_set_role(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("admin.banUser") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_admin_ban_user(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("admin.unbanUser") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_admin_unban_user(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("admin.impersonate") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_admin_impersonate(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("admin.stopImpersonating") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_admin_stop_impersonating(snap, req)? }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}

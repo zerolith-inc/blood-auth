@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "crypto", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ratelimit", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     test_deps: [

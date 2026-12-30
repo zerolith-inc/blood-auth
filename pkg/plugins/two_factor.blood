@@ -349,7 +349,7 @@ priv fn consume_claimed_two_factor_challenge(raw_token: str, attempt_row_id: str
 pub fn handle_two_factor_verify_totp(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<VerifyTotpInput>(req)?
     let config = auth.Settings.get()
     let (vid, uid, attempt_no, attempt_row_id) = claim_two_factor_challenge_attempt(input.challenge_token)?
@@ -367,13 +367,14 @@ pub fn handle_two_factor_verify_totp(
     if (updated_opt ?? 0) != 1 {
         fail auth.Error.Unauthorized
     }
-    issue_session_response(snap, 200, user, .Some(ts), .None)?
+    let meta = auth.extract_request_meta(config, req)
+    issue_session_response(snap, 200, user, .Some(ts), .None, meta)?
 }
 
 pub fn handle_two_factor_verify_recovery(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<VerifyRecoveryInput>(req)?
     if input.recovery_code.is_empty() {
         fail auth.Error.Unauthorized
@@ -392,7 +393,8 @@ pub fn handle_two_factor_verify_recovery(
         fail auth.Error.Unauthorized
     }
     consume_claimed_two_factor_challenge(input.challenge_token, attempt_row_id)?
-    issue_session_response(snap, 200, user, .Some(ts), .None)?
+    let meta = auth.extract_request_meta(auth.Settings.get(), req)
+    issue_session_response(snap, 200, user, .Some(ts), .None, meta)?
 }
 
 priv fn eval_two_factor_disable() -> http.Response needs { auth.StepUp, sql.Db, std.sys.Clock } fails { auth.Error } {
@@ -474,6 +476,7 @@ pub layer TwoFactorPlugin: auth.Catalog needs {
     auth.Catalog,
     auth.Settings,
     auth.ApiKeyHook,
+    auth.AuthHooks,
     crypto.Crypto,
     sql.Db,
     std.sys.Clock,
