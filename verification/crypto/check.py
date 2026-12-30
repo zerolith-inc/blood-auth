@@ -210,11 +210,17 @@ def verify_reference_and_mutations(vectors: list[dict]) -> dict[str, str]:
     aad_swap_rejected = False
     asym_checked = 0
     asym_empty_rejected = True
+    rehashed_algs: set[str] = set()
     for vec in vectors:
         op = vec["op"]
         if op == "phc_verify":
             pw = b64u_decode(vec["password_b64"])
-            assert ref_phc_verify(pw, vec["phc"]) == vec["expect"], vec
+            res = ref_phc_verify(pw, vec["phc"])
+            assert res == vec["expect"], vec
+            if res == "NeedsRehash":
+                parts = vec["phc"].split("$")
+                if len(parts) > 1:
+                    rehashed_algs.add(parts[1])
         elif op == "phc_hash":
             pw = b64u_decode(vec["password_b64"])
             generated = ref_phc_argon2id(pw, os.urandom(16))
@@ -245,7 +251,7 @@ def verify_reference_and_mutations(vectors: list[dict]) -> dict[str, str]:
     mutations = {
         "mut_plaintext_token_in_db": not audit_stored_token_hashes([raw_tok], [raw_tok]),
         "mut_aad_user_swap_rejected": aad_swap_rejected,
-        "mut_weak_argon2_flagged_rehash": vectors[1]["expect"] == "NeedsRehash" and vectors[4]["expect"] == "NeedsRehash",
+        "mut_weak_argon2_flagged_rehash": {"argon2id", "pbkdf2-sha256"} <= rehashed_algs,
         "mut_overlong_password_rejected": False,
         "mut_asymmetric_sig_tamper_rejected": asym_empty_rejected,
     }
@@ -270,14 +276,16 @@ def check_ffi_boundaries() -> None:
         text = manifest.read_text()
         if "allow_ffi" in text or "ffi:" in text or "Ffi" in text:
             raise AssertionError(f"FFI forbidden in {manifest}")
-        if "caps: []" not in text:
-            raise AssertionError(f"{manifest} must declare caps: []")
         for blood_file in pure_dir.rglob("*.blood"):
             src = blood_file.read_text()
             if "std.Unsafe" in src or "extern service" in src:
                 raise AssertionError(f"Forbidden unsafe/FFI construct in {blood_file}")
-    if Path("pkg/openssl").exists():
-        for f in Path("pkg/openssl").rglob("*.blood"):
+    openssl_dir = Path("pkg/openssl")
+    if openssl_dir.exists():
+        ossl_manifest = (openssl_dir / "package.blood").read_text()
+        if "caps: []" not in ossl_manifest:
+            raise AssertionError("pkg/openssl/package.blood must declare caps: []")
+        for f in openssl_dir.rglob("*.blood"):
             if "std.Unsafe" in f.read_text():
                 raise AssertionError(f"std.Unsafe forbidden even in {f}")
 

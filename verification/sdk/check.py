@@ -261,6 +261,82 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
             raise AssertionError(f"TS SDK signOut() did not revoke session on live Blood server (got {post_code})")
 
 
+def assert_generated_preset_types(root: Path, preset_name: str, client_code: str, enabled_plugins: list[str]) -> None:
+    enabled = set(enabled_plugins)
+    disabled = sorted(set(PLUGIN_TO_NAMESPACE.keys()) - enabled)
+
+    # 1. Positive compilation check
+    pos_lines = [
+        'import { createAuthClient } from "./client.ts";',
+        'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });',
+        'export async function pos() {',
+        '  const s = await c.emailPassword.signUp({ email: "a@b.c", password: "pw", name: "Ada" });',
+        '  await c.emailPassword.signIn({ email: "a@b.c", password: "pw" });',
+        '  const uid: string = s.user.id;',
+    ]
+    if "organization" in enabled:
+        pos_lines.append('  await c.organization.create({ name: "Acme", slug: "acme" });')
+        pos_lines.append('  const activeOrg: string | null | undefined = (await c.getSession()).session?.plugins.organization?.active_org_id;')
+        pos_lines.append('  void activeOrg;')
+    pos_lines.extend(['  return uid;', '}'])
+    pos_res = run_tsc_check(root / f"{preset_name}_pos", {
+        "client.ts": client_code,
+        "pos.ts": "\n".join(pos_lines) + "\n",
+    })
+    if pos_res.returncode != 0:
+        raise AssertionError(f"{preset_name} positive tsc check failed:\n{pos_res.stdout}\n{pos_res.stderr}")
+
+    # 2. Every disabled plugin namespace AND every disabled session extension key MUST fail with TS2339!
+    if disabled:
+        neg_lines = [
+            'import { createAuthClient } from "./client.ts";',
+            'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });',
+            'export async function checkDisabled() {',
+            '  const sess = (await c.getSession()).session;',
+        ]
+        for idx, pid in enumerate(disabled):
+            ns = PLUGIN_TO_NAMESPACE[pid]
+            ext_key = pid.replace("-", "_")
+            neg_lines.append(f"  const _ns_{idx} = c.{ns}; void _ns_{idx};")
+            neg_lines.append(f"  const _ext_{idx} = sess?.plugins.{ext_key}; void _ext_{idx};")
+        neg_lines.append("}")
+        neg_res = run_tsc_check(root / f"{preset_name}_neg_disabled", {
+            "client.ts": client_code,
+            "neg_disabled.ts": "\n".join(neg_lines) + "\n",
+        })
+        neg_out = neg_res.stdout + neg_res.stderr
+        if neg_res.returncode == 0:
+            raise AssertionError(f"{preset_name} allowed disabled plugin access without error")
+        for pid in disabled:
+            ns = PLUGIN_TO_NAMESPACE[pid]
+            ext_key = pid.replace("-", "_")
+            if f"Property '{ns}' does not exist" not in neg_out:
+                raise AssertionError(f"{preset_name} exposed disabled namespace '{ns}':\n{neg_out}")
+            if f"Property '{ext_key}' does not exist" not in neg_out:
+                raise AssertionError(f"{preset_name} exposed disabled session extension '{ext_key}':\n{neg_out}")
+
+    # 3. Required request fields on generated client MUST NOT be optional (omitting required fields MUST fail tsc!)
+    req_checks = [
+        ("missing_pw", 'void c.emailPassword.signIn({ email: "a@b.c" });', "'password'"),
+        ("missing_name", 'void c.emailPassword.signUp({ email: "a@b.c", password: "pw" });', "'name'"),
+    ]
+    if "organization" in enabled:
+        req_checks.append(("missing_slug", 'void c.organization.create({ name: "Acme" });', "'slug'"))
+
+    for tag, call_line, expected_prop in req_checks:
+        req_res = run_tsc_check(root / f"{preset_name}_req_{tag}", {
+            "client.ts": client_code,
+            "req_neg.ts": (
+                'import { createAuthClient } from "./client.ts";\n'
+                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
+                f"{call_line}\n"
+            ),
+        })
+        req_out = req_res.stdout + req_res.stderr
+        if req_res.returncode == 0 or expected_prop not in req_out or not ("TS2741" in req_out or "TS2345" in req_out):
+            raise AssertionError(f"{preset_name} generated client failed to enforce required field {expected_prop}:\n{req_out}")
+
+
 def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
     ts_dir = Path("ts/client").resolve()
     ts_src_dir = ts_dir / "src"
@@ -296,68 +372,8 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
         if len(presets["full_10"]["plugins"]) != 10:
             raise AssertionError(f"Expected 10 plugins in full_10, got {presets['full_10']['plugins']}")
 
-        # 1. `core_ep`: positive consumer passes, disabled `organization` namespace AND session extension both fail with TS2339
-        core_pos = run_tsc_check(root / "core_pos", {
-            "core_client.ts": generated_code["core_ep"],
-            "pos.ts": (
-                'import { createAuthClient } from "./core_client.ts";\n'
-                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
-                'export const run = () => c.emailPassword.signIn({ email: "a@b.c", password: "pw" });\n'
-            ),
-        })
-        if core_pos.returncode != 0:
-            raise AssertionError(f"core_ep positive tsc check failed:\n{core_pos.stdout}\n{core_pos.stderr}")
-
-        core_neg = run_tsc_check(root / "core_neg", {
-            "core_client.ts": generated_code["core_ep"],
-            "neg.ts": (
-                'import { createAuthClient } from "./core_client.ts";\n'
-                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
-                'void c.organization.create({ name: "X", slug: "x" });\n'
-            ),
-        })
-        core_neg_out = core_neg.stdout + core_neg.stderr
-        if core_neg.returncode == 0 or "TS2339" not in core_neg_out or "'organization'" not in core_neg_out:
-            raise AssertionError(f"core_ep negative namespace tsc check did not fail with TS2339:\n{core_neg_out}")
-
-        core_ext_neg = run_tsc_check(root / "core_ext_neg", {
-            "core_client.ts": generated_code["core_ep"],
-            "neg_ext.ts": (
-                'import { createAuthClient } from "./core_client.ts";\n'
-                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
-                'export async function check() { return (await c.getSession()).session?.plugins.organization?.active_org_id; }\n'
-            ),
-        })
-        core_ext_out = core_ext_neg.stdout + core_ext_neg.stderr
-        if core_ext_neg.returncode == 0 or "TS2339" not in core_ext_out or "'organization'" not in core_ext_out:
-            raise AssertionError(f"core_ep negative session_extensions tsc check did not fail with TS2339:\n{core_ext_out}")
-
-        # 2. `b2b_only`: `organization` method & session extension pass, disabled `passkey` fails with TS2339
-        b2b_pos = run_tsc_check(root / "b2b_pos", {
-            "b2b_client.ts": generated_code["b2b_only"],
-            "pos.ts": (
-                'import { createAuthClient } from "./b2b_client.ts";\n'
-                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
-                'export async function run() {\n'
-                '  await c.organization.create({ name: "Acme", slug: "acme" });\n'
-                '  return (await c.getSession()).session?.plugins.organization?.active_org_id;\n'
-                '}\n'
-            ),
-        })
-        if b2b_pos.returncode != 0:
-            raise AssertionError(f"b2b_only positive tsc check failed:\n{b2b_pos.stdout}\n{b2b_pos.stderr}")
-
-        b2b_neg = run_tsc_check(root / "b2b_neg", {
-            "b2b_client.ts": generated_code["b2b_only"],
-            "neg.ts": (
-                'import { createAuthClient } from "./b2b_client.ts";\n'
-                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
-                'void c.passkey.authenticateOptions({});\n'
-            ),
-        })
-        b2b_neg_out = b2b_neg.stdout + b2b_neg.stderr
-        if b2b_neg.returncode == 0 or "TS2339" not in b2b_neg_out or "'passkey'" not in b2b_neg_out:
-            raise AssertionError(f"b2b_only negative tsc check did not fail with TS2339 on 'passkey':\n{b2b_neg_out}")
+        for preset in ("core_ep", "b2b_only", "full_10"):
+            assert_generated_preset_types(root, preset, generated_code[preset], presets[preset]["plugins"])
 
         # 3. Live HTTP + DB E2E on SQLite and (in all/stress) PostgreSQL 18
         sq_file = root / "sdk_live.sqlite"

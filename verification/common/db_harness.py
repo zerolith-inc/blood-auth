@@ -70,7 +70,7 @@ def ephemeral_postgres18() -> Iterator[dict[str, str | int]]:
                     break
                 except psycopg.OperationalError:
                     time.sleep(0.05)
-            yield {"dsn": dsn, "port": port, "pgdata": str(pgdata)}
+            yield {"dsn": dsn}
         finally:
             subprocess.run(
                 ["pg_ctl", "-D", str(pgdata), "-m", "immediate", "stop"],

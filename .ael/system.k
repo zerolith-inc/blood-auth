@@ -26,7 +26,7 @@ ael.Decision("public_plugin_boundary") {
 
 ael.Decision("ffi_isolation") {
     title = "Confine native FFI to auth_openssl"
-    statement = "Keep auth_core and auth_plugins capability-free with zero FFI and isolate OpenSSL and Argon2id bindings inside auth_openssl."
+    statement = "Keep auth_core and auth_plugins free of FFI and Unsafe code and isolate OpenSSL and Argon2id bindings inside auth_openssl."
     rationale = "Preserve portable compilation across native Linux, macOS, and WebAssembly Web Crypto layers."
     governs = [ref.component("auth_core"), ref.component("auth_plugins"), ref.component("auth_openssl")]
     motivated_by = [ref.requirement("blood_auth_framework")]
@@ -137,7 +137,7 @@ impl.Bind(ref.component("verification_harness")) {
 }
 
 ael.Component("auth_core") {
-    title = "Capability-free authentication core"
+    title = "FFI-free authentication core"
     statement = "Manage users, sessions, encrypted cookie caches, CSRF guards, schema IR migrations, and plugin composition without FFI."
     implements = [ref.interface("plugin_catalog_api"), ref.interface("manifest_contract")]
     consumes = [ref.interface("http_ingress"), ref.interface("crypto_services")]

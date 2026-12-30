@@ -116,7 +116,7 @@ def running_blood_auth_server(
                 time.sleep(0.05)
             if not ready:
                 raise RuntimeError("Timed out waiting for blood-auth serve")
-            yield {"base_url": base_url, "port": port, "mail_outbox": mail_outbox, "config": cfg, "config_path": cfg_path}
+            yield {"base_url": base_url, "mail_outbox": mail_outbox}
         finally:
             proc.terminate()
             try:
