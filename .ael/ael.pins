@@ -83,7 +83,7 @@
     "invariant.sdk_and_codegen": {
       "verifier_files": {
         "verification/sdk/check.py": {
-          "content_hash": "bd62160784a0622113811f5216b600c0d23caa4722ddbda51e1da023a9927b2b"
+          "content_hash": "0b7567bbb9c4b0bd17c03a495c9827ba6de3b1ade90e76baee2e04272ac39999"
         }
       }
     },
