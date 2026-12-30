@@ -1,7 +1,55 @@
-/// `blood-auth` CLI entrypoint (`pkg/cli`), wiring `auth.openssl` (OpenSSL 3.2+ `crypto.Crypto` +
-/// `Asymmetric`), `auth.Argon2idHasher`, `sql.sqlite` / `sql.pg`, and `auth.Catalog` plugin
-/// selections (`--preset` or `--plugins`) without exposing FFI to `pkg/auth` or `pkg/plugins`.
-namespace cli
+/// `blood-auth` CLI entrypoint (`pkg/cli`), using standard `@derive(cli.Command)` subcommand
+/// parsing and wiring `auth.openssl` (OpenSSL 3.2+ `crypto.Crypto` + `Asymmetric`),
+/// `auth.Argon2idHasher`, `sql.sqlite` / `sql.pg`, and `auth.Catalog` plugin selections.
+namespace auth.cli
+
+@derive(cli.Command)
+@cli.Command(name: "blood-auth", about: "blood-auth migration, TypeScript SDK codegen, and server CLI")
+pub enum Command {
+    CryptoProbe,
+    Manifest {
+        @cli.Command(conflicts: "plugins", help: "Preset bundle (core_ep, b2b_only, full_10)")
+        preset: Option<str>,
+        @cli.Command(delimiter: ",", help: "Comma-separated official plugin IDs")
+        plugins: Vec<str>,
+    },
+    GenerateSql {
+        @cli.Command(conflicts: "plugins", help: "Preset bundle (core_ep, b2b_only, full_10)")
+        preset: Option<str>,
+        @cli.Command(delimiter: ",", help: "Comma-separated official plugin IDs")
+        plugins: Vec<str>,
+        @cli.Command(default: "postgres", help: "SQL dialect (postgres or sqlite)")
+        dialect: str,
+    },
+    Migrate {
+        @cli.Command(conflicts: "plugins", help: "Preset bundle (core_ep, b2b_only, full_10)")
+        preset: Option<str>,
+        @cli.Command(delimiter: ",", help: "Comma-separated official plugin IDs")
+        plugins: Vec<str>,
+        @cli.Command(help: "Database connection URL (postgres://... or sqlite://...)")
+        db: str,
+    },
+    GenerateClient {
+        @cli.Command(conflicts: "plugins", help: "Preset bundle (core_ep, b2b_only, full_10)")
+        preset: Option<str>,
+        @cli.Command(delimiter: ",", help: "Comma-separated official plugin IDs")
+        plugins: Vec<str>,
+        @cli.Command(help: "Output TypeScript file path")
+        out: str,
+    },
+    Serve {
+        @cli.Command(conflicts: "plugins", help: "Preset bundle (core_ep, b2b_only, full_10)")
+        preset: Option<str>,
+        @cli.Command(delimiter: ",", help: "Comma-separated official plugin IDs")
+        plugins: Vec<str>,
+        @cli.Command(help: "Database connection URL (postgres://... or sqlite://...)")
+        db: str,
+        @cli.Command(help: "TCP listen port")
+        port: u16,
+        @cli.Command(help: "Path to auth.Config JSON file")
+        config: str,
+    },
+}
 
 pub layer OpenSslAsymmetric: auth.AsymmetricVerifier needs { auth.openssl.Asymmetric } {
     fn verify_es256(pub_key: [u8], msg: [u8], sig: [u8]) -> bool {
@@ -67,6 +115,9 @@ priv fn run_serve_cmd(
     auth.AsymmetricVerifier,
     crypto.Crypto,
 } fails { auth.Error } {
+    if port == 0 {
+        fail auth.Error.BadRequest
+    }
     let cfg_txt_opt: Option<str> = try std.sys.Fs.read_text(config_path)
     let .Some(cfg_txt) = cfg_txt_opt else { fail auth.Error.BadRequest }
     let cfg_opt: Option<auth.Config> = try std.json.decode<auth.Config>(cfg_txt)
@@ -103,12 +154,9 @@ priv fn run_serve_cmd(
     }
 }
 
-priv fn usage_text() -> str {
-    "Usage: blood-auth <command> [options]\n\nCommands:\n  manifest          [--preset <core_ep|b2b_only|full_10> | --plugins <id,...>]\n  generate-sql      [--preset <...> | --plugins <id,...>] [--dialect <postgres|sqlite>]\n  migrate           [--preset <...> | --plugins <id,...>] --db <postgres://...|sqlite://...>\n  generate-client   [--preset <...> | --plugins <id,...>] --out <path.ts>\n  serve             [--preset <...> | --plugins <id,...>] --db <url> --port <port> --config <config.json>\n  crypto-probe\n"
-}
-
-priv fn dispatch_cli() needs {
-    std.sys.Env,
+priv fn execute_command(
+    cmd: Command,
+) needs {
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Net,
@@ -121,78 +169,45 @@ priv fn dispatch_cli() needs {
     auth.AsymmetricVerifier,
     crypto.Crypto,
 } fails { auth.Error } {
-    let args = std.os.args()
-    if args.is_empty() {
-        fail auth.Error.BadRequest
+    match cmd {
+        .CryptoProbe => run_crypto_probe()?,
+        .Manifest { preset, plugins } => {
+            let selected = resolve_plugin_selection(preset, plugins.view_of())?
+            let manifest = selected_catalog_manifest(selected.view_of())?
+            let out = std.json.encode(manifest)
+            out.push("\n")
+            write_stdout(out)?
+        },
+        .GenerateSql { preset, plugins, dialect: dialect_str } => {
+            let selected = resolve_plugin_selection(preset, plugins.view_of())?
+            let dialect: auth.Dialect = if dialect_str == "sqlite" {
+                .Sqlite
+            } else if dialect_str == "postgres" {
+                .Postgres
+            } else {
+                fail auth.Error.BadRequest
+            }
+            let schemas = selected_catalog_schemas(selected.view_of())?
+            let ddl = auth.generate_sql(schemas, dialect)?
+            write_stdout(ddl)?
+        },
+        .Migrate { preset, plugins, db } => {
+            let selected = resolve_plugin_selection(preset, plugins.view_of())?
+            run_migrate_cmd(selected.view_of(), db)?
+        },
+        .GenerateClient { preset, plugins, out } => {
+            let selected = resolve_plugin_selection(preset, plugins.view_of())?
+            let manifest = selected_catalog_manifest(selected.view_of())?
+            let ts_code = auth.generate_typescript_client(manifest)
+            if (try std.sys.write_text(out, ts_code)).is_err() {
+                fail auth.Error.Internal
+            }
+        },
+        .Serve { preset, plugins, db, port, config } => {
+            let selected = resolve_plugin_selection(preset, plugins.view_of())?
+            run_serve_cmd(selected.view_of(), db, port, config)?
+        },
     }
-    let cmd = args[0].clone()
-    if cmd == "help" || cmd == "--help" || cmd == "-h" {
-        write_stdout(usage_text())?
-        return
-    }
-    let args_view = args.view_of()
-
-    if cmd == "crypto-probe" {
-        validate_command_flags(args_view, [])?
-        run_crypto_probe()?
-        return
-    }
-    if cmd == "manifest" {
-        validate_command_flags(args_view, ["--preset", "--plugins"])?
-        let selected = resolve_selected_plugins(args_view)?
-        let manifest = selected_catalog_manifest(selected.view_of())?
-        let out = std.json.encode(manifest)
-        out.push("\n")
-        write_stdout(out)?
-        return
-    }
-    if cmd == "generate-sql" {
-        validate_command_flags(args_view, ["--preset", "--plugins", "--dialect"])?
-        let selected = resolve_selected_plugins(args_view)?
-        let dialect_str = flag_value_strict(args_view, "--dialect")? ?? "postgres"
-        let dialect: auth.Dialect = if dialect_str == "sqlite" {
-            .Sqlite
-        } else if dialect_str == "postgres" {
-            .Postgres
-        } else {
-            fail auth.Error.BadRequest
-        }
-        let schemas = selected_catalog_schemas(selected.view_of())?
-        let ddl = auth.generate_sql(schemas, dialect)?
-        write_stdout(ddl)?
-        return
-    }
-    if cmd == "migrate" {
-        validate_command_flags(args_view, ["--preset", "--plugins", "--db"])?
-        let selected = resolve_selected_plugins(args_view)?
-        let .Some(db_url) = flag_value_strict(args_view, "--db")? else { fail auth.Error.BadRequest }
-        run_migrate_cmd(selected.view_of(), db_url)?
-        return
-    }
-    if cmd == "generate-client" {
-        validate_command_flags(args_view, ["--preset", "--plugins", "--out"])?
-        let selected = resolve_selected_plugins(args_view)?
-        let .Some(out_path) = flag_value_strict(args_view, "--out")? else { fail auth.Error.BadRequest }
-        let manifest = selected_catalog_manifest(selected.view_of())?
-        let ts_code = auth.generate_typescript_client(manifest)
-        if (try std.sys.write_text(out_path, ts_code)).is_err() {
-            fail auth.Error.Internal
-        }
-        return
-    }
-    if cmd == "serve" {
-        validate_command_flags(args_view, ["--preset", "--plugins", "--db", "--port", "--config"])?
-        let selected = resolve_selected_plugins(args_view)?
-        let .Some(db_url) = flag_value_strict(args_view, "--db")? else { fail auth.Error.BadRequest }
-        let .Some(port_str) = flag_value_strict(args_view, "--port")? else { fail auth.Error.BadRequest }
-        let .Some(cfg_path) = flag_value_strict(args_view, "--config")? else { fail auth.Error.BadRequest }
-        let port_opt: Option<u64> = try std.num.parse_u64(port_str)
-        let .Some(port_u64) = port_opt else { fail auth.Error.BadRequest }
-        if port_u64 == 0 || port_u64 > 65535 { fail auth.Error.BadRequest }
-        run_serve_cmd(selected.view_of(), db_url, port_u64.to_u16(), cfg_path)?
-        return
-    }
-    fail auth.Error.BadRequest
 }
 
 pub fn main() -> u8 {
@@ -203,7 +218,10 @@ pub fn main() -> u8 {
         OpenSslAsymmetric,
         auth.Argon2idHasher,
     } {
-        match try dispatch_cli() {
+        let parsed = cli.parse<Command>(std.os.args()) catch {
+            usage => return cli.report(move usage),
+        }
+        match try execute_command(parsed) {
             .Ok(_) => 0u8,
             .Err(err) => {
                 std.sys.Stdio.eprintln("blood-auth error: ${auth.error_code(err)}")
@@ -213,26 +231,33 @@ pub fn main() -> u8 {
     }
 }
 
-test "cli plugin selection validates presets, custom plugin lists, dangling flags, dependency closure, and exact bundle parity" {
-    assert resolve_selected_plugins(["manifest", "--preset", "core_ep"])? == ["email-password"]
-    assert resolve_selected_plugins(["manifest", "--plugins", "email-password, passkey, two-factor"])?
-        == ["email-password", "passkey", "two-factor"]
-    assert resolve_selected_plugins(["manifest", "--plugins", "organization,team,role"])?
-        == ["organization", "team", "role"]
+test "cli.Command subcommands validate presets, custom plugin lists, unknown flags, dependency closure, and bundle parity" {
+    if cli.parse<Command>(["manifest", "--preset", "core_ep"])? is .Manifest { preset, plugins } {
+        assert resolve_plugin_selection(preset, plugins.view_of())? == ["email-password"]
+    } else {
+        fail auth.Error.Internal
+    }
 
-    // Reject unknown plugins, duplicates, dangling/malformed flags, simultaneous --preset/--plugins, and missing organization dependency
-    assert (try validate_command_flags(["manifest", "--plguins", "oauth"], ["--preset", "--plugins"])).is_err()
-    assert (try validate_command_flags(["manifest", "extra"], ["--preset", "--plugins"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--plugins", "unknown"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--plugins", "oauth,oauth"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--plugins"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--preset"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--plugins", "--dialect", "sqlite"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--preset", "core_ep", "--preset", "full_10"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--preset", "core_ep", "--plugins", "oauth"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--plugins", "team"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--plugins", "role"])).is_err()
-    assert (try resolve_selected_plugins(["manifest", "--plugins", "sso"])).is_err()
+    if cli.parse<Command>(["manifest", "--plugins", "email-password, passkey, two-factor"])?
+        is .Manifest { preset, plugins }
+    {
+        assert resolve_plugin_selection(preset, plugins.view_of())?
+            == ["email-password", "passkey", "two-factor"]
+    } else {
+        fail auth.Error.Internal
+    }
+
+    // Reject unknown flags, simultaneous --preset/--plugins, missing values, port overflow, and missing organization dependency
+    assert (try cli.parse<Command>(["manifest", "--plguins", "oauth"])).is_err()
+    assert (try cli.parse<Command>(["manifest", "extra"])).is_err()
+    assert (try cli.parse<Command>(["manifest", "--plugins"])).is_err()
+    assert (try cli.parse<Command>(["manifest", "--preset", "core_ep", "--plugins", "oauth"])).is_err()
+    assert (try cli.parse<Command>(["serve", "--db", "sqlite:///tmp/x", "--port", "99999", "--config", "c.json"])).is_err()
+    assert (try resolve_plugin_selection(.None, ["unknown"])).is_err()
+    assert (try resolve_plugin_selection(.None, ["oauth", "oauth"])).is_err()
+    assert (try resolve_plugin_selection(.None, ["team"])).is_err()
+    assert (try resolve_plugin_selection(.None, ["role"])).is_err()
+    assert (try resolve_plugin_selection(.None, ["sso"])).is_err()
 
     provide {
         std.sys.Host,
@@ -261,9 +286,9 @@ test "cli plugin selection validates presets, custom plugin lists, dangling flag
             let static_ep = provide { auth.plugins.CoreEpBundle } { auth.catalog_manifest("/api/auth")? }
             let static_b2b = provide { auth.plugins.B2bOnlyBundle } { auth.catalog_manifest("/api/auth")? }
             let static_full = provide { auth.plugins.Full10Bundle } { auth.catalog_manifest("/api/auth")? }
-            assert selected_catalog_manifest(resolve_selected_plugins(["manifest", "--preset", "core_ep"])?.view_of())? == static_ep
-            assert selected_catalog_manifest(resolve_selected_plugins(["manifest", "--preset", "b2b_only"])?.view_of())? == static_b2b
-            assert selected_catalog_manifest(resolve_selected_plugins(["manifest", "--preset", "full_10"])?.view_of())? == static_full
+            assert selected_catalog_manifest(resolve_plugin_selection(.Some("core_ep"), [])?.view_of())? == static_ep
+            assert selected_catalog_manifest(resolve_plugin_selection(.Some("b2b_only"), [])?.view_of())? == static_b2b
+            assert selected_catalog_manifest(resolve_plugin_selection(.Some("full_10"), [])?.view_of())? == static_full
         }
     }
 }

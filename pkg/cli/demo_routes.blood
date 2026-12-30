@@ -1,6 +1,6 @@
 /// Protected sample application routes (`/api/app/*`) mounted exclusively by `blood-auth serve`
 /// to exercise `ActorContext`, `StepUp`, and `require_actor_org_permission` (`DESIGN.md` §7).
-namespace cli
+namespace auth.cli
 
 @derive(std.Json)
 priv struct PublicAppEnvelope {

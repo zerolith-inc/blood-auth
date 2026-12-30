@@ -1,6 +1,6 @@
 Package {
-    name: "cli"
-    entry: "cli.main"
+    name: "auth.cli"
+    entry: "auth.cli.main"
     deps: [
         Dep { name: "auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "auth.openssl", allow_ffi: true }

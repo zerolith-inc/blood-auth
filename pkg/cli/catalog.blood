@@ -1,45 +1,6 @@
 /// CLI plugin selection (`--preset` / `--plugins`), dependency validation, and single-stack
 /// `SelectedCatalog` projection (`pkg/cli`).
-namespace cli
-
-/// Validates that `args[1..]` consists strictly of `--flag <value>` pairs from `allowed_flags`.
-pub fn validate_command_flags(args: [str], allowed_flags: [str]) fails { auth.Error } {
-    if args.len() <= 1 {
-        return
-    }
-    if ((args.len() - 1) % 2) != 0 {
-        fail auth.Error.BadRequest
-    }
-    let idx: u64 = 1
-    while idx < args.len() {
-        let fl = args[idx].clone()
-        if !fl.starts_with("--") || !list_contains(allowed_flags, fl) {
-            fail auth.Error.BadRequest
-        }
-        let val = args[idx + 1].clone()
-        if val.is_empty() || val.starts_with("--") {
-            fail auth.Error.BadRequest
-        }
-        idx += 2
-    }
-}
-
-pub fn flag_value_strict(args: [str], flag: str) -> Option<str> fails { auth.Error } {
-    let found: Option<str> = .None
-    for i in 1..args.len() {
-        if args[i] == flag {
-            if found.is_some() || (i + 1) >= args.len() {
-                fail auth.Error.BadRequest
-            }
-            let val = args[i + 1].clone()
-            if val.is_empty() || val.starts_with("--") {
-                fail auth.Error.BadRequest
-            }
-            found = .Some(val)
-        }
-    }
-    found
-}
+namespace auth.cli
 
 priv fn is_known_official_plugin(id: str) -> bool {
     id == "email-password"
@@ -54,20 +15,6 @@ priv fn is_known_official_plugin(id: str) -> bool {
         || id == "sso"
 }
 
-priv fn plugin_id_for_namespace(ns: str) -> str {
-    if ns == "emailPassword" { return "email-password" }
-    if ns == "oauth" { return "oauth" }
-    if ns == "magicLink" { return "magic-link" }
-    if ns == "twoFactor" { return "two-factor" }
-    if ns == "passkey" { return "passkey" }
-    if ns == "organization" { return "organization" }
-    if ns == "team" { return "team" }
-    if ns == "role" { return "role" }
-    if ns == "apiKey" { return "api-key" }
-    if ns == "sso" { return "sso" }
-    ""
-}
-
 pub fn list_contains(items: [str], want: str) -> bool {
     for i in 0..items.len() {
         if items[i] == want {
@@ -77,26 +24,43 @@ pub fn list_contains(items: [str], want: str) -> bool {
     false
 }
 
-/// Resolves `--preset <core_ep|b2b_only|full_10>` or `--plugins <comma-separated-ids>` into a
-/// validated list of official plugin IDs, enforcing plugin dependency closure (`organization`).
-pub fn resolve_selected_plugins(args: [str]) -> Vec<str> fails { auth.Error } {
-    let preset_opt = flag_value_strict(args, "--preset")?
-    let plugins_opt = flag_value_strict(args, "--plugins")?
-    if preset_opt.is_some() && plugins_opt.is_some() {
+priv fn selected_namespaces(selected: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..selected.len() {
+        out.push(auth.plugin_namespace_for(selected[i]))
+    }
+    out
+}
+
+priv fn filter_selected_endpoints(
+    all_eps: [auth.PluginEndpoint],
+    selected: [str],
+) -> Vec<auth.PluginEndpoint> {
+    let namespaces = selected_namespaces(selected)
+    let ns_view = namespaces.view_of()
+    let out: Vec<auth.PluginEndpoint> = []
+    for i in 0..all_eps.len() {
+        if list_contains(ns_view, all_eps[i].spec.r#namespace.clone()) {
+            out.push(all_eps[i].clone())
+        }
+    }
+    out
+}
+
+/// Resolves an optional `preset` (`core_ep`, `b2b_only`, `full_10`) or explicit `plugins` list into
+/// validated official plugin IDs, enforcing plugin dependency closure (`organization`).
+pub fn resolve_plugin_selection(preset_opt: Option<str>, plugins: [str]) -> Vec<str> fails { auth.Error } {
+    if preset_opt.is_some() && !plugins.is_empty() {
         fail auth.Error.BadRequest
     }
-    if plugins_opt is .Some(raw_csv) {
-        let parts = raw_csv.split(",")
+    if !plugins.is_empty() {
         let selected: Vec<str> = []
-        for i in 0..parts.len() {
-            let pid = parts[i].trim()
+        for i in 0..plugins.len() {
+            let pid = plugins[i].trim()
             if pid.is_empty() || !is_known_official_plugin(pid) || list_contains(selected.view_of(), pid) {
                 fail auth.Error.BadRequest
             }
             selected.push(pid)
-        }
-        if selected.is_empty() {
-            fail auth.Error.BadRequest
         }
         let has_org = list_contains(selected.view_of(), "organization")
         if (list_contains(selected.view_of(), "team")
@@ -141,7 +105,7 @@ priv layer GatedApiKeyHook(enabled: bool): auth.ApiKeyHook needs { auth.ApiKeyHo
     }
 }
 
-priv bundle CliCatalogStack = {
+priv bundle CatalogStack = {
     auth.plugins.OrgLive,
     auth.Core,
     auth.plugins.EmailPasswordPlugin,
@@ -156,7 +120,7 @@ priv bundle CliCatalogStack = {
     auth.plugins.SsoPlugin,
 }
 
-/// Projects `CliCatalogStack` down to `selected` plugin IDs in a single monomorphized layer stack.
+/// Projects `CatalogStack` down to `selected` plugin IDs in a single monomorphized layer stack.
 priv layer SelectedCatalog(selected: Vec<str>): auth.Catalog needs { auth.Catalog } {
     fn plugin_ids() -> Vec<str> {
         let all = auth.Catalog.plugin_ids()
@@ -185,15 +149,7 @@ priv layer SelectedCatalog(selected: Vec<str>): auth.Catalog needs { auth.Catalo
 
     fn endpoints() -> Vec<auth.PluginEndpoint> {
         let all = auth.Catalog.endpoints()
-        let out: Vec<auth.PluginEndpoint> = []
-        let sel = selected.view_of()
-        for i in 0..all.len() {
-            let pid = plugin_id_for_namespace(all[i].spec.r#namespace.clone())
-            if list_contains(sel, pid) {
-                out.push(all[i].clone())
-            }
-        }
-        out
+        filter_selected_endpoints(all.view_of(), selected.view_of())
     }
 
     fn handoffs() -> Vec<auth.ChallengeHandoff> {
@@ -230,14 +186,8 @@ priv layer SelectedCatalog(selected: Vec<str>): auth.Catalog needs { auth.Catalo
         b.add(.Get, "/api/auth/manifest", auth.route_key(.Get, "/api/auth/manifest"))?
 
         let all_eps = auth.Catalog.endpoints()
-        let active_eps: Vec<auth.PluginEndpoint> = []
         let sel = selected.view_of()
-        for i in 0..all_eps.len() {
-            let pid = plugin_id_for_namespace(all_eps[i].spec.r#namespace.clone())
-            if list_contains(sel, pid) {
-                active_eps.push(all_eps[i].clone())
-            }
-        }
+        let active_eps = filter_selected_endpoints(all_eps.view_of(), sel)
         auth.register_plugin_endpoints(mut b, "/api/auth", active_eps.view_of())?
         if list_contains(sel, "oauth") {
             b.add(.Get, "/api/auth/oauth/callback/{provider}", auth.route_key(.Get, "/api/auth/oauth/callback/{provider}"))?
@@ -289,7 +239,7 @@ pub fn run_with_selected_plugins(
     provide {
         auth.plugins.LiveApiKeyHook,
         GatedApiKeyHook(has_ak),
-        CliCatalogStack,
+        CatalogStack,
         SelectedCatalog(sel_vec),
     } {
         match action {

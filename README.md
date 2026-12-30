@@ -21,7 +21,7 @@ Normative protocol and architecture contracts live in [DESIGN.md](DESIGN.md), co
 | `auth` | `pkg/auth` | Forbidden | Core models, SHA-256 token hashing, AEAD field encryption & cookie cache, CSRF & header-precedence guards, `Catalog` composition, schema IR & migrator, `AuthManifest` & TypeScript codegen |
 | `auth.plugins` | `pkg/plugins` | Forbidden | 10 official plugins built exclusively on public `auth` APIs (`email-password`, `oauth`, `magic-link`, `two-factor`, `passkey`, `organization`, `team`, `role`, `api-key`, `sso`) |
 | `auth.openssl` | `pkg/openssl` | `allow_ffi: true` | Capability-free C11 OpenSSL 3.2+ backend providing `crypto.Crypto` (with native Argon2id) and `auth.openssl.Asymmetric` (`ES256`, `RS256`, `PS256`) on Linux and macOS |
-| `cli` | `pkg/cli` | Composition root | `blood-auth` CLI (`manifest`, `generate-sql`, `migrate`, `generate-client`, `serve`, `crypto-probe`) |
+| `auth.cli` | `pkg/cli` | Composition root | `blood-auth` CLI (`manifest`, `generate-sql`, `migrate`, `generate-client`, `serve`, `crypto-probe`) |
 | `@zerolith/blood-auth-client` | `ts/client` | — | Fetch transport, WebAuthn binary helpers, and reactive session stores for SolidJS (`./solid`) and React (`./react`) |
 
 ## Official Plugins
@@ -95,7 +95,7 @@ blood-auth generate-client --plugins email-password,two-factor,passkey --out ./s
 ### 3. Consume from TypeScript, SolidJS, or React
 
 ```ts
-import { createAuthClient } from "./auth-client";
+import { createAuthClient } from "./auth-client.js";
 import { createAuthSolid } from "@zerolith/blood-auth-client/solid";
 import { createAuthReact } from "@zerolith/blood-auth-client/react";
 

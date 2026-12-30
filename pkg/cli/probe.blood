@@ -1,6 +1,6 @@
 /// JSON Lines `crypto-probe` evaluator exercising `auth.PasswordHasher`, `auth.AsymmetricVerifier`,
 /// and `crypto.Crypto` against external cryptographic verification vectors (`DESIGN.md` §7).
-namespace cli
+namespace auth.cli
 
 @derive(std.Json)
 priv struct ProbeVector {
