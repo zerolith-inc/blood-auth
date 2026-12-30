@@ -120,6 +120,37 @@ describe("@zerolith/blood-auth-client", () => {
     await react.signOut();
     expect(solid.state().user).toBeNull();
     expect(react.getSnapshot().user).toBeNull();
+
+    // Stale in-flight refresh started before signOut MUST NOT resurrect a signed-out user
+    signedIn = true;
+    let releaseRefresh!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    const delayedClient = {
+      async getSession() {
+        markStarted();
+        await gate;
+        return { user: sampleUser, session: sampleSession };
+      },
+      async signOut() {
+        signedIn = false;
+        return { ok: true };
+      },
+    };
+    const raceStore = createAuthReact(delayedClient);
+    const pendingRefresh = raceStore.refresh();
+    await started;
+    await raceStore.signOut();
+    expect(raceStore.getSnapshot().user).toBeNull();
+    releaseRefresh();
+    await pendingRefresh;
+    expect(raceStore.getSnapshot().user).toBeNull();
+
     unsubSolid();
     unsubReact();
   });

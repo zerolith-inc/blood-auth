@@ -1,8 +1,8 @@
 /// Official `magic-link` (`send`, atomic single-use `verify` with 2FA handoff) and `oauth`
-/// (`authorize` PKCE S256 with `/api/auth/oauth/callback/{provider}` default redirect,
-/// `POST /oauth/callback` + `GET /oauth/callback/{provider}` with atomic single-use `state`,
-/// `id_token` JWS verification, unverified-email account-takeover defense, and AES-256-GCM
-/// encrypted token storage) wrapping `Catalog` plugins.
+/// (`authorize` PKCE S256 with `/api/auth/oauth/callback/{provider}` default redirect, RFC 6749
+/// §4.1.3 `application/x-www-form-urlencoded` token exchange, `jwks_url` / pinned-key OIDC
+/// `id_token` JWS verification across `EdDSA` / `RS256` / `PS256` / `ES256`, unverified-email
+/// account-takeover defense, and AES-256-GCM encrypted token storage) wrapping `Catalog` plugins.
 namespace plugins
 
 @derive(std.Json)
@@ -64,10 +64,10 @@ pub fn handle_magic_link_verify(
     issue_session_or_2fa_challenge(snap, 200, user)?
 }
 
-pub fn magic_link_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn magic_link_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("magicLink", "send", .Post, "/magic-link/send", [auth.req_field("email", "string"), auth.opt_field("redirect_uri", "string")], [auth.req_field("sent", "boolean")]),
-        ep("magicLink", "verify", .Post, "/magic-link/verify", [auth.req_field("token", "string")], session_resp_fields()),
+        handoff_ep("magicLink", "verify", .Post, "/magic-link/verify", [auth.req_field("token", "string")], session_resp_fields(), "mfa_challenge"),
     ]
 }
 
@@ -93,9 +93,13 @@ pub layer MagicLinkPlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = magic_link_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        auth.Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -105,12 +109,12 @@ pub layer MagicLinkPlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = magic_link_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/magic-link/send") { return .Some(handle_magic_link_send(req)?) }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/magic-link/verify") { return .Some(handle_magic_link_verify(snap, req)?) }
+        if route_id == auth.endpoint_id_key("magicLink.send") { return .Some(handle_magic_link_send(req)?) }
+        if route_id == auth.endpoint_id_key("magicLink.verify") { return .Some(handle_magic_link_verify(snap, req)?) }
         auth.Catalog.dispatch(snap, route_id, req)?
     }
 }
@@ -144,17 +148,7 @@ priv struct StoredOAuthState {
 }
 
 @derive(std.Json)
-priv struct TokenExchangeRequest {
-    pub grant_type: str,
-    pub code: str,
-    pub client_id: str,
-    pub client_secret: str,
-    pub redirect_uri: str,
-    pub code_verifier: str,
-}
-
-@derive(std.Json)
-priv struct TokenExchangeResponse {
+pub struct TokenExchangeResponse {
     pub access_token: str = "",
     pub refresh_token: Option<str> = .None,
     pub expires_in: Option<i64> = .None,
@@ -174,6 +168,39 @@ pub struct OidcIdTokenClaims {
     pub name: Option<str> = .None,
 }
 
+@derive(std.Json)
+pub struct JwkEntry {
+    pub kty: str = "",
+    pub crv: Option<str> = .None,
+    pub alg: Option<str> = .None,
+    pub kid: Option<str> = .None,
+    pub x: Option<str> = .None,
+    pub y: Option<str> = .None,
+    pub n: Option<str> = .None,
+    pub e: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct JwksDoc {
+    pub keys: Vec<JwkEntry> = [],
+}
+
+pub struct OAuthTokenFormParams {
+    pub token_url: str,
+    pub code: str,
+    pub client_id: str,
+    pub client_secret: str,
+    pub redirect_uri: str,
+    pub code_verifier: str,
+}
+
+pub struct OidcVerifyExpectations {
+    pub issuer: str,
+    pub client_id: str,
+    pub nonce: str,
+    pub now_sec: i64,
+}
+
 @derive(sql.Row)
 priv struct AccountUserRow {
     pub id: str,
@@ -189,10 +216,37 @@ priv fn find_oauth_provider(config: auth.Config, provider_id: str) -> Option<aut
     .None
 }
 
-priv fn percent_encode_query(val: str) -> str {
+pub fn percent_encode_component(val: str) -> str {
     let out = ""
     std.enc.push_percent(mut out, val, .Component)
     out
+}
+
+/// Sends an RFC 6749 §4.1.3 `application/x-www-form-urlencoded` authorization-code token request.
+pub fn exchange_oauth_authorization_code(
+    params: OAuthTokenFormParams,
+) -> TokenExchangeResponse needs { http.Client } fails { auth.Error } {
+    if params.token_url.is_empty() {
+        fail auth.Error.Unauthorized
+    }
+    let form = "grant_type=authorization_code"
+    form.push("&code=${percent_encode_component(params.code)}")
+    form.push("&client_id=${percent_encode_component(params.client_id)}")
+    form.push("&client_secret=${percent_encode_component(params.client_secret)}")
+    form.push("&redirect_uri=${percent_encode_component(params.redirect_uri)}")
+    form.push("&code_verifier=${percent_encode_component(params.code_verifier)}")
+
+    let tok_resp_opt: Option<TokenExchangeResponse> = try {
+        let req = http.ClientRequest.post(params.token_url)
+            .with_text_body(form)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+        http.Client.execute(req)?.filter_status_ok()?.json<TokenExchangeResponse>()?
+    }
+    match tok_resp_opt {
+        .Some(resp) => resp,
+        .None => fail auth.Error.Unauthorized,
+    }
 }
 
 pub fn handle_oauth_authorize(
@@ -231,7 +285,7 @@ pub fn handle_oauth_authorize(
     if (try sql"INSERT INTO auth_verifications(id, identifier, kind, target_id, token_hash, payload_json, expires_at_ms, consumed_at_ms, created_at_ms) VALUES($vid, ${prov.id}, ${"oauth_state"}, ${Option<str>.None}, $state_hash, ${Option<str>.Some(enc_payload)}, $exp, ${Option<i64>.None}, $ts)".exec()).is_err() {
         fail auth.Error.Internal
     }
-    let url = "${prov.authorize_url}?response_type=code&client_id=${percent_encode_query(prov.client_id)}&redirect_uri=${percent_encode_query(redir)}&scope=${percent_encode_query(scope_str)}&state=${percent_encode_query(raw_state)}&code_challenge=${percent_encode_query(code_challenge)}&code_challenge_method=S256&nonce=${percent_encode_query(nonce)}"
+    let url = "${prov.authorize_url}?response_type=code&client_id=${percent_encode_component(prov.client_id)}&redirect_uri=${percent_encode_component(redir)}&scope=${percent_encode_component(scope_str)}&state=${percent_encode_component(raw_state)}&code_challenge=${percent_encode_component(code_challenge)}&code_challenge_method=S256&nonce=${percent_encode_component(nonce)}"
     http.Response.json(200, OAuthAuthorizeOutput {
         authorization_url: url,
         state: raw_state,
@@ -276,10 +330,132 @@ pub fn verify_ed25519_oidc_id_token(
     claims
 }
 
+/// Verifies an OIDC `id_token` against a `JwksDoc` (`OKP` Ed25519, `RSA` RS256/PS256, `EC` P-256 ES256).
+pub fn verify_oidc_id_token_with_jwks(
+    id_token: str,
+    jwks: JwksDoc,
+    expect: OidcVerifyExpectations,
+) -> OidcIdTokenClaims needs { auth.AsymmetricVerifier } fails { auth.Error } {
+    let base_policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(),
+        now: expect.now_sec,
+        issuer: .Some(expect.issuer.clone()),
+        audience: .Some(expect.client_id.clone()),
+    }
+    for i in 0..jwks.keys.len() {
+        let k = jwks.keys[i].clone()
+        if k.kty == "OKP" {
+            if k.x is .Some(x_b64) {
+                if (try std.enc.base64_decode_vec(std.bytes.of_str(x_b64).view_of(), .UrlNoPad)) is .Ok(pk_bytes) {
+                    if pk_bytes.len() == 32 {
+                        let hex_pk = std.enc.hex_str(pk_bytes.view_of())
+                        if (try verify_ed25519_oidc_id_token(
+                            id_token,
+                            Ed25519OidcExpectations {
+                                ed_pub_hex: hex_pk,
+                                issuer: expect.issuer.clone(),
+                                client_id: expect.client_id.clone(),
+                                nonce: expect.nonce.clone(),
+                                now_sec: expect.now_sec,
+                            },
+                        )) is .Ok(claims) {
+                            return claims
+                        }
+                    }
+                }
+            }
+        } else if k.kty == "RSA" {
+            if k.n is .Some(n_b64) {
+                if k.e is .Some(e_b64) {
+                    let n_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(n_b64).view_of(), .UrlNoPad)
+                    let e_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(e_b64).view_of(), .UrlNoPad)
+                    if n_opt is .Some(n_bytes) {
+                        if e_opt is .Some(e_bytes) {
+                            let allowed_rsa: [str; 2] = ["RS256", "PS256"]
+                            let raw_opt: Option<jwt.RawToken> = try jwt.verify_with(
+                                id_token,
+                                allowed_rsa,
+                                base_policy,
+                                jwt.MAX_EXTERNAL_SIG_BYTES,
+                                { hdr, signing_input, sig =>
+                                    if hdr.alg == "PS256" {
+                                        auth.AsymmetricVerifier.verify_ps256(n_bytes.view_of(), e_bytes.view_of(), signing_input, sig)
+                                    } else {
+                                        auth.AsymmetricVerifier.verify_rs256(n_bytes.view_of(), e_bytes.view_of(), signing_input, sig)
+                                    }
+                                },
+                            )
+                            if raw_opt is .Some(raw_tok) {
+                                if (try std.json.decode<OidcIdTokenClaims>(raw_tok.payload_json)) is .Ok(claims) {
+                                    if claims.nonce == .Some(expect.nonce.clone()) {
+                                        return claims
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if k.kty == "EC" {
+            if k.x is .Some(x_b64) {
+                if k.y is .Some(y_b64) {
+                    let x_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(x_b64).view_of(), .UrlNoPad)
+                    let y_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(y_b64).view_of(), .UrlNoPad)
+                    if x_opt is .Some(xb) {
+                        if y_opt is .Some(yb) {
+                            if xb.len() == 32 && yb.len() == 32 {
+                                let sec1: [u8; 65] = [0u8; 65]
+                                sec1[0] = 0x04u8
+                                for bi in 0..32 {
+                                    sec1[1 + bi] = xb[bi]
+                                    sec1[33 + bi] = yb[bi]
+                                }
+                                let allowed_ec: [str; 1] = ["ES256"]
+                                let raw_opt: Option<jwt.RawToken> = try jwt.verify_with(
+                                    id_token,
+                                    allowed_ec,
+                                    base_policy,
+                                    jwt.MAX_EXTERNAL_SIG_BYTES,
+                                    { _hdr, signing_input, sig =>
+                                        auth.AsymmetricVerifier.verify_es256(sec1, signing_input, sig)
+                                    },
+                                )
+                                if raw_opt is .Some(raw_tok) {
+                                    if (try std.json.decode<OidcIdTokenClaims>(raw_tok.payload_json)) is .Ok(claims) {
+                                        if claims.nonce == .Some(expect.nonce.clone()) {
+                                            return claims
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fail auth.Error.Unauthorized
+}
+
+pub fn fetch_and_verify_oidc_jwks(
+    jwks_url: str,
+    id_token: str,
+    expect: OidcVerifyExpectations,
+) -> OidcIdTokenClaims needs { auth.AsymmetricVerifier, http.Client } fails { auth.Error } {
+    if jwks_url.is_empty() || id_token.is_empty() {
+        fail auth.Error.Unauthorized
+    }
+    let jwks_opt: Option<JwksDoc> = try {
+        http.Client.execute(http.ClientRequest.get(jwks_url))?.filter_status_ok()?.json<JwksDoc>()?
+    }
+    let .Some(jwks) = jwks_opt else { fail auth.Error.Unauthorized }
+    verify_oidc_id_token_with_jwks(id_token, jwks, expect)?
+}
+
 priv fn complete_oauth_callback(
     snap: auth.CatalogSnapshot,
     input: OAuthCallbackInput,
-) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     if input.provider.is_empty() || input.code.is_empty() || input.state.is_empty() {
         fail auth.Error.BadRequest
     }
@@ -298,35 +474,50 @@ priv fn complete_oauth_callback(
     let .Some(state_str) = state_str_opt else { fail auth.Error.Unauthorized }
     let st_opt: Option<StoredOAuthState> = try std.json.decode<StoredOAuthState>(state_str)
     let .Some(st) = st_opt else { fail auth.Error.Unauthorized }
-    if st.provider != prov.id || prov.token_url.is_empty() {
+    if st.provider != prov.id {
         fail auth.Error.Unauthorized
     }
 
-    let tok_req = http.ClientRequest.post(prov.token_url).with_json(TokenExchangeRequest {
-        grant_type: "authorization_code",
+    let tok_resp = exchange_oauth_authorization_code(OAuthTokenFormParams {
+        token_url: prov.token_url,
         code: input.code.clone(),
         client_id: prov.client_id.clone(),
         client_secret: prov.client_secret.clone(),
         redirect_uri: st.redirect_uri,
         code_verifier: st.code_verifier,
-    })
-    let tok_resp_opt: Option<TokenExchangeResponse> = try {
-        http.Client.execute(tok_req)?.filter_status_ok()?.json<TokenExchangeResponse>()?
-    }
-    let .Some(tok_resp) = tok_resp_opt else {
-        fail auth.Error.Unauthorized
-    }
+    })?
+
     let now_sec = auth.now_ms() / 1000
-    let claims = verify_ed25519_oidc_id_token(
-        tok_resp.id_token,
-        Ed25519OidcExpectations {
-            ed_pub_hex: prov.ed25519_public_key_hex,
-            issuer: prov.issuer,
-            client_id: prov.client_id,
-            nonce: st.nonce,
-            now_sec,
-        },
-    )?
+    let claims = if !prov.ed25519_public_key_hex.is_empty() {
+        verify_ed25519_oidc_id_token(
+            tok_resp.id_token,
+            Ed25519OidcExpectations {
+                ed_pub_hex: prov.ed25519_public_key_hex,
+                issuer: prov.issuer,
+                client_id: prov.client_id,
+                nonce: st.nonce,
+                now_sec,
+            },
+        )?
+    } else {
+        let jwks_endpoint = if !prov.jwks_url.is_empty() {
+            prov.jwks_url
+        } else if !prov.issuer.is_empty() {
+            "${prov.issuer}/jwks"
+        } else {
+            ""
+        }
+        fetch_and_verify_oidc_jwks(
+            jwks_endpoint,
+            tok_resp.id_token,
+            OidcVerifyExpectations {
+                issuer: prov.issuer,
+                client_id: prov.client_id,
+                nonce: st.nonce,
+                now_sec,
+            },
+        )?
+    }
 
     let user = upsert_oauth_account_and_user(
         config,
@@ -343,7 +534,7 @@ priv fn complete_oauth_callback(
 pub fn handle_oauth_callback(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<OAuthCallbackInput>(req)?
     complete_oauth_callback(snap, input)?
 }
@@ -351,7 +542,7 @@ pub fn handle_oauth_callback(
 pub fn handle_oauth_get_callback(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let .Some(provider) = req.param(0) else { fail auth.Error.BadRequest }
     let .Some(code) = query_param(req, "code") else { fail auth.Error.BadRequest }
     let .Some(state) = query_param(req, "state") else { fail auth.Error.BadRequest }
@@ -428,7 +619,7 @@ pub fn upsert_oauth_account_and_user(
     user
 }
 
-pub fn oauth_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn oauth_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("oauth", "authorize", .Post, "/oauth/authorize", [auth.req_field("provider", "string"), auth.opt_field("redirect_uri", "string"), auth.opt_field("scopes", "string[]")], [auth.req_field("authorization_url", "string"), auth.req_field("state", "string")]),
         ep("oauth", "callback", .Post, "/oauth/callback", [auth.req_field("provider", "string"), auth.req_field("code", "string"), auth.req_field("state", "string")], session_resp_fields()),
@@ -439,6 +630,7 @@ pub fn oauth_endpoints() -> Vec<auth.EndpointSpec> {
 pub layer OAuthPlugin: auth.Catalog needs {
     auth.Catalog,
     auth.Settings,
+    auth.AsymmetricVerifier,
     crypto.Crypto,
     http.Client,
     sql.Db,
@@ -457,9 +649,13 @@ pub layer OAuthPlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = oauth_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        auth.Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -469,13 +665,13 @@ pub layer OAuthPlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = oauth_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
         b.add(.Get, "/api/auth/oauth/callback/{provider}", auth.route_key(.Get, "/api/auth/oauth/callback/{provider}"))?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/oauth/authorize") { return .Some(handle_oauth_authorize(req)?) }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/oauth/callback") { return .Some(handle_oauth_callback(snap, req)?) }
+        if route_id == auth.endpoint_id_key("oauth.authorize") { return .Some(handle_oauth_authorize(req)?) }
+        if route_id == auth.endpoint_id_key("oauth.callback") { return .Some(handle_oauth_callback(snap, req)?) }
         if route_id == auth.route_key(.Get, "/api/auth/oauth/callback/{provider}") { return .Some(handle_oauth_get_callback(snap, req)?) }
         auth.Catalog.dispatch(snap, route_id, req)?
     }

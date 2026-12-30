@@ -297,7 +297,7 @@ pub fn api_key_schema() -> auth.PluginSchema {
     }
 }
 
-pub fn api_key_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn api_key_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("apiKey", "create", .Post, "/api-key/create", [auth.req_field("name", "string"), auth.req_field("scopes", "string[]"), auth.opt_field("org_id", "string"), auth.opt_field("rate_limit_max", "number"), auth.opt_field("rate_limit_window_ms", "number"), auth.opt_field("expires_at_ms", "number")], [auth.req_field("id", "string"), auth.req_field("key", "string"), auth.req_field("api_key", "ApiKey")]),
         ep("apiKey", "list", .Get, "/api-key/list", [], [auth.req_field("keys", "ApiKey[]")]),
@@ -328,9 +328,13 @@ pub layer ApiKeyPlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = api_key_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        auth.Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -340,26 +344,26 @@ pub layer ApiKeyPlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = api_key_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/api-key/create") {
+        if route_id == auth.endpoint_id_key("apiKey.create") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_api_key_create(snap, req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/api-key/list") {
+        if route_id == auth.endpoint_id_key("apiKey.list") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_api_key_list()? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/api-key/revoke") {
+        if route_id == auth.endpoint_id_key("apiKey.revoke") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_api_key_revoke(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/api-key/verify") { return .Some(handle_api_key_verify(req)?) }
+        if route_id == auth.endpoint_id_key("apiKey.verify") { return .Some(handle_api_key_verify(req)?) }
         auth.Catalog.dispatch(snap, route_id, req)?
     }
 }

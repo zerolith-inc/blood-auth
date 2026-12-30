@@ -31,6 +31,7 @@ export function createSessionStore<TPlugins>(
     loading: false,
     error: null,
   };
+  let epoch = 0;
   const listeners = new Set<(next: AuthStoreSnapshot<TPlugins>) => void>();
 
   const publish = (next: AuthStoreSnapshot<TPlugins>): AuthStoreSnapshot<TPlugins> => {
@@ -52,9 +53,14 @@ export function createSessionStore<TPlugins>(
       };
     },
     async refresh(options) {
+      epoch += 1;
+      const reqEpoch = epoch;
       publish({ ...snapshot, loading: true, error: null });
       try {
         const res = await client.getSession(options);
+        if (reqEpoch !== epoch) {
+          return snapshot;
+        }
         return publish({
           user: res.user,
           session: res.session,
@@ -62,6 +68,9 @@ export function createSessionStore<TPlugins>(
           error: null,
         });
       } catch (err) {
+        if (reqEpoch !== epoch) {
+          return snapshot;
+        }
         return publish({
           user: null,
           session: null,
@@ -71,8 +80,13 @@ export function createSessionStore<TPlugins>(
       }
     },
     async signOut() {
-      await client.signOut();
-      publish({ user: null, session: null, loading: false, error: null });
+      epoch += 1;
+      try {
+        await client.signOut();
+      } finally {
+        epoch += 1;
+        publish({ user: null, session: null, loading: false, error: null });
+      }
     },
   };
 }

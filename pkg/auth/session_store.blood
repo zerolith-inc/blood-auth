@@ -155,7 +155,7 @@ pub fn create_session(
         if !is_valid_sql_ident(col.db_column) {
             fail Error.Internal
         }
-        if normalized.lookup(col.plugin_id) is .Some(inner) {
+        if normalized.lookup(ext_wire_key(col.plugin_id)) is .Some(inner) {
             if inner.lookup(col.field_name) is .Some(.Some(col_val)) {
                 let col_ident = col.db_column
                 if (try sql"UPDATE auth_sessions SET ${sql.unsafe_raw(col_ident)} = $col_val WHERE id = $sid".exec()).is_err() {
@@ -482,7 +482,8 @@ priv fn eval_core_sign_out() -> http.Response needs { SignedIn, Settings, sql.Db
 pub layer Core: Catalog needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } {
     fn plugin_ids() -> Vec<str> { [] }
     fn schemas() -> Vec<PluginSchema> { [core_schema()] }
-    fn endpoints() -> Vec<EndpointSpec> { [] }
+    fn endpoints() -> Vec<PluginEndpoint> { [] }
+    fn handoffs() -> Vec<ChallengeHandoff> { [] }
     fn session_ext_columns() -> Vec<SessionExtColumn> { [] }
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -510,7 +511,7 @@ pub layer Core: Catalog needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std
             if !Settings.get().expose_manifest {
                 fail Error.NotFound
             }
-            let manifest = build_manifest("/api/auth", snap.plugin_ids, snap.session_ext_columns, snap.endpoints)?
+            let manifest = build_manifest_from_snapshot("/api/auth", snap)?
             return .Some(http.Response.json(200, manifest))
         }
         .None

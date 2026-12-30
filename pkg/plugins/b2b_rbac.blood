@@ -520,7 +520,7 @@ pub fn organization_schema() -> auth.PluginSchema {
     }
 }
 
-pub fn organization_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn organization_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("organization", "create", .Post, "/organization/create", [auth.req_field("name", "string"), auth.req_field("slug", "string")], [auth.req_field("organization", "Organization")]),
         ep("organization", "list", .Get, "/organization/list", [], [auth.req_field("organizations", "Organization[]")]),
@@ -556,9 +556,13 @@ pub layer OrganizationPlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = organization_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        auth.Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -574,41 +578,41 @@ pub layer OrganizationPlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = organization_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/create") {
+        if route_id == auth.endpoint_id_key("organization.create") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_create(snap, req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/organization/list") {
+        if route_id == auth.endpoint_id_key("organization.list") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_list()? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/set-active") {
+        if route_id == auth.endpoint_id_key("organization.setActive") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_set_active(snap, req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/invite") {
+        if route_id == auth.endpoint_id_key("organization.invite") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_invite(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/accept-invite") {
+        if route_id == auth.endpoint_id_key("organization.acceptInvite") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_accept_invite(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/organization/members") {
+        if route_id == auth.endpoint_id_key("organization.members") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_members(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/remove-member") {
+        if route_id == auth.endpoint_id_key("organization.removeMember") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_remove_member(snap, req)? }
             return .Some(resp)
@@ -797,7 +801,7 @@ pub fn team_schema() -> auth.PluginSchema {
     }
 }
 
-pub fn team_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn team_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("team", "create", .Post, "/team/create", [auth.req_field("org_id", "string"), auth.req_field("name", "string"), auth.req_field("slug", "string")], [auth.req_field("team", "Team")]),
         ep("team", "list", .Get, "/team/list", [auth.req_field("org_id", "string")], [auth.req_field("teams", "Team[]")]),
@@ -830,9 +834,13 @@ pub layer TeamPlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = team_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        auth.Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -848,31 +856,31 @@ pub layer TeamPlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = team_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/create") {
+        if route_id == auth.endpoint_id_key("team.create") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_create(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/team/list") {
+        if route_id == auth.endpoint_id_key("team.list") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_list(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/add-member") {
+        if route_id == auth.endpoint_id_key("team.addMember") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_add_member(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/remove-member") {
+        if route_id == auth.endpoint_id_key("team.removeMember") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_remove_member(snap, req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/set-active") {
+        if route_id == auth.endpoint_id_key("team.setActive") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_set_active(snap, req)? }
             return .Some(resp)
@@ -985,7 +993,7 @@ pub fn role_schema() -> auth.PluginSchema {
     }
 }
 
-pub fn role_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn role_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("role", "create", .Post, "/role/create", [auth.req_field("org_id", "string"), auth.req_field("name", "string"), auth.req_field("permissions", "string[]")], [auth.req_field("role", "Role")]),
         ep("role", "update", .Post, "/role/update", [auth.req_field("org_id", "string"), auth.req_field("name", "string"), auth.req_field("permissions", "string[]")], [auth.req_field("role", "Role")]),
@@ -1017,9 +1025,13 @@ pub layer RolePlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = role_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        auth.Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -1029,26 +1041,26 @@ pub layer RolePlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = role_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/create") {
+        if route_id == auth.endpoint_id_key("role.create") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_role_create(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/update") {
+        if route_id == auth.endpoint_id_key("role.update") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_role_update(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/assign") {
+        if route_id == auth.endpoint_id_key("role.assign") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_role_assign(req)? }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/check") {
+        if route_id == auth.endpoint_id_key("role.check") {
             let verified = auth.authenticate_verified_actor(snap, req, true)?
             let resp = provide { auth.ProvidedActor(verified) } { eval_role_check(req)? }
             return .Some(resp)

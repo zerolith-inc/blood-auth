@@ -69,7 +69,8 @@ pub layer ProtectedAppRoutes: auth.Catalog needs {
 } {
     fn plugin_ids() -> Vec<str> { auth.Catalog.plugin_ids() }
     fn schemas() -> Vec<auth.PluginSchema> { auth.Catalog.schemas() }
-    fn endpoints() -> Vec<auth.EndpointSpec> { auth.Catalog.endpoints() }
+    fn endpoints() -> Vec<auth.PluginEndpoint> { auth.Catalog.endpoints() }
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

@@ -86,7 +86,7 @@ priv fn render_column_clause(c: ColumnDef, dialect: Dialect) -> str {
     let out = c.name.clone()
     out.push(" ")
     out.push(col_sql_type(c.col_type, dialect))
-    if !c.nullable && !c.primary_key {
+    if !c.nullable {
         out.push(" NOT NULL")
     }
     if c.default_bool is .Some(b) {

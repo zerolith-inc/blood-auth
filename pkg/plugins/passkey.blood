@@ -390,7 +390,7 @@ pub fn passkey_schema() -> auth.PluginSchema {
     }
 }
 
-pub fn passkey_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn passkey_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("passkey", "registerOptions", .Post, "/passkey/register/options", [auth.opt_field("name", "string")], [auth.req_field("challenge", "string"), auth.req_field("rp_id", "string")]),
         ep("passkey", "registerVerify", .Post, "/passkey/register/verify", [auth.req_field("credential_id", "string"), auth.req_field("client_data_json_b64", "string"), auth.req_field("attestation_object_b64", "string"), auth.opt_field("name", "string"), auth.opt_field("transports", "string[]")], [auth.req_field("passkey", "Passkey")]),
@@ -424,9 +424,13 @@ pub layer PasskeyPlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = passkey_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        auth.Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -436,34 +440,34 @@ pub layer PasskeyPlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = passkey_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/register/options") {
+        if route_id == auth.endpoint_id_key("passkey.registerOptions") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } {
                 eval_passkey_register_options(req)?
             }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/register/verify") {
+        if route_id == auth.endpoint_id_key("passkey.registerVerify") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } {
                 eval_passkey_register_verify(req)?
             }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/authenticate/options") { return .Some(handle_passkey_authenticate_options()?) }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/authenticate/verify") { return .Some(handle_passkey_authenticate_verify(snap, req)?) }
-        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/passkey/list") {
+        if route_id == auth.endpoint_id_key("passkey.authenticateOptions") { return .Some(handle_passkey_authenticate_options()?) }
+        if route_id == auth.endpoint_id_key("passkey.authenticateVerify") { return .Some(handle_passkey_authenticate_verify(snap, req)?) }
+        if route_id == auth.endpoint_id_key("passkey.list") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } {
                 eval_passkey_list()?
             }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/delete") {
+        if route_id == auth.endpoint_id_key("passkey.delete") {
             let step_up = auth.require_step_up_db(snap, req)?
             let resp = provide { auth.ProvidedStepUp(step_up) } {
                 eval_passkey_delete(req)?

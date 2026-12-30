@@ -288,7 +288,7 @@ pub fn two_factor_schema() -> auth.PluginSchema {
     }
 }
 
-pub fn two_factor_endpoints() -> Vec<auth.EndpointSpec> {
+pub fn two_factor_endpoints() -> Vec<auth.PluginEndpoint> {
     [
         ep("twoFactor", "setup", .Post, "/two-factor/setup", [], [auth.req_field("secret", "string"), auth.req_field("otpauth_uri", "string"), auth.req_field("recovery_codes", "string[]")]),
         ep("twoFactor", "enable", .Post, "/two-factor/enable", [auth.req_field("code", "string")], [auth.req_field("ok", "boolean")]),
@@ -320,9 +320,19 @@ pub layer TwoFactorPlugin: auth.Catalog needs {
         out
     }
 
-    fn endpoints() -> Vec<auth.EndpointSpec> {
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
         let specs = two_factor_endpoints()
         append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        let out = auth.Catalog.handoffs()
+        out.push(auth.ChallengeHandoff {
+            tag: "mfa_challenge",
+            discriminator_field: "two_factor_required",
+            challenge_fields: [auth.req_field("challenge_token", "string")],
+        })
+        out
     }
 
     fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
@@ -332,27 +342,27 @@ pub layer TwoFactorPlugin: auth.Catalog needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         auth.Catalog.routes(mut b)?
         let specs = two_factor_endpoints()
-        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/two-factor/setup") {
+        if route_id == auth.endpoint_id_key("twoFactor.setup") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } {
                 eval_two_factor_setup()?
             }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/two-factor/enable") {
+        if route_id == auth.endpoint_id_key("twoFactor.enable") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } {
                 eval_two_factor_enable(snap, req)?
             }
             return .Some(resp)
         }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/two-factor/verify-totp") { return .Some(handle_two_factor_verify_totp(snap, req)?) }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/two-factor/verify-recovery") { return .Some(handle_two_factor_verify_recovery(snap, req)?) }
-        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/two-factor/disable") {
+        if route_id == auth.endpoint_id_key("twoFactor.verifyTotp") { return .Some(handle_two_factor_verify_totp(snap, req)?) }
+        if route_id == auth.endpoint_id_key("twoFactor.verifyRecovery") { return .Some(handle_two_factor_verify_recovery(snap, req)?) }
+        if route_id == auth.endpoint_id_key("twoFactor.disable") {
             let step_up = auth.require_step_up_db(snap, req)?
             let resp = provide { auth.ProvidedStepUp(step_up) } {
                 eval_two_factor_disable()?

@@ -1,5 +1,5 @@
-/// Shared JSON envelopes, declarative `EndpointSpec` / FK helpers, HTTP request/query helpers,
-/// user persistence helpers, 2FA challenge handoff, and cookie-cache refresh helpers for
+/// Shared JSON envelopes, declarative `PluginEndpoint` / FK helpers, HTTP request/query/form
+/// helpers, user persistence helpers, 2FA challenge handoff, and cookie-cache refresh helpers for
 /// `pkg/plugins` (`namespace plugins`, pure Blood with zero FFI).
 namespace plugins
 
@@ -50,8 +50,8 @@ pub fn ep(
     path: str,
     req_f: Vec<auth.FieldSpec>,
     resp_f: Vec<auth.FieldSpec>,
-) -> auth.EndpointSpec {
-    auth.EndpointSpec {
+) -> auth.PluginEndpoint {
+    auth.plain_endpoint(auth.EndpointSpec {
         id: "$ns.$action",
         r#namespace: ns.clone(),
         action: action.clone(),
@@ -59,7 +59,30 @@ pub fn ep(
         path: path.clone(),
         request_fields: req_f.clone(),
         response_fields: resp_f.clone(),
-    }
+    })
+}
+
+pub fn handoff_ep(
+    ns: str,
+    action: str,
+    method: http.Method,
+    path: str,
+    req_f: Vec<auth.FieldSpec>,
+    resp_f: Vec<auth.FieldSpec>,
+    tag: str,
+) -> auth.PluginEndpoint {
+    auth.handoff_endpoint(
+        auth.EndpointSpec {
+            id: "$ns.$action",
+            r#namespace: ns.clone(),
+            action: action.clone(),
+            method: http.method_name(method),
+            path: path.clone(),
+            request_fields: req_f.clone(),
+            response_fields: resp_f.clone(),
+        },
+        tag,
+    )
 }
 
 pub fn session_resp_fields() -> Vec<auth.FieldSpec> {
@@ -70,7 +93,7 @@ pub fn session_resp_fields() -> Vec<auth.FieldSpec> {
     ]
 }
 
-pub fn append_specs(base: Vec<auth.EndpointSpec>, extra: [auth.EndpointSpec]) -> Vec<auth.EndpointSpec> {
+pub fn append_specs(base: Vec<auth.PluginEndpoint>, extra: [auth.PluginEndpoint]) -> Vec<auth.PluginEndpoint> {
     let out = base.clone()
     for i in 0..extra.len() {
         out.push(extra[i].clone())
@@ -90,19 +113,19 @@ pub fn decode_body<T: std.Json>(req: http.Request) -> T fails { auth.Error } {
     }
 }
 
-pub fn query_param(req: http.Request, key: str) -> Option<str> {
-    let q_opt: Option<str> = try std.bytes.to_str(req.query())
-    let .Some(q) = q_opt else { return .None }
-    if q.is_empty() {
+pub fn urlencoded_param(encoded: str, key: str) -> Option<str> {
+    if encoded.is_empty() {
         return .None
     }
-    let pairs = q.split("&")
+    let pairs = encoded.split("&")
     for i in 0..pairs.len() {
         let pair = pairs[i]
         let eq_opt: Option<u64> = try pair.find("=")
         if eq_opt is .Some(pos) {
-            let k = pair[0..pos]
-            if k == key {
+            let raw_k = pair[0..pos]
+            let dec_k = ""
+            std.enc.push_percent_decode_form_lossy(mut dec_k, raw_k)
+            if dec_k == key {
                 let raw_v = pair[pos + 1..pair.len()]
                 let out = ""
                 std.enc.push_percent_decode_form_lossy(mut out, raw_v)
@@ -113,6 +136,12 @@ pub fn query_param(req: http.Request, key: str) -> Option<str> {
         }
     }
     .None
+}
+
+pub fn query_param(req: http.Request, key: str) -> Option<str> {
+    let q_opt: Option<str> = try std.bytes.to_str(req.query())
+    let .Some(q) = q_opt else { return .None }
+    urlencoded_param(q, key)
 }
 
 pub fn find_user_by_email(email: str) -> Option<auth.User> needs { sql.Db } fails { auth.Error } {

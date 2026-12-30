@@ -1,5 +1,6 @@
-/// `AuthManifest` (`schema_version: 1`) representation, `Catalog` manifest extraction, FNV-1a
-/// deterministic route-ID generation, and TypeScript 7 client code generator (`pkg/auth`).
+/// `AuthManifest` (`schema_version: 1`) representation, `Catalog` manifest extraction,
+/// `EndpointSpec.id`-derived route registration, and plugin-agnostic TypeScript 7 client code
+/// generator (`pkg/auth`).
 namespace auth
 
 @derive(std.Json, Eq, Show)
@@ -48,20 +49,32 @@ pub fn opt_field(name: str, field_type: str) -> FieldSpec {
     FieldSpec { name: name.clone(), r#type: field_type.clone(), required: false }
 }
 
-/// Deterministic FNV-1a 32-bit route identifier allowing Core, built-in plugins, and external
-/// `Catalog` plugins to register routes without maintaining a central integer table.
+pub fn plain_endpoint(spec: EndpointSpec) -> PluginEndpoint {
+    PluginEndpoint { spec: spec.clone(), handoff_tag: .None }
+}
+
+pub fn handoff_endpoint(spec: EndpointSpec, tag: str) -> PluginEndpoint {
+    PluginEndpoint { spec: spec.clone(), handoff_tag: .Some(tag.clone()) }
+}
+
 @overflow(wrap)
-pub fn route_key(method: http.Method, full_path: str) -> u32 {
-    let key = "${http.method_name(method)} $full_path"
+priv fn fnv1a_32(text: str) -> u32 {
     let h: u32 = 0x811c_9dc5u32
-    for i in 0..key.len() {
-        h = (h ^ key.byte(i).to_u32()) * 0x0100_0193u32
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u32()) * 0x0100_0193u32
     }
     if h == 0u32 { 1u32 } else { h }
 }
 
-pub fn endpoint_route_key(base_path: str, method: http.Method, rel_path: str) -> u32 {
-    route_key(method, "$base_path$rel_path")
+/// Deterministic FNV-1a 32-bit route identifier for non-manifest routes (Core `/session`, OAuth GET redirects, app routes).
+pub fn route_key(method: http.Method, full_path: str) -> u32 {
+    fnv1a_32("route:${http.method_name(method)} $full_path")
+}
+
+/// Deterministic FNV-1a 32-bit route identifier derived solely from `EndpointSpec.id`, guaranteeing
+/// that `RouterBuilder` registration and `Catalog.dispatch` never duplicate HTTP methods or paths.
+pub fn endpoint_id_key(endpoint_id: str) -> u32 {
+    fnv1a_32("ep:$endpoint_id")
 }
 
 priv fn method_from_name(name: str) -> http.Method {
@@ -72,7 +85,7 @@ priv fn method_from_name(name: str) -> http.Method {
     .Post
 }
 
-/// Registers every declarative `EndpointSpec` in `specs` under `base_path` on `RouterBuilder`.
+/// Registers every declarative `EndpointSpec` in `specs` under `base_path`, deriving `route_id` from `spec.id`.
 pub fn register_endpoint_specs(
     mut b: http.RouterBuilder,
     base_path: str,
@@ -81,7 +94,20 @@ pub fn register_endpoint_specs(
     for i in 0..specs.len() {
         let m = method_from_name(specs[i].method)
         let full = "$base_path${specs[i].path}"
-        b.add(m, full, route_key(m, full))?
+        b.add(m, full, endpoint_id_key(specs[i].id))?
+    }
+}
+
+/// Registers every declarative `PluginEndpoint` in `endpoints` under `base_path`, deriving `route_id` from `ep.spec.id`.
+pub fn register_plugin_endpoints(
+    mut b: http.RouterBuilder,
+    base_path: str,
+    endpoints: [PluginEndpoint],
+) fails { http.RouteConflict } {
+    for i in 0..endpoints.len() {
+        let m = method_from_name(endpoints[i].spec.method)
+        let full = "$base_path${endpoints[i].spec.path}"
+        b.add(m, full, endpoint_id_key(endpoints[i].spec.id))?
     }
 }
 
@@ -90,6 +116,7 @@ pub fn catalog_snapshot() -> CatalogSnapshot needs { Catalog } {
         plugin_ids: Catalog.plugin_ids(),
         session_ext_columns: Catalog.session_ext_columns(),
         endpoints: Catalog.endpoints(),
+        handoffs: Catalog.handoffs(),
     }
 }
 
@@ -97,37 +124,28 @@ pub fn catalog_schemas() -> Vec<PluginSchema> needs { Catalog } {
     Catalog.schemas()
 }
 
-pub fn catalog_manifest(base_path: str) -> Manifest needs { Catalog } fails { Error } {
-    let snap = catalog_snapshot()
-    build_manifest(base_path, snap.plugin_ids, snap.session_ext_columns, snap.endpoints)?
+priv fn find_handoff(handoffs: [ChallengeHandoff], tag: str) -> Option<ChallengeHandoff> {
+    for i in 0..handoffs.len() {
+        if handoffs[i].tag == tag {
+            return .Some(handoffs[i].clone())
+        }
+    }
+    .None
 }
 
-priv fn is_two_factor_handoff_endpoint(endpoint_id: str) -> bool {
-    endpoint_id == "emailPassword.signIn" || endpoint_id == "magicLink.verify"
-}
-
-pub fn build_manifest(
-    base_path: str,
-    plugin_ids: Vec<str>,
-    ext_cols: Vec<SessionExtColumn>,
-    endpoints: Vec<EndpointSpec>,
-) -> Manifest fails { Error } {
+pub fn build_manifest_from_snapshot(base_path: str, snap: CatalogSnapshot) -> Manifest fails { Error } {
     let seen_plugins: Set<str> = Set.new()
-    let has_two_factor = false
-    for i in 0..plugin_ids.len() {
-        let pid = plugin_ids[i].clone()
+    for i in 0..snap.plugin_ids.len() {
+        let pid = snap.plugin_ids[i].clone()
         if seen_plugins.contains(pid) {
             fail Error.Conflict
-        }
-        if pid == "two-factor" {
-            has_two_factor = true
         }
         let _ = seen_plugins.insert(move pid)
     }
 
     let ext_map: Map<str, PluginSessionExtSpec> = Map.new()
-    for i in 0..ext_cols.len() {
-        let col = ext_cols[i].clone()
+    for i in 0..snap.session_ext_columns.len() {
+        let col = snap.session_ext_columns[i].clone()
         if !seen_plugins.contains(col.plugin_id) {
             fail Error.BadRequest
         }
@@ -138,13 +156,26 @@ pub fn build_manifest(
 
     let seen_eps: Set<str> = Set.new()
     let resolved_eps: Vec<EndpointSpec> = []
-    for i in 0..endpoints.len() {
-        let ep = endpoints[i].clone()
+    let handoffs_view = snap.handoffs.view_of()
+    for i in 0..snap.endpoints.len() {
+        let pep = snap.endpoints[i].clone()
+        let ep = pep.spec
         if seen_eps.contains(ep.id) {
             fail Error.Conflict
         }
         let _ = seen_eps.insert(ep.id.clone())
-        if has_two_factor && is_two_factor_handoff_endpoint(ep.id) {
+        let active_handoff: Option<ChallengeHandoff> = match pep.handoff_tag {
+            .Some(tag) => find_handoff(handoffs_view, tag),
+            .None => .None,
+        }
+        if active_handoff is .Some(h) {
+            let merged_resp: Vec<FieldSpec> = [opt_field(h.discriminator_field, "boolean")]
+            for ci in 0..h.challenge_fields.len() {
+                merged_resp.push(opt_field(h.challenge_fields[ci].name, h.challenge_fields[ci].r#type))
+            }
+            for ri in 0..ep.response_fields.len() {
+                merged_resp.push(opt_field(ep.response_fields[ri].name, ep.response_fields[ri].r#type))
+            }
             resolved_eps.push(EndpointSpec {
                 id: ep.id,
                 r#namespace: ep.r#namespace,
@@ -152,13 +183,7 @@ pub fn build_manifest(
                 method: ep.method,
                 path: ep.path,
                 request_fields: ep.request_fields,
-                response_fields: [
-                    opt_field("two_factor_required", "boolean"),
-                    opt_field("challenge_token", "string"),
-                    opt_field("user", "User"),
-                    opt_field("session", "Session"),
-                    opt_field("token", "string"),
-                ],
+                response_fields: merged_resp,
             })
         } else {
             resolved_eps.push(move ep)
@@ -168,10 +193,14 @@ pub fn build_manifest(
     Manifest {
         schema_version: 1,
         base_path: base_path.clone(),
-        plugins: plugin_ids.clone(),
+        plugins: snap.plugin_ids.clone(),
         session_extensions: ext_map,
         endpoints: resolved_eps,
     }
+}
+
+pub fn catalog_manifest(base_path: str) -> Manifest needs { Catalog } fails { Error } {
+    build_manifest_from_snapshot(base_path, catalog_snapshot())?
 }
 
 priv fn ts_type_for(spec_type: str) -> str {
@@ -217,18 +246,48 @@ pub fn plugin_namespace_for(plugin_id: str) -> str {
     out
 }
 
-priv fn manifest_has_plugin(manifest: Manifest, want: str) -> bool {
-    for i in 0..manifest.plugins.len() {
-        if manifest.plugins[i] == want {
-            return true
+priv fn find_plugin_endpoint(endpoints: [PluginEndpoint], id: str) -> Option<PluginEndpoint> {
+    for i in 0..endpoints.len() {
+        if endpoints[i].spec.id == id {
+            return .Some(endpoints[i].clone())
         }
     }
-    false
+    .None
 }
 
-/// Renders a strictly typed, zero-`any` TypeScript 7 client module from `manifest`.
-pub fn generate_typescript_client(manifest: Manifest) -> str {
-    let has_two_factor = manifest_has_plugin(manifest, "two-factor")
+priv fn render_handoff_union_ts(base_resp_fields: [FieldSpec], handoff: ChallengeHandoff) -> str {
+    let ok_props: Vec<str> = ["readonly ${handoff.discriminator_field}?: false"]
+    for ci in 0..handoff.challenge_fields.len() {
+        ok_props.push("readonly ${handoff.challenge_fields[ci].name}?: undefined")
+    }
+    for ri in 0..base_resp_fields.len() {
+        let rf = base_resp_fields[ri].clone()
+        let ropt = if rf.required { "" } else { "?" }
+        let rf_ts = ts_type_for(rf.r#type)
+        ok_props.push("readonly ${rf.name}$ropt: $rf_ts")
+    }
+
+    let ch_props: Vec<str> = ["readonly ${handoff.discriminator_field}: true"]
+    for ci in 0..handoff.challenge_fields.len() {
+        let cf = handoff.challenge_fields[ci].clone()
+        let copt = if cf.required { "" } else { "?" }
+        let cf_ts = ts_type_for(cf.r#type)
+        ch_props.push("readonly ${cf.name}$copt: $cf_ts")
+    }
+    for ri in 0..base_resp_fields.len() {
+        ch_props.push("readonly ${base_resp_fields[ri].name}?: undefined")
+    }
+
+    let ok_joined = std.text.join(ok_props, "; ")
+    let ch_joined = std.text.join(ch_props, "; ")
+    "Promise<{ $ok_joined } | { $ch_joined }>"
+}
+
+priv fn render_ts_client_impl(
+    manifest: Manifest,
+    raw_endpoints: [PluginEndpoint],
+    handoffs: [ChallengeHandoff],
+) -> str {
     let out = "// Auto-generated by blood-auth generate-client. Do not edit.\n"
     out.push("import {\n")
     out.push("  AuthTransport,\n")
@@ -249,7 +308,7 @@ pub fn generate_typescript_client(manifest: Manifest) -> str {
     for i in 0..ext_pids.len() {
         let pid = ext_pids[i].clone()
         if manifest.session_extensions.lookup(pid.clone()) is .Some(ext_spec) {
-            let prop_key = pid.replace("-", "_")
+            let prop_key = ext_wire_key(pid)
             let f_keys = ext_spec.fields.keys_view()
             let f_parts: Vec<str> = []
             for fi in 0..f_keys.len() {
@@ -265,24 +324,6 @@ pub fn generate_typescript_client(manifest: Manifest) -> str {
         }
     }
     out.push("}\n\n")
-
-    if has_two_factor {
-        out.push("export type AuthSignInOutcome =\n")
-        out.push("  | {\n")
-        out.push("      readonly two_factor_required?: false;\n")
-        out.push("      readonly challenge_token?: undefined;\n")
-        out.push("      readonly user: AuthUser;\n")
-        out.push("      readonly session: AuthSession<GeneratedSessionExtensions>;\n")
-        out.push("      readonly token: string;\n")
-        out.push("    }\n")
-        out.push("  | {\n")
-        out.push("      readonly two_factor_required: true;\n")
-        out.push("      readonly challenge_token: string;\n")
-        out.push("      readonly user?: undefined;\n")
-        out.push("      readonly session?: undefined;\n")
-        out.push("      readonly token?: undefined;\n")
-        out.push("    };\n\n")
-    }
 
     out.push("export interface GeneratedAuthClient {\n")
     out.push("  setBearerToken(token: string | null): void;\n")
@@ -316,18 +357,29 @@ pub fn generate_typescript_client(manifest: Manifest) -> str {
                     let joined_opt = std.text.join(req_props, "; ")
                     "input?: { $joined_opt }"
                 }
-                let ret_sig = if has_two_factor && is_two_factor_handoff_endpoint(ep.id) {
-                    "Promise<AuthSignInOutcome>"
-                } else {
-                    let resp_props: Vec<str> = []
-                    for rfi in 0..ep.response_fields.len() {
-                        let rf = ep.response_fields[rfi].clone()
-                        let ropt = if rf.required { "" } else { "?" }
-                        let rf_ts = ts_type_for(rf.r#type)
-                        resp_props.push("readonly ${rf.name}$ropt: $rf_ts")
-                    }
-                    let joined_resp = std.text.join(resp_props, "; ")
-                    "Promise<{ $joined_resp }>"
+                let union_sig: Option<str> = match find_plugin_endpoint(raw_endpoints, ep.id) {
+                    .Some(raw_pep) => match raw_pep.handoff_tag {
+                        .Some(tag) => match find_handoff(handoffs, tag) {
+                            .Some(h) => .Some(render_handoff_union_ts(raw_pep.spec.response_fields.view_of(), h)),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                let ret_sig = match union_sig {
+                    .Some(u_ts) => u_ts,
+                    .None => {
+                        let resp_props: Vec<str> = []
+                        for rfi in 0..ep.response_fields.len() {
+                            let rf = ep.response_fields[rfi].clone()
+                            let ropt = if rf.required { "" } else { "?" }
+                            let rf_ts = ts_type_for(rf.r#type)
+                            resp_props.push("readonly ${rf.name}$ropt: $rf_ts")
+                        }
+                        let joined_resp = std.text.join(resp_props, "; ")
+                        "Promise<{ $joined_resp }>"
+                    },
                 }
                 out.push("    ")
                 out.push(ep.action)
@@ -398,4 +450,16 @@ pub fn generate_typescript_client(manifest: Manifest) -> str {
     out.push("  };\n")
     out.push("}\n")
     out
+}
+
+/// Renders a strictly typed, zero-`any` TypeScript 7 client module from the active `Catalog`.
+pub fn generate_catalog_typescript_client(base_path: str) -> str needs { Catalog } fails { Error } {
+    let snap = catalog_snapshot()
+    let manifest = build_manifest_from_snapshot(base_path, snap)?
+    render_ts_client_impl(manifest, snap.endpoints.view_of(), snap.handoffs.view_of())
+}
+
+/// Renders a strictly typed, zero-`any` TypeScript 7 client module from a standalone `Manifest`.
+pub fn generate_typescript_client(manifest: Manifest) -> str {
+    render_ts_client_impl(manifest, [], [])
 }

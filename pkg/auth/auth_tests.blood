@@ -1,8 +1,8 @@
 namespace auth
 
-priv fn external_audit_endpoints() -> Vec<EndpointSpec> {
+priv fn external_audit_endpoints() -> Vec<PluginEndpoint> {
     [
-        EndpointSpec {
+        plain_endpoint(EndpointSpec {
             id: "auditLog.ping",
             r#namespace: "auditLog",
             action: "ping",
@@ -10,7 +10,7 @@ priv fn external_audit_endpoints() -> Vec<EndpointSpec> {
             path: "/audit-log/ping",
             request_fields: [],
             response_fields: [req_field("ok", "boolean")],
-        },
+        }),
     ]
 }
 
@@ -42,13 +42,17 @@ priv layer ExternalAuditPlugin: Catalog needs { Catalog } {
         out
     }
 
-    fn endpoints() -> Vec<EndpointSpec> {
+    fn endpoints() -> Vec<PluginEndpoint> {
         let out = Catalog.endpoints()
         let my_eps = external_audit_endpoints()
         for i in 0..my_eps.len() {
             out.push(my_eps[i].clone())
         }
         out
+    }
+
+    fn handoffs() -> Vec<ChallengeHandoff> {
+        Catalog.handoffs()
     }
 
     fn session_ext_columns() -> Vec<SessionExtColumn> {
@@ -64,11 +68,11 @@ priv layer ExternalAuditPlugin: Catalog needs { Catalog } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         Catalog.routes(mut b)?
         let my_eps = external_audit_endpoints()
-        register_endpoint_specs(mut b, "/api/auth", my_eps.view_of())?
+        register_plugin_endpoints(mut b, "/api/auth", my_eps.view_of())?
     }
 
     fn dispatch(snap: CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { Error } {
-        if route_id == endpoint_route_key("/api/auth", .Get, "/audit-log/ping") {
+        if route_id == endpoint_id_key("auditLog.ping") {
             return .Some(http.Response.json(200, CoreOkEnvelope { ok: true }))
         }
         Catalog.dispatch(snap, route_id, req)?
@@ -123,8 +127,26 @@ test "core schema topological sort, migration checksum tamper rejection, and cus
         assert m.endpoints.len() == 1
         assert m.endpoints[0].id == "auditLog.ping"
         assert m.session_extensions.contains("audit-log")
-        let ts_out = generate_typescript_client(m)
+        let ts_out = generate_catalog_typescript_client("/api/auth")?
         assert ts_out.contains("readonly audit_log?: { readonly tag: string | null };")
         assert ts_out.contains("readonly auditLog: {")
+
+        let raw_exts: Map<str, Map<str, Option<str>>> = Map.new()
+        set_session_ext(mut raw_exts, "audit-log", "tag", .Some("review"))
+        let snap = catalog_snapshot()
+        let view = session_to_view(
+            SessionRecord {
+                id: "ses_1",
+                user_id: "usr_1",
+                token_hash: "h",
+                expires_at_ms: 9000,
+                mfa_verified_at_ms: .None,
+                extensions: raw_exts,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+            },
+            snap.session_ext_columns.view_of(),
+        )
+        assert std.json.encode(view).contains("\"audit_log\":{\"tag\":\"review\"}")
     }
 }
