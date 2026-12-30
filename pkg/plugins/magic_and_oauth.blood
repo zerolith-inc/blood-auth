@@ -38,7 +38,7 @@ pub fn handle_magic_link_verify(
     let ver = auth.consume_verification("magic_link", input.token)?
     let email_norm = ver.identifier.clone()
     let user = match find_user_by_email(email_norm)? {
-        .Some(existing) => reclaim_unverified_user_on_verified_login(existing)?,
+        .Some(existing) => reclaim_unverified_user_on_verified_login(snap, existing)?,
         .None => create_user_record(email_norm, email_norm, true)?,
     }
     issue_session_or_2fa_challenge(snap, 200, user)?
@@ -219,12 +219,18 @@ pub fn percent_encode_component(val: str) -> str {
     out
 }
 
-priv fn trim_trailing_slashes(s: str) -> str {
-    let end = s.len()
-    while end > 0 && s.byte(end - 1) == '/' {
-        end -= 1
+priv fn trim_optional_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    if t.len() > 1 && t.byte(t.len() - 1) == '/' {
+        return t[0..t.len() - 1].clone()
     }
-    s[0..end].clone()
+    t
+}
+
+pub fn oidc_issuers_match(actual: str, expected: str) -> bool {
+    let a = trim_optional_trailing_slash(actual)
+    let e = trim_optional_trailing_slash(expected)
+    !a.is_empty() && a == e
 }
 
 pub fn is_safe_idp_url(url: str, allow_http: bool) -> bool {
@@ -238,7 +244,7 @@ pub fn resolve_oidc_endpoints(
     issuer: str,
     allow_http: bool,
 ) -> ResolvedOidcEndpoints needs { http.Client } fails { auth.Error } {
-    let base_iss = trim_trailing_slashes(issuer.trim())
+    let base_iss = trim_optional_trailing_slash(issuer)
     if !is_safe_idp_url(base_iss, allow_http) {
         fail auth.Error.BadRequest
     }
@@ -252,7 +258,7 @@ pub fn resolve_oidc_endpoints(
         let doc_opt: Option<OidcDiscoveryDoc> = try resp.json<OidcDiscoveryDoc>()
         let .Some(doc) = doc_opt else { fail auth.Error.Unauthorized }
         if doc.issuer is .Some(disc_iss) {
-            if trim_trailing_slashes(disc_iss.trim()) != base_iss {
+            if !oidc_issuers_match(disc_iss, base_iss) {
                 fail auth.Error.Unauthorized
             }
         }
@@ -423,7 +429,7 @@ pub fn verify_ed25519_oidc_id_token(
     let policy = jwt.Validation {
         allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
         now: expect.now_sec,
-        issuer: .Some(expect.issuer.clone()),
+        issuer: .None,
         audience: .Some(expect.client_id.clone()),
     }
     let verified_opt: Option<jwt.TypedToken<OidcIdTokenClaims>> = try jwt.verify_typed<OidcIdTokenClaims>(id_token, vk, policy)
@@ -431,7 +437,7 @@ pub fn verify_ed25519_oidc_id_token(
         fail auth.Error.Unauthorized
     }
     let claims = verified.payload
-    if claims.nonce != .Some(expect.nonce.clone()) {
+    if !oidc_issuers_match(claims.iss, expect.issuer) || claims.nonce != .Some(expect.nonce.clone()) {
         fail auth.Error.Unauthorized
     }
     claims
@@ -446,7 +452,7 @@ pub fn verify_oidc_id_token_with_jwks(
     let base_policy = jwt.Validation {
         allowed_algorithms: jwt.AlgorithmSet.empty(),
         now: expect.now_sec,
-        issuer: .Some(expect.issuer.clone()),
+        issuer: .None,
         audience: .Some(expect.client_id.clone()),
     }
     for i in 0..jwks.keys.len() {
@@ -494,7 +500,7 @@ pub fn verify_oidc_id_token_with_jwks(
                             )
                             if raw_opt is .Some(raw_tok) {
                                 if (try std.json.decode<OidcIdTokenClaims>(raw_tok.payload_json)) is .Ok(claims) {
-                                    if claims.nonce == .Some(expect.nonce.clone()) {
+                                    if oidc_issuers_match(claims.iss, expect.issuer) && claims.nonce == .Some(expect.nonce.clone()) {
                                         return claims
                                     }
                                 }
@@ -529,7 +535,7 @@ pub fn verify_oidc_id_token_with_jwks(
                                 )
                                 if raw_opt is .Some(raw_tok) {
                                     if (try std.json.decode<OidcIdTokenClaims>(raw_tok.payload_json)) is .Ok(claims) {
-                                        if claims.nonce == .Some(expect.nonce.clone()) {
+                                        if oidc_issuers_match(claims.iss, expect.issuer) && claims.nonce == .Some(expect.nonce.clone()) {
                                             return claims
                                         }
                                     }
@@ -597,11 +603,8 @@ priv fn complete_oauth_callback(
     if st.provider != prov.id {
         fail auth.Error.Unauthorized
     }
-    let has_state_cookie = match req.header("Cookie") {
-        .Some(ch) => auth.parse_cookie_value(ch, auth.oauth_state_cookie_name(config)).is_some(),
-        .None => false,
-    }
-    if require_browser_cookie || has_state_cookie {
+    let browser_flow = is_browser_oauth_callback_request(req, require_browser_cookie)
+    if browser_flow {
         auth.verify_oauth_state_cookie(config, req, st.binding_hash)?
     }
     let _consumed = auth.consume_verification("oauth_state", input.state)?
@@ -651,6 +654,7 @@ priv fn complete_oauth_callback(
     }
 
     let user = upsert_oauth_account_and_user(
+        snap,
         config,
         prov.id,
         claims,
@@ -659,8 +663,8 @@ priv fn complete_oauth_callback(
         tok_resp.expires_in,
         tok_resp.scope,
     )?
-    let resp = issue_session_response(snap, 200, user, .None, .None)?
-    if require_browser_cookie || has_state_cookie {
+    let resp = issue_session_response_with_cookies(snap, 200, user, .None, .None, browser_flow)?
+    if browser_flow {
         return auth.clear_oauth_state_cookie(move resp, config)
     }
     resp
@@ -686,6 +690,7 @@ pub fn handle_oauth_get_callback(
 }
 
 pub fn upsert_oauth_account_and_user(
+    snap: auth.CatalogSnapshot,
     config: auth.Config,
     provider_id: str,
     claims: OidcIdTokenClaims,
@@ -710,7 +715,7 @@ pub fn upsert_oauth_account_and_user(
                     if !idp_verified {
                         fail auth.Error.Forbidden
                     }
-                    reclaim_unverified_user_on_verified_login(existing_user)?
+                    reclaim_unverified_user_on_verified_login(snap, existing_user)?
                 },
                 .None => {
                     let display = claims.name ?? raw_email.clone()

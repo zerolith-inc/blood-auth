@@ -253,11 +253,7 @@ pub fn normalize_session_extensions(
     for i in 0..cols.len() {
         let col = cols[i].clone()
         let wire_k = ext_wire_key(col.plugin_id)
-        let inner_opt: Option<Map<str, Option<str>>> = match raw.lookup(wire_k) {
-            .Some(found) => .Some(found),
-            .None => raw.lookup(col.plugin_id.clone()),
-        }
-        let val: Option<str> = match inner_opt {
+        let val: Option<str> = match raw.lookup(wire_k) {
             .Some(inner) => inner.lookup(col.field_name.clone()) ?? .None,
             .None => .None,
         }

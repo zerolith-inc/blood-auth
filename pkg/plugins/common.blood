@@ -193,9 +193,11 @@ pub fn create_user_record(
 }
 
 /// Reclaims a pre-registered unverified local account upon trusted email ownership proof
-/// (`magic-link` or `email_verified=true` OAuth), purging unverified password credentials and
-/// pre-verification sessions so a pre-registering attacker retains zero access.
+/// (`magic-link`, `email_verified=true` OAuth/SSO, or `password_reset`), purging all pre-verification
+/// credentials (passwords, sessions, pending challenges, 2FA/recovery codes, Passkeys, and API keys)
+/// so a pre-registering attacker retains zero access and cannot lock out the mailbox owner via 2FA.
 pub fn reclaim_unverified_user_on_verified_login(
+    snap: auth.CatalogSnapshot,
     existing: auth.User,
 ) -> auth.User needs { sql.Db, std.sys.Clock } fails { auth.Error } {
     if existing.email_verified {
@@ -203,10 +205,34 @@ pub fn reclaim_unverified_user_on_verified_login(
     }
     let ts = auth.now_ms()
     let uid = existing.id.clone()
-    if (try sql"DELETE FROM auth_accounts WHERE user_id = $uid AND provider_id = ${"credential"}".exec()).is_err() {
+    if (try sql"DELETE FROM auth_accounts WHERE user_id = $uid".exec()).is_err() {
         fail auth.Error.Internal
     }
     auth.revoke_all_user_sessions(uid)?
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = $uid AND consumed_at_ms IS NULL".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if snap.has_plugin("two-factor") {
+        if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"UPDATE auth_users SET two_factor_enabled = ${false} WHERE id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("passkey") {
+        if (try sql"DELETE FROM auth_passkeys WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("api-key") {
+        if (try sql"DELETE FROM auth_api_keys WHERE owner_user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
     if (try sql"UPDATE auth_users SET email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
         fail auth.Error.Internal
     }
@@ -222,6 +248,24 @@ pub fn reclaim_unverified_user_on_verified_login(
     }
 }
 
+/// Detects whether an OAuth / SSO-OIDC callback originates from a web browser user agent
+/// (top-level `GET` redirect, `Cookie` jar, Fetch Metadata `Sec-Fetch-*` headers, or browser `User-Agent`).
+/// Browser callbacks MUST prove possession of the initiating `__Host-auth.oauth_state` cookie (`RFC 6749` §10.12);
+/// non-browser headless API callers receive JSON `{ user, session, token }` without `Set-Cookie` headers.
+pub fn is_browser_oauth_callback_request(req: http.Request, require_browser_cookie: bool) -> bool {
+    if require_browser_cookie
+        || req.header("Cookie").is_some()
+        || req.header("Sec-Fetch-Site").is_some()
+        || req.header("Sec-Fetch-Mode").is_some()
+        || req.header("Sec-Fetch-Dest").is_some() {
+        return true
+    }
+    match req.header("User-Agent") {
+        .Some(ua) => ua.trim().starts_with("Mozilla/"),
+        .None => false,
+    }
+}
+
 pub fn initial_org_extensions(active_org_id: Option<str>) -> Map<str, Map<str, Option<str>>> {
     let exts: Map<str, Map<str, Option<str>>> = Map.new()
     if active_org_id is .Some(oid) {
@@ -230,12 +274,13 @@ pub fn initial_org_extensions(active_org_id: Option<str>) -> Map<str, Map<str, O
     exts
 }
 
-pub fn issue_session_response(
+pub fn issue_session_response_with_cookies(
     snap: auth.CatalogSnapshot,
     status: u16,
     user: auth.User,
     mfa_verified_at_ms: Option<i64>,
     active_org_id: Option<str>,
+    set_browser_cookies: bool,
 ) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let config = auth.Settings.get()
     let ts = auth.now_ms()
@@ -247,7 +292,20 @@ pub fn issue_session_response(
         token: raw_tok.clone(),
     }
     let resp = http.Response.json(status, body)
+    if !set_browser_cookies {
+        return resp
+    }
     auth.attach_session_cookies(move resp, config, raw_tok, user, view, ts)
+}
+
+pub fn issue_session_response(
+    snap: auth.CatalogSnapshot,
+    status: u16,
+    user: auth.User,
+    mfa_verified_at_ms: Option<i64>,
+    active_org_id: Option<str>,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    issue_session_response_with_cookies(snap, status, user, mfa_verified_at_ms, active_org_id, true)?
 }
 
 /// Checks `two_factor_enabled` when `two-factor` is composed into `Catalog`, issuing a `pending_2fa`

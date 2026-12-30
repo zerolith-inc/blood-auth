@@ -148,5 +148,12 @@ test "core schema topological sort, migration checksum tamper rejection, and cus
             snap.session_ext_columns.view_of(),
         )
         assert std.json.encode(view).contains("\"audit_log\":{\"tag\":\"review\"}")
+
+        let legacy_raw: Map<str, Map<str, Option<str>>> = Map.new()
+        let legacy_inner: Map<str, Option<str>> = Map.new()
+        legacy_inner.insert("tag", .Some("unnormalized"))
+        legacy_raw.insert("audit-log", move legacy_inner)
+        let norm_only = normalize_session_extensions(legacy_raw, snap.session_ext_columns.view_of())
+        assert (norm_only.lookup("audit_log") ?? Map.new<str, Option<str>>()).lookup("tag") == .Some(.None)
     }
 }

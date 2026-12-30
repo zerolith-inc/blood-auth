@@ -46,8 +46,6 @@ priv struct SsoRegisterInput {
     pub saml_sso_url: Option<str> = .None,
     pub saml_sp_acs_url: Option<str> = .None,
     pub saml_idp_cert_pem: Option<str> = .None,
-    pub saml_idp_rsa_n_hex: Option<str> = .None,
-    pub saml_idp_rsa_e_hex: Option<str> = .None,
     pub oidc_issuer: Option<str> = .None,
     pub oidc_client_id: Option<str> = .None,
     pub oidc_client_secret: Option<str> = .None,
@@ -543,11 +541,8 @@ priv fn complete_sso_oidc_with_state(
     let .Some(issuer) = prov.oidc_issuer else { fail auth.Error.BadRequest }
     let .Some(client_id) = prov.oidc_client_id else { fail auth.Error.BadRequest }
     let config = auth.Settings.get()
-    let has_state_cookie = match req.header("Cookie") {
-        .Some(ch) => auth.parse_cookie_value(ch, auth.oauth_state_cookie_name(config)).is_some(),
-        .None => false,
-    }
-    if require_browser_cookie || has_state_cookie {
+    let browser_flow = is_browser_oauth_callback_request(req, require_browser_cookie)
+    if browser_flow {
         auth.verify_oauth_state_cookie(config, req, st.binding_hash)?
     }
     let _consumed = auth.consume_verification("sso_oauth_state", raw_state)?
@@ -595,6 +590,7 @@ priv fn complete_sso_oidc_with_state(
     }
 
     let user = upsert_oauth_account_and_user(
+        snap,
         config,
         sso_prov_key,
         claims,
@@ -604,8 +600,8 @@ priv fn complete_sso_oidc_with_state(
         tok_resp.scope,
     )?
     OrgService.ensure_member(prov.org_id, user.id, prov.default_role)?
-    let resp = issue_session_response(snap, 200, user, .None, .Some(prov.org_id.clone()))?
-    if require_browser_cookie || has_state_cookie {
+    let resp = issue_session_response_with_cookies(snap, 200, user, .None, .Some(prov.org_id.clone()), browser_flow)?
+    if browser_flow {
         return auth.clear_oauth_state_cookie(move resp, config)
     }
     resp
@@ -765,7 +761,7 @@ pub fn handle_sso_saml_acs(
     }
 
     let user = match existing_opt {
-        .Some(u) => reclaim_unverified_user_on_verified_login(u)?,
+        .Some(u) => reclaim_unverified_user_on_verified_login(snap, u)?,
         .None => create_user_record(email_norm, email_norm, true)?,
     }
     record_saml_sso_account(user.id, sso_prov_key, email_norm)?
@@ -819,7 +815,7 @@ pub fn sso_schema() -> auth.PluginSchema {
 
 pub fn sso_endpoints() -> Vec<auth.PluginEndpoint> {
     [
-        ep("sso", "register", .Post, "/sso/register", [auth.req_field("org_id", "string"), auth.req_field("kind", "string"), auth.req_field("domain", "string"), auth.opt_field("default_role", "string"), auth.opt_field("saml_entity_id", "string"), auth.opt_field("saml_sso_url", "string"), auth.opt_field("saml_sp_acs_url", "string"), auth.opt_field("saml_idp_cert_pem", "string"), auth.opt_field("saml_idp_rsa_n_hex", "string"), auth.opt_field("saml_idp_rsa_e_hex", "string"), auth.opt_field("oidc_issuer", "string"), auth.opt_field("oidc_client_id", "string"), auth.opt_field("oidc_client_secret", "string")], [auth.req_field("provider", "SsoProvider"), auth.req_field("domain_verification_token", "string")]),
+        ep("sso", "register", .Post, "/sso/register", [auth.req_field("org_id", "string"), auth.req_field("kind", "string"), auth.req_field("domain", "string"), auth.opt_field("default_role", "string"), auth.opt_field("saml_entity_id", "string"), auth.opt_field("saml_sso_url", "string"), auth.opt_field("saml_sp_acs_url", "string"), auth.opt_field("saml_idp_cert_pem", "string"), auth.opt_field("oidc_issuer", "string"), auth.opt_field("oidc_client_id", "string"), auth.opt_field("oidc_client_secret", "string")], [auth.req_field("provider", "SsoProvider"), auth.req_field("domain_verification_token", "string")]),
         ep("sso", "verifyDomain", .Post, "/sso/verify-domain", [auth.req_field("provider_id", "string"), auth.req_field("token", "string")], [auth.req_field("ok", "boolean")]),
         ep("sso", "authorize", .Post, "/sso/authorize", [auth.opt_field("email", "string"), auth.opt_field("domain", "string")], [auth.req_field("authorization_url", "string"), auth.req_field("provider_id", "string")]),
         ep("sso", "oidcCallback", .Post, "/sso/oidc/callback", [auth.req_field("provider_id", "string"), auth.req_field("code", "string"), auth.req_field("state", "string")], session_resp_fields()),

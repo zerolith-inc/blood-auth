@@ -90,3 +90,126 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         assert ts_union.contains("readonly two_factor_required?: false;")
     }
 }
+
+priv layer NoopAsymmetric: auth.AsymmetricVerifier {
+    fn verify_es256(_pub_key: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
+    fn verify_rs256(_n: [u8], _e: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
+    fn verify_ps256(_n: [u8], _e: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
+}
+
+priv fn response_body_str(resp: http.Response) -> str fails { std.Malformed } {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.text.from_utf8(b)?,
+        _ => "",
+    }
+}
+
+test "unverified account reclaim purges all pre-verification credentials, browser OAuth callback enforces state cookie, SSO blocks unaffiliated takeover, and OIDC issuer trailing slash normalizes" {
+    assert oidc_issuers_match("https://idp.corp.test/", "https://idp.corp.test")
+    assert oidc_issuers_match("https://idp.corp.test", "https://idp.corp.test/")
+    assert !oidc_issuers_match("https://rogue.corp.test", "https://idp.corp.test")
+    assert !oidc_issuers_match("", "https://idp.corp.test")
+    assert is_safe_idp_url("https://idp.corp.test/sso", false)
+    assert !is_safe_idp_url("http://idp.corp.test/sso", false)
+    assert is_safe_idp_url("http://127.0.0.1:9000", true)
+    assert !is_safe_idp_url("javascript:alert(1)", true)
+
+    let cfg = auth.Config {
+        oauth_providers: [
+            auth.OAuthProviderConfig {
+                id: "corp",
+                issuer: "https://idp.corp.test/",
+                client_id: "cid",
+                client_secret: "sec",
+                authorize_url: "https://idp.corp.test/authorize",
+                token_url: "https://idp.corp.test/token",
+                jwks_url: "https://idp.corp.test/jwks",
+                ed25519_public_key_hex: "",
+            },
+        ],
+    }
+
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        auth.Pbkdf2Hasher,
+        NoopAsymmetric,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {}),
+        auth.FileMailer(""),
+        auth.StaticConfig(cfg),
+        sql.sqlite.Memory,
+        Full10Bundle,
+        auth.CatalogApp,
+    } {
+        let _ = auth.run_migrations(auth.Catalog.schemas(), .Sqlite, 1000)?
+        let snap = auth.catalog_snapshot()
+
+        // 1. Pre-registered unverified user with password, session, API key, Passkey, and enabled 2FA
+        let pre_user = create_user_record("victim@example.test", "Attacker", false)?
+        let uid = pre_user.id.clone()
+        let none_str: Option<str> = .None
+        let none_i64: Option<i64> = .None
+        let atk_phc = hash_user_password("AttackerPw123!")?
+        let _ = sql"INSERT INTO auth_accounts(id, user_id, provider_id, account_id, password_hash, access_token_enc, refresh_token_enc, access_token_expires_at_ms, scope, created_at_ms, updated_at_ms) VALUES('acc_atk', $uid, 'credential', $uid, ${Option<str>.Some(atk_phc)}, $none_str, $none_str, $none_i64, $none_str, 1000, 1000)".exec()?
+        let (atk_sess_tok, _rec, _view) = auth.create_session(snap, pre_user, .None, Map.new())?
+        let atk_key_hash = auth.sha256_str_hex("atk_secret_part")
+        let _ = sql"INSERT INTO auth_api_keys(id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, rate_limit_max, rate_limit_window_ms, expires_at_ms, revoked_at_ms, last_used_at_ms, created_at_ms) VALUES('ak_0123456789abcdef01234567', 'persist', 'zrl_live_', $atk_key_hash, $uid, $none_str, '[\"projects:read\"]', 100, 60000, $none_i64, $none_i64, $none_i64, 1000)".exec()?
+        let pk_pub: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        let _ = sql"INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms, last_used_at_ms) VALUES('pk_atk', $uid, 'atk', 'cred_atk', $pk_pub, -7, 1, ${false}, '[]', 1000, $none_i64)".exec()?
+        let _ = sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES($uid, 'enc_sec', 0, 1000)".exec()?
+        let _ = sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES('rc_atk', $uid, 'rc_hash', $none_i64)".exec()?
+        let _ = sql"UPDATE auth_users SET two_factor_enabled = ${true} WHERE id = $uid".exec()?
+
+        // Mailbox owner reclaims via magic-link -> receives full session (NOT 2FA lockout) and all attacker credentials vanish
+        let ml_tok = auth.issue_verification("victim@example.test", "magic_link", .None, .None, 600_000)?
+        let json_hdrs = "Content-Type: application/json\r\nOrigin: https://app.example.test\r\n"
+        let ml_resp = http.call(.Post, "/api/auth/magic-link/verify", json_hdrs, "{\"token\":\"$ml_tok\"}")
+        assert ml_resp.status == 200u16
+        let ml_body = response_body_str(ml_resp)?
+        assert ml_body.contains("\"token\":")
+        assert !ml_body.contains("two_factor_required")
+
+        assert http.call(.Get, "/api/app/me", "Authorization: Bearer $atk_sess_tok\r\n").status == 401u16
+        assert http.call(.Get, "/api/app/me", "X-API-Key: zrl_live_ak_0123456789abcdef01234567_atk_secret_part\r\n").status == 401u16
+        assert http.call(.Post, "/api/auth/email-password/sign-in", json_hdrs, "{\"email\":\"victim@example.test\",\"password\":\"AttackerPw123!\"}").status == 401u16
+        let rem_pk: Option<SsoLinkedAccountRow> = sql"SELECT id FROM auth_passkeys WHERE user_id = $uid".query_opt<SsoLinkedAccountRow>()?
+        assert rem_pk.is_none()
+        let rem_rc: Option<SsoLinkedAccountRow> = sql"SELECT id FROM auth_recovery_codes WHERE user_id = $uid".query_opt<SsoLinkedAccountRow>()?
+        assert rem_rc.is_none()
+
+        // 2. SSO affiliation guard blocks existing unaffiliated user takeover
+        let foreign_user = create_user_record("ceo@foreign.test", "CEO", true)?
+        let _ = sql"INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES('org_rogue', 'Rogue', 'rogue', 1000)".exec()?
+        assert (try ensure_existing_user_affiliated_with_sso(foreign_user, "org_rogue", "sso:sso_rogue")).is_err()
+
+        // 3. Browser OAuth GET and POST callbacks (Sec-Fetch-* without state cookie, or wrong state cookie) fail with 403 csrf_rejected
+        let az_resp = http.call(.Post, "/api/auth/oauth/authorize", json_hdrs, "{\"provider\":\"corp\"}")
+        assert az_resp.status == 200u16
+        assert az_resp.headers.contains("__Host-auth.oauth_state=")
+        let az_out = std.json.decode<OAuthAuthorizeOutput>(response_body_str(az_resp)?)?
+
+        let get_no_cookie = http.call(.Get, "/api/auth/oauth/callback/corp?code=c1&state=${az_out.state}")
+        assert get_no_cookie.status == 403u16
+        assert response_body_str(get_no_cookie)?.contains("csrf_rejected")
+
+        let post_browser_no_cookie = http.call(
+            .Post,
+            "/api/auth/oauth/callback",
+            "Content-Type: application/json\r\nOrigin: https://app.example.test\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n",
+            "{\"provider\":\"corp\",\"code\":\"c1\",\"state\":\"${az_out.state}\"}",
+        )
+        assert post_browser_no_cookie.status == 403u16
+        assert response_body_str(post_browser_no_cookie)?.contains("csrf_rejected")
+
+        let post_wrong_cookie = http.call(
+            .Post,
+            "/api/auth/oauth/callback",
+            "Content-Type: application/json\r\nOrigin: https://app.example.test\r\nCookie: __Host-auth.oauth_state=forged\r\n",
+            "{\"provider\":\"corp\",\"code\":\"c1\",\"state\":\"${az_out.state}\"}",
+        )
+        assert post_wrong_cookie.status == 403u16
+        assert response_body_str(post_wrong_cookie)?.contains("csrf_rejected")
+    }
+}
