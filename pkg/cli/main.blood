@@ -154,6 +154,21 @@ priv fn run_serve_cmd(
     }
 }
 
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_sep = .Some(i)
+        }
+    }
+    if last_sep is .Some(idx) {
+        if idx > 0 {
+            return .Some(path[0..idx].clone())
+        }
+    }
+    .None
+}
+
 priv fn execute_command(
     cmd: Command,
 ) needs {
@@ -199,6 +214,11 @@ priv fn execute_command(
             let selected = resolve_plugin_selection(preset, plugins.view_of())?
             let manifest = selected_catalog_manifest(selected.view_of())?
             let ts_code = auth.generate_typescript_client(manifest)
+            if parent_dir_of(out) is .Some(dir) {
+                if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+                    fail auth.Error.Internal
+                }
+            }
             if (try std.sys.write_text(out, ts_code)).is_err() {
                 fail auth.Error.Internal
             }

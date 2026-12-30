@@ -2,17 +2,19 @@
 /// `SelectedCatalog` projection (`pkg/cli`).
 namespace auth.cli
 
-priv fn is_known_official_plugin(id: str) -> bool {
-    id == "email-password"
-        || id == "oauth"
-        || id == "magic-link"
-        || id == "two-factor"
-        || id == "passkey"
-        || id == "organization"
-        || id == "team"
-        || id == "role"
-        || id == "api-key"
-        || id == "sso"
+pub fn official_plugin_ids() -> Vec<str> {
+    [
+        "email-password",
+        "oauth",
+        "magic-link",
+        "two-factor",
+        "passkey",
+        "organization",
+        "team",
+        "role",
+        "api-key",
+        "sso",
+    ]
 }
 
 pub fn list_contains(items: [str], want: str) -> bool {
@@ -22,6 +24,11 @@ pub fn list_contains(items: [str], want: str) -> bool {
         }
     }
     false
+}
+
+priv fn is_known_official_plugin(id: str) -> bool {
+    let all = official_plugin_ids()
+    list_contains(all.view_of(), id)
 }
 
 priv fn selected_namespaces(selected: [str]) -> Vec<str> {
@@ -80,18 +87,7 @@ pub fn resolve_plugin_selection(preset_opt: Option<str>, plugins: [str]) -> Vec<
         return ["email-password", "organization", "team", "role", "api-key", "sso"]
     }
     if preset == "full_10" {
-        return [
-            "email-password",
-            "oauth",
-            "magic-link",
-            "two-factor",
-            "passkey",
-            "organization",
-            "team",
-            "role",
-            "api-key",
-            "sso",
-        ]
+        return official_plugin_ids()
     }
     fail auth.Error.BadRequest
 }

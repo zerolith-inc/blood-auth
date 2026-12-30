@@ -94,7 +94,7 @@ priv fn serve_app() needs {
         rp_origin: "https://app.example.com",
     }
     auth.validate_config(config)?
-    let ok = try {
+    let ok: Option<()> = try {
         provide {
             LogMailer,
             auth.StaticConfig(config),
@@ -132,17 +132,20 @@ Wrap `auth.Catalog` with your own protected application routes using `auth.authe
 
 ### 2. Run Migrations & Generate the TypeScript Client
 
-Use `--plugins <comma-separated-ids>` for custom compositions or `--preset <core_ep|b2b_only|full_10>` for standard bundles:
+Build the `blood-auth` CLI binary and pass `--plugins <comma-separated-ids>` for custom compositions or `--preset <core_ep|b2b_only|full_10>` for standard bundles:
 
 ```sh
+# Build the CLI binary
+blood build --release pkg/cli -o ./target/blood-auth
+
 # Generate SQL DDL (postgres or sqlite)
-blood-auth generate-sql --plugins email-password,two-factor,passkey --dialect postgres > schema.sql
+./target/blood-auth generate-sql --plugins email-password,two-factor,passkey --dialect postgres > schema.sql
 
 # Apply topological per-plugin migrations directly to PostgreSQL or SQLite
-blood-auth migrate --plugins email-password,two-factor,passkey --db postgres://localhost:5432/app
+./target/blood-auth migrate --plugins email-password,two-factor,passkey --db postgres://localhost:5432/app
 
-# Generate a plugin-exact TypeScript client
-blood-auth generate-client --plugins email-password,two-factor,passkey --out ./src/auth-client.ts
+# Generate a plugin-exact TypeScript client (creates parent directories if needed)
+./target/blood-auth generate-client --plugins email-password,two-factor,passkey --out ./src/auth-client.ts
 ```
 
 ### 3. Consume from TypeScript, SolidJS, or React
