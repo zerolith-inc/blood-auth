@@ -194,10 +194,9 @@ def assert_generated_preset_types(
     root: Path,
     preset_name: str,
     client_code: str,
-    enabled_plugins: list[str],
-    manifest: dict | None = None,
+    manifest: dict,
 ) -> None:
-    enabled = set(enabled_plugins)
+    enabled = set(manifest["plugins"])
     disabled = sorted(set(PLUGIN_TO_NAMESPACE.keys()) - enabled)
 
     # Build one unified TypeScript verification program using `// @ts-expect-error` on every negative line:
@@ -223,51 +222,58 @@ def assert_generated_preset_types(
     lines.append("  // @ts-expect-error nonexistent plugin key on session.plugins")
     lines.append("  void sess?.plugins.__nonexistent_plugin__;")
 
-    # 2. If manifest is supplied, check every declared endpoint + every required field omission + wrong field type + every declared session extension
-    if manifest is not None:
-        for e_idx, ep in enumerate(manifest.get("endpoints", [])):
-            ns = ep["namespace"]
-            act = ep["action"]
-            req_fields = ep.get("request_fields", [])
-            full_args = ", ".join(
-                f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
+    # 2. Baseline required-field checks on core emailPassword (and organization when enabled)
+    lines.extend([
+        '  // @ts-expect-error missing required password',
+        '  const _req_pw = () => c.emailPassword.signIn({ email: "a@b.c" }); void _req_pw;',
+        '  // @ts-expect-error missing required name',
+        '  const _req_nm = () => c.emailPassword.signUp({ email: "a@b.c", password: "pw" }); void _req_nm;',
+    ])
+    if "organization" in enabled:
+        lines.extend([
+            '  const _org_pos = () => c.organization.create({ name: "Acme", slug: "acme" }); void _org_pos;',
+            '  const _org_ext = sess?.plugins.organization?.active_org_id; void _org_ext;',
+            '  // @ts-expect-error missing required slug',
+            '  const _req_slug = () => c.organization.create({ name: "Acme" }); void _req_slug;',
+        ])
+
+    # 3. Check every declared endpoint + optional omission + required omission + wrong field type + every declared session extension
+    for e_idx, ep in enumerate(manifest.get("endpoints", [])):
+        ns = ep["namespace"]
+        act = ep["action"]
+        req_fields = ep.get("request_fields", [])
+        full_args = ", ".join(
+            f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
+            for f in req_fields
+        )
+        only_req_fields = [f for f in req_fields if f.get("required", True)]
+        req_only_args = ", ".join(
+            f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
+            for f in only_req_fields
+        )
+        call_expr = f"c.{ns}.{act}({{ {full_args} }})" if req_fields else f"c.{ns}.{act}({{}})"
+        min_call_expr = f"c.{ns}.{act}({{ {req_only_args} }})" if only_req_fields else f"c.{ns}.{act}()"
+        lines.append(f"  const _ep_{e_idx} = () => {call_expr}; void _ep_{e_idx};")
+        lines.append(f"  const _ep_min_{e_idx} = () => {min_call_expr}; void _ep_min_{e_idx};")
+        for f_idx, rf in enumerate(req_fields):
+            wrong_args = ", ".join(
+                f"{f['name']}: {'Symbol(\"bad\")' if f['name'] == rf['name'] else SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
                 for f in req_fields
             )
-            call_expr = f"c.{ns}.{act}({{ {full_args} }})" if req_fields else f"c.{ns}.{act}({{}})"
-            lines.append(f"  const _ep_{e_idx} = () => {call_expr}; void _ep_{e_idx};")
-            for f_idx, rf in enumerate(req_fields):
-                wrong_args = ", ".join(
-                    f"{f['name']}: {'Symbol(\"bad\")' if f['name'] == rf['name'] else SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
+            lines.append(f"  // @ts-expect-error wrong type for {ns}.{act}.{rf['name']}")
+            lines.append(f"  const _wt_{e_idx}_{f_idx} = () => c.{ns}.{act}({{ {wrong_args} }}); void _wt_{e_idx}_{f_idx};")
+            if rf.get("required", True):
+                omitted_args = ", ".join(
+                    f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
                     for f in req_fields
+                    if f["name"] != rf["name"]
                 )
-                lines.append(f"  // @ts-expect-error wrong type for {ns}.{act}.{rf['name']}")
-                lines.append(f"  const _wt_{e_idx}_{f_idx} = () => c.{ns}.{act}({{ {wrong_args} }}); void _wt_{e_idx}_{f_idx};")
-                if rf.get("required", True):
-                    omitted_args = ", ".join(
-                        f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
-                        for f in req_fields
-                        if f["name"] != rf["name"]
-                    )
-                    lines.append(f"  // @ts-expect-error omitting required field {ns}.{act}.{rf['name']}")
-                    lines.append(f"  const _om_{e_idx}_{f_idx} = () => c.{ns}.{act}({{ {omitted_args} }}); void _om_{e_idx}_{f_idx};")
-        for ext_idx, (ext_pid, ext_meta) in enumerate(manifest.get("session_extensions", {}).items()):
-            ext_key = ext_pid.replace("-", "_")
-            for fld_idx, fname in enumerate(ext_meta.get("fields", {})):
-                lines.append(f"  const _se_{ext_idx}_{fld_idx} = sess?.plugins.{ext_key}?.{fname}; void _se_{ext_idx}_{fld_idx};")
-    else:
-        lines.extend([
-            '  // @ts-expect-error missing required password',
-            '  const _req_pw = () => c.emailPassword.signIn({ email: "a@b.c" }); void _req_pw;',
-            '  // @ts-expect-error missing required name',
-            '  const _req_nm = () => c.emailPassword.signUp({ email: "a@b.c", password: "pw" }); void _req_nm;',
-        ])
-        if "organization" in enabled:
-            lines.extend([
-                '  const _org_pos = () => c.organization.create({ name: "Acme", slug: "acme" }); void _org_pos;',
-                '  const _org_ext = sess?.plugins.organization?.active_org_id; void _org_ext;',
-                '  // @ts-expect-error missing required slug',
-                '  const _req_slug = () => c.organization.create({ name: "Acme" }); void _req_slug;',
-            ])
+                lines.append(f"  // @ts-expect-error omitting required field {ns}.{act}.{rf['name']}")
+                lines.append(f"  const _om_{e_idx}_{f_idx} = () => c.{ns}.{act}({{ {omitted_args} }}); void _om_{e_idx}_{f_idx};")
+    for ext_idx, (ext_pid, ext_meta) in enumerate(manifest.get("session_extensions", {}).items()):
+        ext_key = ext_pid.replace("-", "_")
+        for fld_idx, fname in enumerate(ext_meta.get("fields", {})):
+            lines.append(f"  const _se_{ext_idx}_{fld_idx} = sess?.plugins.{ext_key}?.{fname}; void _se_{ext_idx}_{fld_idx};")
 
     # 3. Independently assert BOTH namespace absence AND session-extension absence for every disabled plugin
     for idx, pid in enumerate(disabled):
@@ -382,7 +388,7 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
             raise AssertionError(f"Expected 10 plugins in full_10, got {presets['full_10']['plugins']}")
 
         for preset in ("core_ep", "b2b_only", "full_10"):
-            assert_generated_preset_types(root, preset, generated_code[preset], presets[preset]["plugins"], presets[preset])
+            assert_generated_preset_types(root, preset, generated_code[preset], presets[preset])
 
         sq_file = root / "sdk_live.sqlite"
         run_live_sdk_against_engine(

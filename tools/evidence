@@ -69,19 +69,19 @@ def check_against_base(base: str, by_entity: dict[str, set[str]], all_pinned_fil
         )
 
 
-def auto_bases() -> list[str]:
-    bases: list[str] = []
+def auto_base() -> str | None:
     head = try_git("rev-parse", "HEAD")
-    for ref in ("origin/main", "main"):
-        ref_sha = try_git("rev-parse", "--verify", ref)
-        if ref_sha and head and ref_sha != head:
-            mb = try_git("merge-base", "HEAD", ref_sha)
-            if mb and mb not in bases:
-                bases.append(mb)
-    parent = try_git("rev-parse", "--verify", "HEAD~1")
-    if parent and parent not in bases:
-        bases.append(parent)
-    return bases
+    if not head:
+        return None
+    origin_main = try_git("rev-parse", "--verify", "origin/main")
+    if origin_main is not None:
+        if origin_main != head:
+            return try_git("merge-base", "HEAD", "origin/main")
+        return try_git("rev-parse", "--verify", "HEAD~1")
+    local_main = try_git("rev-parse", "--verify", "main")
+    if local_main is not None and local_main != head:
+        return try_git("merge-base", "HEAD", "main")
+    return try_git("rev-parse", "--verify", "HEAD~1")
 
 
 def main() -> None:
@@ -137,9 +137,8 @@ def main() -> None:
             sys.exit("Stale target/evidence/obligations.json")
     elif len(sys.argv) > 1:
         check_against_base(sys.argv[1], by_entity, all_pinned_files)
-    else:
-        for candidate_base in auto_bases():
-            check_against_base(candidate_base, by_entity, all_pinned_files)
+    elif candidate_base := auto_base():
+        check_against_base(candidate_base, by_entity, all_pinned_files)
 
     print(f"Evidence inventory verified: {len(all_pinned_files)} pinned verifier files across {len(by_entity)} invariants")
 

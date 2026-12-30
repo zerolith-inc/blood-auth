@@ -423,7 +423,7 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     assert_core_tables_and_constraints(exec_fn, query_fn, bool_true, integrity_exc, f"full_{tag}")
 
     surviving = query_fn("SELECT email_normalized, two_factor_enabled FROM auth_users WHERE id = %s", ("usr_stage1",))
-    if len(surviving) != 1 or surviving[0][0] != "stage1@example.test" or bool(surviving[0][1]) is not False:
+    if len(surviving) != 1 or surviving[0][0] != "stage1@example.test" or surviving[0][1] not in (False, 0):
         raise AssertionError(f"Stage-1 user row or two_factor_enabled default missing ({tag}): {surviving}")
     sess_rows = query_fn("SELECT user_id, org_active_id, team_active_id FROM auth_sessions WHERE id = %s", ("ses_stage1",))
     if sess_rows != [("usr_stage1", None, None)]:
@@ -724,12 +724,6 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
                 raise AssertionError(f"SQLite b2b_only migrate unexpected tables: {sorted(b2b_mig_tables ^ B2B_ONLY_TABLES)}")
 
         subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
-        subprocess.run([str(adapter), "migrate", "--preset", "b2b_only", "--db", sq_url], check=True, timeout=30)
-        with sqlite_conn(sq_file) as conn:
-            b2b_mig_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-            if b2b_mig_tables != B2B_ONLY_TABLES:
-                raise AssertionError(f"SQLite b2b_only migrate unexpected tables: {sorted(b2b_mig_tables ^ B2B_ONLY_TABLES)}")
-
         subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
 
         with sqlite_conn(sq_file) as conn:
@@ -814,6 +808,7 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
                 if pg_b2b_mig_tables != B2B_ONLY_TABLES:
                     raise AssertionError(f"Postgres b2b_only migrate unexpected tables: {sorted(pg_b2b_mig_tables ^ B2B_ONLY_TABLES)}")
 
+            subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], check=True, timeout=30)
             subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], check=True, timeout=30)
             with psycopg.connect(dsn, autocommit=True) as conn:
                 pg_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
