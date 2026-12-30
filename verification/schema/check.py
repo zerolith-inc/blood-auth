@@ -22,6 +22,14 @@ TYPE_MAP = {
     "sqlite": {"Id": "TEXT", "Text": "TEXT", "Int64": "INTEGER", "Bool": "INTEGER", "Bytes": "BLOB"},
 }
 
+CORE_EP_TABLES = {
+    "auth_migrations",
+    "auth_users",
+    "auth_sessions",
+    "auth_accounts",
+    "auth_verifications",
+}
+
 REQUIRED_FULL_TABLES = {
     "auth_migrations",
     "auth_users",
@@ -345,24 +353,56 @@ def assert_real_migrated_behavior(exec_fn, query_fn, list_tables_fn, bool_true, 
 def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]:
     checked = {"sqlite": False, "postgres": False}
 
-    # 1. Execute `generate-sql` output directly on an in-memory SQLite DB to prove real DDL (not comments)
+    # 1. Execute `generate-sql` for both `core_ep` and `full_10` on fresh SQLite DBs and enforce staged scope + constraints!
+    sq_core_ddl = subprocess.check_output(
+        [str(adapter), "generate-sql", "--preset", "core_ep", "--dialect", "sqlite"],
+        text=True,
+        timeout=30,
+    )
+    with sqlite3.connect(":memory:") as mem_core:
+        mem_core.execute("PRAGMA foreign_keys = ON")
+        mem_core.executescript(sq_core_ddl)
+        core_ddl_tables = {r[0] for r in mem_core.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        if core_ddl_tables != CORE_EP_TABLES:
+            raise AssertionError(f"SQLite core_ep generate-sql created unexpected table set: {sorted(core_ddl_tables)}")
+
     sq_ddl = subprocess.check_output(
         [str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "sqlite"],
         text=True,
         timeout=30,
     )
     with sqlite3.connect(":memory:") as mem:
+        mem.execute("PRAGMA foreign_keys = ON")
         mem.executescript(sq_ddl)
-        ddl_tables = {r[0] for r in mem.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-        if missing_ddl := (REQUIRED_FULL_TABLES - ddl_tables):
-            raise AssertionError(f"SQLite generate-sql did not create physical tables: {sorted(missing_ddl)}")
+        mem.execute(
+            "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
+            "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', 1, 'Stage1', 1000, 1000)"
+        )
+        mem.execute(
+            "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) "
+            "VALUES ('ses_stage1', 'usr_stage1', ?, 999999, 1000, 1000)",
+            ("b" * 64,),
+        )
+        assert_real_migrated_behavior(
+            lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params),
+            lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params).fetchall(),
+            lambda: [r[0] for r in mem.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()],
+            1,
+            sqlite3.IntegrityError,
+        )
 
-    # 2. Staged SQLite migration: core_ep -> insert live rows -> full_10 -> constraints + cascade + tamper refusal
+    # 2. Staged SQLite migration: core_ep MUST NOT pre-create disabled plugin tables before full_10 upgrade!
     with tempfile.TemporaryDirectory(prefix="blood-auth-prod-mig-") as tmp:
         sq_file = Path(tmp) / "prod.sqlite"
         sq_url = f"sqlite://{sq_file}"
         subprocess.run([str(adapter), "migrate", "--preset", "core_ep", "--db", sq_url], check=True, timeout=30)
         with sqlite_conn(sq_file) as conn:
+            stage1_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            if stage1_tables != CORE_EP_TABLES:
+                raise AssertionError(f"SQLite core_ep migration created unexpected tables: {sorted(stage1_tables)}")
+            stage1_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
+            if not stage1_plugins <= {"core", "email-password"} or "core" not in stage1_plugins:
+                raise AssertionError(f"SQLite core_ep recorded unexpected plugins: {sorted(stage1_plugins)}")
             conn.execute(
                 "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
                 "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', 1, 'Stage1', 1000, 1000)"
@@ -392,6 +432,11 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
         checked["sqlite"] = True
 
     if run_postgres:
+        pg_core_ddl = subprocess.check_output(
+            [str(adapter), "generate-sql", "--preset", "core_ep", "--dialect", "postgres"],
+            text=True,
+            timeout=30,
+        )
         pg_ddl = subprocess.check_output(
             [str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "postgres"],
             text=True,
@@ -400,20 +445,56 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
         with ephemeral_postgres18() as pg:
             dsn = str(pg["dsn"])
             with psycopg.connect(dsn, autocommit=True) as admin:
+                admin.execute("CREATE DATABASE ddl_core_probe")
                 admin.execute("CREATE DATABASE ddl_probe")
-            ddl_dsn = dsn.rsplit("/", 1)[0] + "/ddl_probe"
-            with psycopg.connect(ddl_dsn, autocommit=True) as ddl_conn:
-                ddl_conn.execute(pg_ddl)
-                pg_ddl_tables = {
-                    r[0] for r in ddl_conn.execute(
+
+            core_probe_dsn = dsn.rsplit("/", 1)[0] + "/ddl_core_probe"
+            with psycopg.connect(core_probe_dsn, autocommit=True) as cconn:
+                cconn.execute(pg_core_ddl)
+                pg_core_tables = {
+                    r[0] for r in cconn.execute(
                         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
                     ).fetchall()
                 }
-                if missing_pg_ddl := (REQUIRED_FULL_TABLES - pg_ddl_tables):
-                    raise AssertionError(f"Postgres generate-sql did not create physical tables: {sorted(missing_pg_ddl)}")
+                if pg_core_tables != CORE_EP_TABLES:
+                    raise AssertionError(f"Postgres core_ep generate-sql created unexpected table set: {sorted(pg_core_tables)}")
+
+            ddl_dsn = dsn.rsplit("/", 1)[0] + "/ddl_probe"
+            with psycopg.connect(ddl_dsn, autocommit=True) as ddl_conn:
+                ddl_conn.execute(pg_ddl)
+                ddl_conn.execute(
+                    "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
+                    "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', TRUE, 'Stage1', 1000, 1000)"
+                )
+                ddl_conn.execute(
+                    "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) "
+                    "VALUES ('ses_stage1', 'usr_stage1', %s, 999999, 1000, 1000)",
+                    ("b" * 64,),
+                )
+                assert_real_migrated_behavior(
+                    lambda sql, params=(): ddl_conn.execute(sql, params),
+                    lambda sql, params=(): ddl_conn.execute(sql, params).fetchall(),
+                    lambda: [
+                        r[0] for r in ddl_conn.execute(
+                            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                        ).fetchall()
+                    ],
+                    True,
+                    psycopg.IntegrityError,
+                )
 
             subprocess.run([str(adapter), "migrate", "--preset", "core_ep", "--db", dsn], check=True, timeout=30)
             with psycopg.connect(dsn, autocommit=True) as conn:
+                stage1_pg_tables = {
+                    r[0] for r in conn.execute(
+                        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                    ).fetchall()
+                }
+                if stage1_pg_tables != CORE_EP_TABLES:
+                    raise AssertionError(f"Postgres core_ep migration created unexpected tables: {sorted(stage1_pg_tables)}")
+                stage1_pg_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
+                if not stage1_pg_plugins <= {"core", "email-password"} or "core" not in stage1_pg_plugins:
+                    raise AssertionError(f"Postgres core_ep recorded unexpected plugins: {sorted(stage1_pg_plugins)}")
                 conn.execute(
                     "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
                     "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', TRUE, 'Stage1', 1000, 1000)"

@@ -23,14 +23,23 @@ jobs:
           fetch-depth: 0
       - name: Check frozen obligations and run verification
         env:
-          BASE: ${{ github.event.before }}
+          RAW_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           SUITE: ${{ github.event_name == 'schedule' && 'stress' || 'all' }}
         run: |
           set -euo pipefail
           mkdir -p target/evidence
+          BASE="${RAW_BASE:-}"
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
+            if git rev-parse --verify origin/main >/dev/null 2>&1 && [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+              BASE="$(git merge-base HEAD origin/main)"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              BASE="$(git rev-parse HEAD~1)"
+            fi
+          fi
+          export BASE
           # shellcheck disable=SC2016
           nix --extra-experimental-features 'nix-command flakes' develop --no-update-lock-file -c bash -euo pipefail -c '
-            if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE:tools/evidence"; then
+            if [[ -n "${BASE:-}" && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE:tools/evidence"; then
               git show "$BASE:tools/evidence" > "$RUNNER_TEMP/evidence"
               python3 -I -B "$RUNNER_TEMP/evidence" "$BASE"
             fi

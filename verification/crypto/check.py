@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.exceptions import InvalidKey, InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, utils
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -37,8 +37,7 @@ def b64_std_decode(text: str) -> bytes:
 
 
 def ref_phc_argon2id(password: bytes, salt: bytes, m_kib: int = 65536, t: int = 3, p: int = 4) -> str:
-    tag = Argon2id(salt=salt, length=32, iterations=t, lanes=p, memory_cost=m_kib).derive(password)
-    return f"$argon2id$v=19$m={m_kib},t={t},p={p}${b64_std_nopad(salt)}${b64_std_nopad(tag)}"
+    return Argon2id(salt=salt, length=32, iterations=t, lanes=p, memory_cost=m_kib).derive_phc_encoded(password)
 
 
 def ref_phc_pbkdf2(password: bytes, salt: bytes, iterations: int = 600000) -> str:
@@ -55,10 +54,9 @@ def ref_phc_verify(password: bytes, phc: str, min_m: int = 65536, min_t: int = 3
         m_kib, t, p = int(kv["m"]), int(kv["t"]), int(kv["p"])
         if m_kib > 262144 or t > 10 or p > 16:
             raise ValueError("params_exceed_ceiling")
-        salt = b64_std_decode(parts[4])
-        expected = b64_std_decode(parts[5])
-        actual = Argon2id(salt=salt, length=len(expected), iterations=t, lanes=p, memory_cost=m_kib).derive(password)
-        if not hmac.compare_digest(actual, expected):
+        try:
+            Argon2id.verify_phc_encoded(password, phc)
+        except InvalidKey:
             return "Invalid"
         return "NeedsRehash" if (m_kib < min_m or t < min_t) else "Valid"
     if len(parts) == 5 and parts[1] == "pbkdf2-sha256":

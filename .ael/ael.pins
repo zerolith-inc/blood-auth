@@ -6,7 +6,7 @@
           "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
         },
         "verification/protocols/check.py": {
-          "content_hash": "1cef0b89d0fd60265f958a9b7b5034d8f8f90256ae810879cedf1084a8e212a5"
+          "content_hash": "076d38da7a123fa4c33e8da3d65d746ef04676a8e6316580785e07d9e9578be6"
         }
       }
     },
@@ -16,14 +16,14 @@
           "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
         },
         "verification/crypto/check.py": {
-          "content_hash": "0511d3dbb7853f928635f111ef5dc41df6d90d2160e97c9c542e26b2b82b5627"
+          "content_hash": "b51055de9e711ef9787bc69332a452a62dad136b9a1f0ce712ee78885f2bff2d"
         }
       }
     },
     "invariant.evidence_integrity": {
       "verifier_files": {
         ".github/workflows/verify.yml": {
-          "content_hash": "152b8f624127a60720102470c550213aa0f3c3bc4773fb29df8d0a74cc02dbca"
+          "content_hash": "032c31a56aa03d1008acb37388145a6586a8f4ba147ebacf41b6c50f8f5f30f0"
         },
         "flake.lock": {
           "content_hash": "b3b0b39489d348fe62fce66189bfb10da728721e3dfffe1d3a752bd32d879d4d"
@@ -53,7 +53,7 @@
           "content_hash": "efd527e670b76c680d2107afb506bf7e6bf17dc240699998280c0f39db3dbfd1"
         },
         "verification/obligations.json": {
-          "content_hash": "96a7e63061ad36fe686e673679634837322d3f91cb7ba560b5822416ba3f333e"
+          "content_hash": "90b9645dd25cb4bafcb02456ffb97ee8b8a325bba459b1e3a586c9287af29331"
         }
       }
     },
@@ -76,14 +76,14 @@
           "content_hash": "de3af4f1182b39e05ebafe48657191b7f82a3bb5cc47f1a276fd6bd2a976d3d5"
         },
         "verification/schema/check.py": {
-          "content_hash": "d6f00682eeffd5b1e15c93eef3d18d7a9f69f7d5ba6db7d5e4ea60f5b768e0e2"
+          "content_hash": "926bcf0013d956d83a8fe564fe58f6b601e81efd00c0c972dcac85eef0053a2b"
         }
       }
     },
     "invariant.sdk_and_codegen": {
       "verifier_files": {
         "verification/sdk/check.py": {
-          "content_hash": "7fc009222ce05aad031357dd89b5162508e2e1d1743b2a5f62806cc2227266cc"
+          "content_hash": "64541bc02569316ba7476b50dc872d01dc4a0792f18e0a720d81435a115276ae"
         }
       }
     },

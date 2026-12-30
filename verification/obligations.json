@@ -65,7 +65,7 @@
       "invariant": "sdk_and_codegen",
       "formal": [],
       "suite": "sdk",
-      "required_mutations": ["mut_disabled_plugin_rejected_by_tsc", "mut_missing_required_field_rejected_by_tsc", "mut_duplicate_manifest_endpoint_rejected"]
+      "required_mutations": ["mut_disabled_plugin_rejected_by_tsc", "mut_missing_required_field_rejected_by_tsc", "mut_duplicate_manifest_endpoint_rejected", "mut_disabled_session_ext_rejected"]
     }
   }
 }

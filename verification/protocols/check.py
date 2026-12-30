@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import cbor2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.twofactor.totp import TOTP
 
 from verification.common.db_harness import ephemeral_postgres18, free_tcp_port
 from verification.common.server_harness import http_json, running_blood_auth_server
@@ -43,11 +44,8 @@ def base32_decode_nopad(secret_b32: str) -> bytes:
 
 def compute_totp(secret_b32: str, unix_sec: int, period: int = 30, digits: int = 6) -> tuple[str, int]:
     step = unix_sec // period
-    key = base32_decode_nopad(secret_b32)
-    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
-    off = digest[-1] & 0x0F
-    code_int = (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
-    return f"{code_int:0{digits}d}", step
+    totp = TOTP(base32_decode_nopad(secret_b32), digits, hashes.SHA1(), period, enforce_key_length=False)
+    return totp.generate(unix_sec).decode("ascii"), step
 
 
 def build_cose_es256_key(sk: ec.EllipticCurvePrivateKey) -> bytes:

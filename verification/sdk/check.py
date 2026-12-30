@@ -16,15 +16,32 @@ import psycopg
 from verification.common.db_harness import ephemeral_postgres18
 from verification.common.server_harness import http_json, running_blood_auth_server
 
-TS_PRIMITIVES = {
-    "string": "string",
-    "number": "number",
-    "boolean": "boolean",
-    "string[]": "string[]",
-    "User": "AuthUser",
-    "Session": "AuthSession<TSessionExt>",
-    "unknown": "Record<string, unknown>",
+PLUGIN_TO_NAMESPACE = {
+    "email-password": "emailPassword",
+    "oauth": "oauth",
+    "magic-link": "magicLink",
+    "two-factor": "twoFactor",
+    "passkey": "passkey",
+    "organization": "organization",
+    "team": "team",
+    "role": "role",
+    "api-key": "apiKey",
+    "sso": "sso",
 }
+
+REFERENCE_MINIMAL_DTS = """\
+export interface AuthUser { id: string; email: string; email_verified: boolean; name: string; }
+export interface AuthSession<TExt = Record<string, never>> { id: string; user_id: string; expires_at_ms: number; plugins: TExt; }
+export interface GeneratedSessionExt {}
+export interface GeneratedAuthClient {
+  getSession(): Promise<{ user: AuthUser | null; session: AuthSession<GeneratedSessionExt> | null }>;
+  signOut(): Promise<{ ok: boolean }>;
+  emailPassword: {
+    signIn(input: { email: string; password: string }): Promise<{ user: AuthUser; session: AuthSession<GeneratedSessionExt>; token: string }>;
+  };
+}
+export declare function createGeneratedClient(baseUrl: string): GeneratedAuthClient;
+"""
 
 
 def validate_manifest(manifest: dict) -> None:
@@ -35,6 +52,16 @@ def validate_manifest(manifest: dict) -> None:
     plugins = manifest.get("plugins")
     if not isinstance(plugins, list) or len(plugins) != len(set(plugins)):
         raise ValueError("invalid_plugins_list")
+    enabled_set = set(plugins)
+    allowed_namespaces = {PLUGIN_TO_NAMESPACE.get(p, p) for p in enabled_set}
+
+    session_exts = manifest.get("session_extensions", {})
+    if not isinstance(session_exts, dict):
+        raise ValueError("invalid_session_extensions")
+    for ext_plugin in session_exts:
+        if ext_plugin not in enabled_set:
+            raise ValueError(f"disabled_plugin_session_extension:{ext_plugin}")
+
     endpoints = manifest.get("endpoints")
     if not isinstance(endpoints, list) or not endpoints:
         raise ValueError("empty_endpoints")
@@ -44,64 +71,14 @@ def validate_manifest(manifest: dict) -> None:
         if eid in seen_ids:
             raise ValueError(f"duplicate_endpoint_id:{eid}")
         seen_ids.add(eid)
+        if ep.get("namespace") not in allowed_namespaces:
+            raise ValueError(f"disabled_plugin_endpoint_namespace:{ep.get('namespace')}")
         if ep["method"] not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             raise ValueError(f"invalid_method:{ep['method']}")
 
 
-def reference_render_ts(manifest: dict) -> str:
-    validate_manifest(manifest)
-    lines = [
-        "export interface AuthUser { id: string; email: string; email_verified: boolean; name: string; }",
-        "export interface AuthSession<TExt = Record<string, never>> { id: string; user_id: string; expires_at_ms: number; plugins: TExt; }",
-    ]
-    ext_props: list[str] = []
-    for pid, ext in manifest.get("session_extensions", {}).items():
-        fields = "; ".join(
-            f"{fname}: {TS_PRIMITIVES.get(fmeta['type'], 'unknown')}{' | null' if fmeta.get('nullable') else ''}"
-            for fname, fmeta in ext.get("fields", {}).items()
-        )
-        prop_key = pid.replace("-", "_")
-        ext_props.append(f"  {prop_key}?: {{ {fields} }};")
-    lines.append("export interface GeneratedSessionExt {\n" + "\n".join(ext_props) + "\n}")
-    lines.append("type TSessionExt = GeneratedSessionExt;")
-
-    by_ns: dict[str, list[dict]] = {}
-    for ep in manifest["endpoints"]:
-        by_ns.setdefault(ep["namespace"], []).append(ep)
-
-    ns_blocks: list[str] = []
-    for ns, eps in sorted(by_ns.items()):
-        methods: list[str] = []
-        for ep in eps:
-            req_fields = ep.get("request_fields", [])
-            if req_fields:
-                req_shape = "; ".join(
-                    f"{f['name']}{'' if f.get('required', True) else '?'}: {TS_PRIMITIVES.get(f['type'], 'unknown')}"
-                    for f in req_fields
-                )
-                arg_sig = f"input: {{ {req_shape} }}"
-            else:
-                arg_sig = "input?: Record<string, never>"
-            res_fields = ep.get("response_fields", [])
-            res_shape = "; ".join(
-                f"{f['name']}{'' if f.get('required', True) else '?'}: {TS_PRIMITIVES.get(f['type'], 'unknown')}"
-                for f in res_fields
-            ) or "ok: boolean"
-            methods.append(f"    {ep['action']}({arg_sig}): Promise<{{ {res_shape} }}>;")
-        ns_blocks.append(f"  {ns}: {{\n" + "\n".join(methods) + "\n  };")
-
-    lines.append(
-        "export interface GeneratedAuthClient {\n"
-        "  getSession(): Promise<{ user: AuthUser | null; session: AuthSession<TSessionExt> | null }>;\n"
-        "  signOut(): Promise<{ ok: boolean }>;\n"
-        + "\n".join(ns_blocks)
-        + "\n}"
-    )
-    lines.append("export declare function createGeneratedClient(baseUrl: string): GeneratedAuthClient;")
-    return "\n".join(lines) + "\n"
-
-
-def run_tsc_check(workdir: Path, files: dict[str, str], extra_compiler_options: dict | None = None) -> subprocess.CompletedProcess[str]:
+def run_tsc_check(workdir: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    workdir.mkdir(parents=True, exist_ok=True)
     for rel, content in files.items():
         target = workdir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -109,13 +86,13 @@ def run_tsc_check(workdir: Path, files: dict[str, str], extra_compiler_options: 
     (workdir / "tsconfig.json").write_text(json.dumps({
         "compilerOptions": {
             "target": "ES2023",
+            "lib": ["ES2023", "DOM"],
             "module": "ESNext",
             "moduleResolution": "bundler",
             "allowImportingTsExtensions": True,
             "strict": True,
             "noEmit": True,
             "skipLibCheck": True,
-            **(extra_compiler_options or {}),
         },
         "include": list(files.keys()),
     }))
@@ -134,29 +111,20 @@ def verify_reference_and_mutations() -> dict[str, str]:
             "action": "signIn",
             "method": "POST",
             "path": "/email-password/sign-in",
-            "request_fields": [
-                {"name": "email", "type": "string", "required": True},
-                {"name": "password", "type": "string", "required": True},
-            ],
-            "response_fields": [
-                {"name": "user", "type": "User", "required": True},
-                {"name": "session", "type": "Session", "required": True},
-                {"name": "token", "type": "string", "required": True},
-            ],
         }],
     }
-    ts_dts = reference_render_ts(minimal_manifest)
+    validate_manifest(minimal_manifest)
 
     with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-pos-") as pos_dir:
         pos_res = run_tsc_check(Path(pos_dir), {
-            "generated.ts": ts_dts,
+            "generated.ts": REFERENCE_MINIMAL_DTS,
             "consumer.ts": (
                 'import { createGeneratedClient } from "./generated.ts";\n'
                 'export async function run() {\n'
                 '  const auth = createGeneratedClient("https://app.example.test");\n'
                 '  const res = await auth.emailPassword.signIn({ email: "a@b.c", password: "pw" });\n'
-                '  const uid: string = res.user.id;\n'
-                '  return uid;\n'
+                '  console.log(JSON.stringify({ uid: res.user.id }));\n'
+                '  return res.user.id;\n'
                 '}\n'
             ),
         })
@@ -165,7 +133,7 @@ def verify_reference_and_mutations() -> dict[str, str]:
 
     with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-neg1-") as neg1_dir:
         neg_disabled = run_tsc_check(Path(neg1_dir), {
-            "generated.ts": ts_dts,
+            "generated.ts": REFERENCE_MINIMAL_DTS,
             "bad_plugin.ts": (
                 'import { createGeneratedClient } from "./generated.ts";\n'
                 'const auth = createGeneratedClient("https://app.example.test");\n'
@@ -173,9 +141,19 @@ def verify_reference_and_mutations() -> dict[str, str]:
             ),
         })
 
+    with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-neg-ext-") as neg_ext_dir:
+        neg_ext = run_tsc_check(Path(neg_ext_dir), {
+            "generated.ts": REFERENCE_MINIMAL_DTS,
+            "bad_ext.ts": (
+                'import { createGeneratedClient } from "./generated.ts";\n'
+                'const auth = createGeneratedClient("https://app.example.test");\n'
+                'export async function bad() { return (await auth.getSession()).session?.plugins.organization?.active_org_id; }\n'
+            ),
+        })
+
     with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-neg2-") as neg2_dir:
         neg_field = run_tsc_check(Path(neg2_dir), {
-            "generated.ts": ts_dts,
+            "generated.ts": REFERENCE_MINIMAL_DTS,
             "bad_payload.ts": (
                 'import { createGeneratedClient } from "./generated.ts";\n'
                 'const auth = createGeneratedClient("https://app.example.test");\n'
@@ -189,16 +167,34 @@ def verify_reference_and_mutations() -> dict[str, str]:
     except ValueError:
         dup_rejected = True
 
+    disabled_ext_rejected = False
+    try:
+        validate_manifest({
+            **minimal_manifest,
+            "session_extensions": {"organization": {"fields": {"active_org_id": {"type": "string", "nullable": True}}}},
+        })
+    except ValueError:
+        disabled_ext_rejected = True
+
     neg1_out = neg_disabled.stdout + neg_disabled.stderr
+    neg_ext_out = neg_ext.stdout + neg_ext.stderr
     neg2_out = neg_field.stdout + neg_field.stderr
     mutations = {
-        "mut_disabled_plugin_rejected_by_tsc": neg_disabled.returncode != 0 and "TS2339" in neg1_out and "'organization'" in neg1_out,
+        "mut_disabled_plugin_rejected_by_tsc": (
+            neg_disabled.returncode != 0
+            and "TS2339" in neg1_out
+            and "'organization'" in neg1_out
+            and neg_ext.returncode != 0
+            and "TS2339" in neg_ext_out
+            and "'organization'" in neg_ext_out
+        ),
         "mut_missing_required_field_rejected_by_tsc": (
             neg_field.returncode != 0
             and ("TS2741" in neg2_out or "TS2345" in neg2_out)
             and "'password'" in neg2_out
         ),
         "mut_duplicate_manifest_endpoint_rejected": dup_rejected,
+        "mut_disabled_session_ext_rejected": disabled_ext_rejected,
     }
     uncaught = [k for k, v in mutations.items() if not v]
     if uncaught:
@@ -209,10 +205,7 @@ def verify_reference_and_mutations() -> dict[str, str]:
 def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: Path, db_url: str, query_db_fn) -> None:
     with running_blood_auth_server(adapter, db_url) as srv, tempfile.TemporaryDirectory(prefix="blood-auth-bun-live-") as work:
         wdir = Path(work)
-        result_file = wdir / "sdk_out.json"
-        (wdir / "full_client.ts").write_text(full_gen_code)
-        (wdir / "live_e2e.ts").write_text(
-            'import { writeFileSync } from "node:fs";\n'
+        live_script = (
             'import { createAuthClient } from "./full_client.ts";\n'
             f'import {{ createAuthSolid }} from "{ts_src_dir / "solid.ts"}";\n'
             f'import {{ createAuthReact }} from "{ts_src_dir / "react.ts"}";\n'
@@ -221,24 +214,24 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
             'const reactAuth = createAuthReact(client);\n'
             'const signedUp = await client.emailPassword.signUp({ email: "ts-e2e@example.test", password: "TsPassword123!", name: "TS User" });\n'
             'client.setBearerToken(signedUp.token);\n'
+            'const org = await client.organization.create({ name: "TS Org", slug: "ts-org" });\n'
             'await solidAuth.refresh();\n'
             'await reactAuth.refresh();\n'
             'if (solidAuth.state().user?.email !== "ts-e2e@example.test") throw new Error("solid store out of sync");\n'
             'if (reactAuth.getSnapshot().user?.email !== "ts-e2e@example.test") throw new Error("react store out of sync");\n'
-            'const org = await client.organization.create({ name: "TS Org", slug: "ts-org" });\n'
-            f'writeFileSync("{result_file}", JSON.stringify({{ token: signedUp.token, user_id: signedUp.user.id, org_id: org.organization.id }}));\n'
+            'const activeOrg: string | null | undefined = solidAuth.state().session?.plugins.organization?.active_org_id;\n'
+            'console.log(JSON.stringify({ token: signedUp.token, user_id: signedUp.user.id, org_id: org.organization.id, active_org: activeOrg ?? null }));\n'
         )
         pos_res = run_tsc_check(wdir, {
             "full_client.ts": full_gen_code,
-            "live_e2e.ts": (wdir / "live_e2e.ts").read_text(),
-        }, extra_compiler_options={"types": ["node"]})
+            "live_e2e.ts": live_script,
+        })
         if pos_res.returncode != 0:
             raise AssertionError(f"full_10 TS client failed typecheck:\n{pos_res.stdout}\n{pos_res.stderr}")
 
-        subprocess.run(["bun", str(wdir / "live_e2e.ts")], check=True, timeout=30)
-        sdk_out = json.loads(result_file.read_text())
+        stdout_text = subprocess.check_output(["bun", str(wdir / "live_e2e.ts")], text=True, timeout=30)
+        sdk_out = json.loads(stdout_text.strip().splitlines()[-1])
 
-        # Independent database & live HTTP verification proving real network traffic hit Blood server & persisted rows!
         db_users, db_orgs = query_db_fn()
         if ("ts-e2e@example.test",) not in db_users:
             raise AssertionError(f"TS SDK signUp did not persist user in database: {db_users}")
@@ -252,7 +245,6 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
         if pre_code != 200:
             raise AssertionError(f"Token returned by TS SDK was not accepted by live Blood server: {pre_code}")
 
-        # Now sign out via generated TS SDK and independently confirm live Blood server revokes the token (401)!
         (wdir / "signout_e2e.ts").write_text(
             'import { createAuthClient } from "./full_client.ts";\n'
             f'const client = createAuthClient({{ baseUrl: "{srv["base_url"]}/api/auth", origin: "https://app.example.test" }});\n'
@@ -277,7 +269,6 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
 
     subprocess.run(["pnpm", "--dir", str(ts_dir), "run", "check"], check=True, timeout=120)
 
-    # Strictly isolated temp workspace outside the repository (never touches ts/client files!)
     with tempfile.TemporaryDirectory(prefix="blood-auth-sdk-e2e-") as tmp:
         root = Path(tmp)
         presets: dict[str, dict] = {}
@@ -293,7 +284,6 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
                 check=True,
                 timeout=30,
             )
-            # Rewrite runtime import to absolute ts/client/src path so isolated temp dirs never touch repo tree
             generated_code[preset] = out_ts.read_text().replace(
                 '"@zerolith/blood-auth-client"',
                 f'"{ts_src_dir / "index.ts"}"',
@@ -306,9 +296,8 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
         if len(presets["full_10"]["plugins"]) != 10:
             raise AssertionError(f"Expected 10 plugins in full_10, got {presets['full_10']['plugins']}")
 
-        # 1. `core_ep`: positive consumer MUST pass (0 errors), disabled `organization` MUST fail with TS2339 on 'organization'
-        core_pos_dir = root / "core_pos"
-        core_pos = run_tsc_check(core_pos_dir, {
+        # 1. `core_ep`: positive consumer passes, disabled `organization` namespace AND session extension both fail with TS2339
+        core_pos = run_tsc_check(root / "core_pos", {
             "core_client.ts": generated_code["core_ep"],
             "pos.ts": (
                 'import { createAuthClient } from "./core_client.ts";\n'
@@ -319,8 +308,7 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
         if core_pos.returncode != 0:
             raise AssertionError(f"core_ep positive tsc check failed:\n{core_pos.stdout}\n{core_pos.stderr}")
 
-        core_neg_dir = root / "core_neg"
-        core_neg = run_tsc_check(core_neg_dir, {
+        core_neg = run_tsc_check(root / "core_neg", {
             "core_client.ts": generated_code["core_ep"],
             "neg.ts": (
                 'import { createAuthClient } from "./core_client.ts";\n'
@@ -330,15 +318,30 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
         })
         core_neg_out = core_neg.stdout + core_neg.stderr
         if core_neg.returncode == 0 or "TS2339" not in core_neg_out or "'organization'" not in core_neg_out:
-            raise AssertionError(f"core_ep negative tsc check did not fail with TS2339 on 'organization':\n{core_neg_out}")
+            raise AssertionError(f"core_ep negative namespace tsc check did not fail with TS2339:\n{core_neg_out}")
 
-        # 2. `b2b_only`: `organization` MUST pass (0 errors), disabled `passkey` MUST fail with TS2339 on 'passkey'
+        core_ext_neg = run_tsc_check(root / "core_ext_neg", {
+            "core_client.ts": generated_code["core_ep"],
+            "neg_ext.ts": (
+                'import { createAuthClient } from "./core_client.ts";\n'
+                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
+                'export async function check() { return (await c.getSession()).session?.plugins.organization?.active_org_id; }\n'
+            ),
+        })
+        core_ext_out = core_ext_neg.stdout + core_ext_neg.stderr
+        if core_ext_neg.returncode == 0 or "TS2339" not in core_ext_out or "'organization'" not in core_ext_out:
+            raise AssertionError(f"core_ep negative session_extensions tsc check did not fail with TS2339:\n{core_ext_out}")
+
+        # 2. `b2b_only`: `organization` method & session extension pass, disabled `passkey` fails with TS2339
         b2b_pos = run_tsc_check(root / "b2b_pos", {
             "b2b_client.ts": generated_code["b2b_only"],
             "pos.ts": (
                 'import { createAuthClient } from "./b2b_client.ts";\n'
                 'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
-                'export const run = () => c.organization.create({ name: "Acme", slug: "acme" });\n'
+                'export async function run() {\n'
+                '  await c.organization.create({ name: "Acme", slug: "acme" });\n'
+                '  return (await c.getSession()).session?.plugins.organization?.active_org_id;\n'
+                '}\n'
             ),
         })
         if b2b_pos.returncode != 0:
