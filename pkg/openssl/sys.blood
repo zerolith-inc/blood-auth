@@ -1,0 +1,72 @@
+/// Narrow C-ABI bindings and asymmetric signature verification service for `pkg/openssl`.
+///
+/// Slice-only FFI ABI, `caps: []`, and `priv fn` raw operations reachable only through `Live`.
+namespace auth.openssl
+
+priv const STATUS_OK: i32 = 0
+priv const STATUS_AUTH_FAILED: i32 = -2
+
+priv const HMAC_SHA256: u32 = 1
+priv const HMAC_SHA384: u32 = 2
+priv const HMAC_SHA512: u32 = 3
+
+@derive(Copy)
+@repr(transparent)
+priv struct Context {
+    priv raw: u64,
+}
+
+/// Shareable asymmetric signature verification service (`ES256`, `RS256`, `PS256`).
+pub shareable service Asymmetric {
+    /// Verifies NIST P-256 ECDSA + SHA-256 (`pub_key` 65B SEC1 `0x04||X||Y` or 64B `X||Y`; `sig` DER or 64B P1363).
+    fn verify_es256(pub_key: [u8], msg: [u8], sig: [u8]) -> bool
+    /// Verifies RSASSA-PKCS1-v1_5 + SHA-256 under big-endian `(n, e)`.
+    fn verify_rs256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool
+    /// Verifies RSASSA-PSS (MGF1-SHA256, 32-byte salt) + SHA-256 under big-endian `(n, e)`.
+    fn verify_ps256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool
+}
+
+/// Narrow `extern service` binding the exact 13 `blood_auth_ossl_*` C symbols.
+pub shareable extern service Sys {
+    priv fn ctx_new() -> Option<Context> = "blood_auth_ossl_ctx_new"
+    priv fn ctx_free(ctx: Context) = "blood_auth_ossl_ctx_free"
+
+    priv fn hmac(ctx: Context, alg: u32, key: [u8], data: [u8], mut out: [u8]) -> i32 = "blood_auth_ossl_hmac"
+    priv fn pbkdf2_sha256(ctx: Context, password: [u8], salt: [u8], iterations: u32, mut out: [u8]) -> i32 = "blood_auth_ossl_pbkdf2_sha256"
+    priv fn argon2id(
+        ctx: Context,
+        password: [u8],
+        salt: [u8],
+        mem_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        mut out: [u8],
+    ) -> i32 = "blood_auth_ossl_argon2id"
+
+    priv fn ed25519_public_key(ctx: Context, seed: [u8], mut out: [u8]) -> i32 = "blood_auth_ossl_ed25519_public_key"
+    priv fn ed25519_sign(ctx: Context, seed: [u8], message: [u8], mut out: [u8]) -> i32 = "blood_auth_ossl_ed25519_sign"
+    priv fn ed25519_verify(ctx: Context, public_key: [u8], message: [u8], signature: [u8]) -> i32 = "blood_auth_ossl_ed25519_verify"
+
+    priv fn aes_gcm_seal(
+        ctx: Context,
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plain: [u8],
+        mut out: [u8],
+    ) -> i32 = "blood_auth_ossl_aes_gcm_seal"
+
+    priv fn aes_gcm_open(
+        ctx: Context,
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        ct: [u8],
+        tag: [u8],
+        mut out_pt: [u8],
+    ) -> i32 = "blood_auth_ossl_aes_gcm_open"
+
+    priv fn es256_verify(ctx: Context, pub_key: [u8], msg: [u8], sig: [u8]) -> i32 = "blood_auth_ossl_es256_verify"
+    priv fn rs256_verify(ctx: Context, n: [u8], e: [u8], msg: [u8], sig: [u8]) -> i32 = "blood_auth_ossl_rs256_verify"
+    priv fn ps256_verify(ctx: Context, n: [u8], e: [u8], msg: [u8], sig: [u8]) -> i32 = "blood_auth_ossl_ps256_verify"
+}

@@ -1,0 +1,551 @@
+/// Official `two-factor` wrapping `Catalog` plugin: RFC 6238 TOTP via `std.crypto.hmac_sha1`
+/// (`±1` step skew + strict `last_totp_step` replay watermark), AES-256-GCM `enc:v1:` secret
+/// storage bound to user ID, 10 single-use SHA-256 hashed recovery codes, and `StepUp`-guarded
+/// disablement.
+namespace plugins
+
+pub fn totp_code_for_step(secret_bytes: [u8], step: i64) -> str {
+    let counter = if step < 0 { 0u64 } else { step.to_u64() }
+    let msg: [u8; 8] = [0u8; 8]
+    for i in 0..8 {
+        let shift = (7 - i) * 8
+        msg[i] = ((counter >> shift) & 0xff).to_u8()
+    }
+    let mac = std.crypto.hmac_sha1(secret_bytes, msg)
+    let off = (mac[19] & 0x0fu8).to_u64()
+    let bin_code: u64 = ((mac[off].to_u64() & 0x7f) << 24)
+        | (mac[off + 1].to_u64() << 16)
+        | (mac[off + 2].to_u64() << 8)
+        | mac[off + 3].to_u64()
+    let digits = bin_code % 1_000_000
+    let s = "${digits}"
+    let pad = ""
+    if s.len() < 6 {
+        for _p in 0..(6 - s.len()) {
+            pad.push("0")
+        }
+    }
+    pad.push(s)
+    pad
+}
+
+/// Checks `code` across `[-1, 0, +1]` 30-second steps, requiring `matched_step > last_totp_step`.
+pub fn verify_totp_step(secret_b32: str, code: str, now_sec: i64, last_totp_step: i64) -> Option<i64> {
+    if code.len() != 6 {
+        return .None
+    }
+    let sec_opt: Option<Vec<u8>> = try std.enc.base32_decode_vec(std.bytes.of_str(secret_b32.trim()).view_of(), .StandardNoPad)
+    let .Some(secret_bytes) = sec_opt else { return .None }
+    let cur_step = now_sec / 30
+    let deltas: [i64; 3] = [-1, 0, 1]
+    let matched_step: Option<i64> = .None
+    for i in 0..3 {
+        let cand_step = cur_step + deltas[i]
+        let cand_code = totp_code_for_step(secret_bytes.view_of(), cand_step)
+        let eq = std.crypto.ct_eq(std.bytes.of_str(code).view_of(), std.bytes.of_str(cand_code).view_of())
+        if eq && cand_step > last_totp_step {
+            matched_step = .Some(cand_step)
+        }
+    }
+    matched_step
+}
+
+@derive(std.Json)
+priv struct TwoFactorSetupOutput {
+    pub secret: str,
+    pub otpauth_uri: str,
+    pub recovery_codes: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct TwoFactorEnableInput {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct VerifyTotpInput {
+    pub challenge_token: str,
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct VerifyRecoveryInput {
+    pub challenge_token: str,
+    pub recovery_code: str,
+}
+
+@derive(sql.Row)
+priv struct TwoFactorRow {
+    pub secret_enc: str,
+    pub last_totp_step: i64,
+    pub enabled_at_ms: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct PendingTwoFactorSetup {
+    pub secret_enc: str,
+    pub recovery_code_hashes: Vec<str>,
+}
+
+@derive(sql.Row)
+priv struct PendingSetupRow {
+    pub id: str,
+    pub payload_json: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct RecoveryIdRow {
+    pub id: str,
+}
+
+/// Stages a freshly generated TOTP secret (`enc:v1:` AES-256-GCM) and 10 recovery-code SHA-256 digests
+/// in `auth_verifications` (`DESIGN.md` §5.4 仮保存) without overwriting any currently active
+/// `auth_two_factors` or `auth_recovery_codes` rows until `/two-factor/enable` confirms the code.
+priv fn eval_two_factor_setup() -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let config = auth.Settings.get()
+    let user = proof.user()
+    let uid = user.id.clone()
+    let raw_secret = auth.random_bytes(20)?
+    let secret_b32 = std.enc.base32_str(raw_secret.view_of(), .StandardNoPad)
+    let aad = "blood-auth.totp.v1|$uid"
+    let secret_enc = auth.seal_field(config, aad, std.bytes.of_str(secret_b32).view_of())?
+
+    let codes: Vec<str> = []
+    let code_hashes: Vec<str> = []
+    for _idx in 0..10 {
+        let rb = auth.random_bytes(6)?
+        let hex_c = std.enc.hex_str(rb.view_of())
+        let code_str = "rec_${hex_c}"
+        code_hashes.push(auth.sha256_str_hex(code_str))
+        codes.push(code_str)
+    }
+
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_pending_setup"}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let staged_json = std.json.encode(PendingTwoFactorSetup {
+        secret_enc,
+        recovery_code_hashes: code_hashes,
+    })
+    let _tok = auth.issue_verification(
+        user.email_normalized,
+        "two_factor_pending_setup",
+        .Some(uid),
+        .Some(staged_json),
+        600_000,
+    )?
+
+    let uri = "otpauth://totp/BloodAuth:${user.email}?secret=$secret_b32&issuer=BloodAuth&algorithm=SHA1&digits=6&period=30"
+    http.Response.json(200, TwoFactorSetupOutput {
+        secret: secret_b32,
+        otpauth_uri: uri,
+        recovery_codes: codes,
+    })
+}
+
+priv fn decrypt_user_totp_secret(config: auth.Config, user_id: str, secret_enc: str) -> str needs { crypto.Crypto } fails { auth.Error } {
+    let aad = "blood-auth.totp.v1|$user_id"
+    let plain = auth.open_field(config, aad, secret_enc)?
+    let s_opt: Option<str> = try std.text.from_utf8(plain)
+    match s_opt {
+        .Some(s) => s,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+priv fn eval_two_factor_enable(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    let input = decode_body<TwoFactorEnableInput>(req)?
+    let config = auth.Settings.get()
+    let user = proof.user()
+    let uid = user.id.clone()
+    let ses = proof.session()
+    let ts = auth.now_ms()
+    let pending_opt: Option<Option<PendingSetupRow>> = try sql"SELECT id, payload_json FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_pending_setup"} AND consumed_at_ms IS NULL AND expires_at_ms > $ts".query_opt<PendingSetupRow>()
+    let .Some(.Some(pending_row)) = pending_opt else { fail auth.Error.BadRequest }
+    let .Some(raw_payload) = pending_row.payload_json else { fail auth.Error.BadRequest }
+    let staged_opt: Option<PendingTwoFactorSetup> = try std.json.decode<PendingTwoFactorSetup>(raw_payload)
+    let .Some(staged) = staged_opt else { fail auth.Error.BadRequest }
+
+    let secret_b32 = decrypt_user_totp_secret(config, uid, staged.secret_enc)?
+    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, 0) else {
+        fail auth.Error.Unauthorized
+    }
+
+    if (try sql"DELETE FROM auth_verifications WHERE id = ${pending_row.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES($uid, ${staged.secret_enc}, $step, ${Option<i64>.Some(ts)})".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let none_i64: Option<i64> = .None
+    for idx in 0..staged.recovery_code_hashes.len() {
+        let rid = auth.random_id("rc")?
+        let chash = staged.recovery_code_hashes[idx].clone()
+        if (try sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES($rid, $uid, $chash, $none_i64)".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if (try sql"UPDATE auth_users SET two_factor_enabled = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"UPDATE auth_sessions SET mfa_verified_at_ms = ${Option<i64>.Some(ts)}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let updated_rec = auth.SessionRecord {
+        id: ses.id,
+        user_id: ses.user_id,
+        token_hash: ses.token_hash,
+        expires_at_ms: ses.expires_at_ms,
+        mfa_verified_at_ms: .Some(ts),
+        extensions: ses.extensions,
+        created_at_ms: ses.created_at_ms,
+        updated_at_ms: ts,
+    }
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
+}
+
+@derive(Copy, std.Json)
+priv struct ChallengeAttemptState {
+    pub attempts: i64 = 0,
+}
+
+@derive(sql.Row)
+priv struct ChallengeAttemptRow {
+    pub id: str,
+    pub target_id: Option<str>,
+    pub payload_json: Option<str>,
+}
+
+priv enum ChallengeClaimOutcome {
+    Claimed { vid: str, user_id: str, attempt_no: i64, attempt_row_id: str },
+    RateLimited,
+    Invalid,
+}
+
+priv fn decode_challenge_attempts(payload_json: Option<str>) -> i64 {
+    let .Some(raw) = payload_json else { return 0 }
+    if (try std.json.decode<ChallengeAttemptState>(raw)) is .Ok(st) {
+        return st.attempts
+    }
+    0
+}
+
+/// Atomically claims 1 verification attempt on a `two_factor_challenge` (max 5 attempts per challenge,
+/// max 10 failed attempts per user per 5-minute sliding window measured by attempt timestamp), locking
+/// the user row in PostgreSQL `READ COMMITTED` / SQLite so multi-replica parallel guesses never lose counts.
+priv fn claim_two_factor_challenge_attempt(
+    raw_token: str,
+) -> (str, str, i64, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    if raw_token.is_empty() {
+        fail auth.Error.Unauthorized
+    }
+    let ts = auth.now_ms()
+    let exp = ts + 300_000
+    let tok_hash = auth.sha256_str_hex(raw_token)
+    let window_start = ts - 300_000
+    let attempt_row_id = auth.random_id("ver")?
+    let attempt_tok_hash = auth.sha256_str_hex(auth.random_token("tfa_")?)
+    let none_i64: Option<i64> = .None
+    let none_str: Option<str> = .None
+
+    let .Ok(outcome) = (try sql.tx_retry_write(16, { mut tx: sql.Tx =>
+        try {
+            let init_opt = tx.query_opt<ChallengeAttemptRow>(
+                sql"SELECT id, target_id, payload_json FROM auth_verifications WHERE token_hash = $tok_hash AND kind = ${"two_factor_challenge"} AND consumed_at_ms IS NULL AND expires_at_ms > $ts"
+            )?
+            let .Some(init_row) = init_opt else {
+                return .Ok(ChallengeClaimOutcome.Invalid)
+            }
+            let .Some(uid) = init_row.target_id.clone() else {
+                return .Ok(ChallengeClaimOutcome.Invalid)
+            }
+            // Acquire an exclusive row lock on `auth_users(id = uid)` so concurrent replicas in PostgreSQL
+            // `READ COMMITTED` serialize and take a fresh snapshot on subsequent SELECTs.
+            let _ = tx.exec(
+                sql"UPDATE auth_users SET email_verified = email_verified WHERE id = $uid"
+            )?
+
+            let row_opt = tx.query_opt<ChallengeAttemptRow>(
+                sql"SELECT id, target_id, payload_json FROM auth_verifications WHERE token_hash = $tok_hash AND kind = ${"two_factor_challenge"} AND consumed_at_ms IS NULL AND expires_at_ms > $ts"
+            )?
+            let .Some(row) = row_opt else {
+                return .Ok(ChallengeClaimOutcome.Invalid)
+            }
+            let recent_count = tx.scalar<i64>(
+                sql"SELECT COUNT(*) FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_attempt"} AND consumed_at_ms IS NULL AND created_at_ms > $window_start"
+            )?
+            if recent_count >= 10 {
+                return .Ok(ChallengeClaimOutcome.RateLimited)
+            }
+            let cur_attempts = decode_challenge_attempts(row.payload_json)
+            if cur_attempts >= 5 {
+                return .Ok(ChallengeClaimOutcome.Invalid)
+            }
+            let next_attempts = cur_attempts + 1
+            let next_json = std.json.encode(ChallengeAttemptState { attempts: next_attempts })
+            let _ = tx.exec(
+                sql"UPDATE auth_verifications SET payload_json = ${Option<str>.Some(next_json)} WHERE id = ${row.id} AND consumed_at_ms IS NULL"
+            )?
+            let _ = tx.exec(
+                sql"INSERT INTO auth_verifications(id, identifier, kind, target_id, token_hash, payload_json, expires_at_ms, consumed_at_ms, created_at_ms) VALUES($attempt_row_id, ${row.id}, ${"two_factor_attempt"}, ${Option<str>.Some(uid.clone())}, $attempt_tok_hash, $none_str, $exp, $none_i64, $ts)"
+            )?
+            ChallengeClaimOutcome.Claimed {
+                vid: row.id,
+                user_id: uid,
+                attempt_no: next_attempts,
+                attempt_row_id: attempt_row_id.clone(),
+            }
+        }
+    })) else {
+        fail auth.Error.Internal
+    }
+    match outcome {
+        .Claimed { vid, user_id, attempt_no, attempt_row_id: aid } => (vid, user_id, attempt_no, aid),
+        .RateLimited => fail auth.Error.RateLimited,
+        .Invalid => fail auth.Error.Unauthorized,
+    }
+}
+
+priv fn burn_exhausted_two_factor_challenge(vid: str, attempt_no: i64) needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    if attempt_no >= 5 {
+        let ts = auth.now_ms()
+        if (try sql"UPDATE auth_verifications SET consumed_at_ms = ${Option<i64>.Some(ts)} WHERE id = $vid AND consumed_at_ms IS NULL".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+}
+
+priv fn consume_claimed_two_factor_challenge(raw_token: str, attempt_row_id: str) needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    let ts = auth.now_ms()
+    let tok_hash = auth.sha256_str_hex(raw_token)
+    let none_str: Option<str> = .None
+    let .Ok(updated) = (try sql.tx_retry_write(16, { mut tx: sql.Tx =>
+        try {
+            let _ = tx.exec(sql"DELETE FROM auth_verifications WHERE id = $attempt_row_id")?
+            tx.exec(
+                sql"UPDATE auth_verifications SET consumed_at_ms = ${Option<i64>.Some(ts)}, payload_json = $none_str WHERE token_hash = $tok_hash AND kind = ${"two_factor_challenge"} AND consumed_at_ms IS NULL AND expires_at_ms > $ts"
+            )?
+        }
+    })) else {
+        fail auth.Error.Internal
+    }
+    if updated != 1 {
+        fail auth.Error.Unauthorized
+    }
+}
+
+pub fn handle_two_factor_verify_totp(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<VerifyTotpInput>(req)?
+    let config = auth.Settings.get()
+    let (vid, uid, attempt_no, attempt_row_id) = claim_two_factor_challenge_attempt(input.challenge_token)?
+    let .Some(user) = find_user_by_id(uid)? else { fail auth.Error.Unauthorized }
+    let tf_opt: Option<Option<TwoFactorRow>> = try sql"SELECT secret_enc, last_totp_step, enabled_at_ms FROM auth_two_factors WHERE user_id = $uid".query_opt<TwoFactorRow>()
+    let .Some(.Some(tf)) = tf_opt else { fail auth.Error.Unauthorized }
+    let secret_b32 = decrypt_user_totp_secret(config, uid, tf.secret_enc)?
+    let ts = auth.now_ms()
+    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, tf.last_totp_step) else {
+        burn_exhausted_two_factor_challenge(vid, attempt_no)?
+        fail auth.Error.Unauthorized
+    }
+    consume_claimed_two_factor_challenge(input.challenge_token, attempt_row_id)?
+    let updated_opt: Option<i64> = try sql"UPDATE auth_two_factors SET last_totp_step = $step WHERE user_id = $uid AND last_totp_step < $step".exec()
+    if (updated_opt ?? 0) != 1 {
+        fail auth.Error.Unauthorized
+    }
+    issue_session_response(snap, 200, user, .Some(ts), .None)?
+}
+
+pub fn handle_two_factor_verify_recovery(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<VerifyRecoveryInput>(req)?
+    if input.recovery_code.is_empty() {
+        fail auth.Error.Unauthorized
+    }
+    let (vid, uid, attempt_no, attempt_row_id) = claim_two_factor_challenge_attempt(input.challenge_token)?
+    let .Some(user) = find_user_by_id(uid)? else { fail auth.Error.Unauthorized }
+    let ts = auth.now_ms()
+    let code_hash = auth.sha256_str_hex(input.recovery_code.trim())
+    let consumed_opt: Option<Option<RecoveryIdRow>> = try sql.tx_retry_write(8, { mut tx: sql.Tx =>
+        try tx.returning_opt<RecoveryIdRow>(
+            sql"UPDATE auth_recovery_codes SET used_at_ms = ${Option<i64>.Some(ts)} WHERE user_id = $uid AND code_hash = $code_hash AND used_at_ms IS NULL RETURNING id"
+        )
+    })
+    let .Some(.Some(_rc)) = consumed_opt else {
+        burn_exhausted_two_factor_challenge(vid, attempt_no)?
+        fail auth.Error.Unauthorized
+    }
+    consume_claimed_two_factor_challenge(input.challenge_token, attempt_row_id)?
+    issue_session_response(snap, 200, user, .Some(ts), .None)?
+}
+
+priv fn eval_two_factor_disable() -> http.Response needs { auth.StepUp, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let step_up = auth.StepUp.current()
+    let uid = step_up.user().id
+    let ts = auth.now_ms()
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_pending_setup"}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if (try sql"UPDATE auth_users SET two_factor_enabled = ${false}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    http.Response.json(200, OkEnvelope { ok: true })
+}
+
+pub fn two_factor_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "two-factor",
+        depends_on: ["core"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_two_factor",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_two_factors",
+                        columns: [
+                            auth.ColumnDef { name: "user_id", col_type: .Id, primary_key: true, references: fk("auth_users", "id") },
+                            auth.ColumnDef { name: "secret_enc", col_type: .Text },
+                            auth.ColumnDef { name: "last_totp_step", col_type: .Int64 },
+                            auth.ColumnDef { name: "enabled_at_ms", col_type: .Int64, nullable: true },
+                        ],
+                    },
+                    auth.TableDef {
+                        name: "auth_recovery_codes",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "user_id", col_type: .Id, references: fk("auth_users", "id") },
+                            auth.ColumnDef { name: "code_hash", col_type: .Text },
+                            auth.ColumnDef { name: "used_at_ms", col_type: .Int64, nullable: true },
+                        ],
+                        uniques: [["user_id", "code_hash"]],
+                    },
+                ],
+                alter_columns: [
+                    auth.AlterColumnDef {
+                        table: "auth_users",
+                        column: auth.ColumnDef {
+                            name: "two_factor_enabled",
+                            col_type: .Bool,
+                            nullable: false,
+                            default_bool: .Some(false),
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn two_factor_endpoints() -> Vec<auth.PluginEndpoint> {
+    [
+        ep("twoFactor", "setup", .Post, "/two-factor/setup", [], [auth.req_field("secret", "string"), auth.req_field("otpauth_uri", "string"), auth.req_field("recovery_codes", "string[]")]),
+        ep("twoFactor", "enable", .Post, "/two-factor/enable", [auth.req_field("code", "string")], [auth.req_field("ok", "boolean")]),
+        ep("twoFactor", "verifyTotp", .Post, "/two-factor/verify-totp", [auth.req_field("challenge_token", "string"), auth.req_field("code", "string")], session_resp_fields()),
+        ep("twoFactor", "verifyRecovery", .Post, "/two-factor/verify-recovery", [auth.req_field("challenge_token", "string"), auth.req_field("recovery_code", "string")], session_resp_fields()),
+        ep("twoFactor", "disable", .Post, "/two-factor/disable", [], [auth.req_field("ok", "boolean")]),
+    ]
+}
+
+/// Composable `two-factor` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.4).
+pub layer TwoFactorPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("two-factor")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(two_factor_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
+        let specs = two_factor_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        let out = auth.Catalog.handoffs()
+        out.push(auth.ChallengeHandoff {
+            tag: "mfa_challenge",
+            discriminator_field: "two_factor_required",
+            challenge_fields: [auth.req_field("challenge_token", "string")],
+        })
+        out
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        auth.Catalog.session_ext_columns()
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = two_factor_endpoints()
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_id_key("twoFactor.setup") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            if user_has_two_factor_enabled(proof.user().id)? {
+                let _step_up = auth.require_step_up_db(snap, req)?
+            }
+            let resp = provide { auth.ProvidedSignedIn(proof) } {
+                eval_two_factor_setup()?
+            }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("twoFactor.enable") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            if user_has_two_factor_enabled(proof.user().id)? {
+                let _step_up = auth.require_step_up_db(snap, req)?
+            }
+            let resp = provide { auth.ProvidedSignedIn(proof) } {
+                eval_two_factor_enable(snap, req)?
+            }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_id_key("twoFactor.verifyTotp") { return .Some(handle_two_factor_verify_totp(snap, req)?) }
+        if route_id == auth.endpoint_id_key("twoFactor.verifyRecovery") { return .Some(handle_two_factor_verify_recovery(snap, req)?) }
+        if route_id == auth.endpoint_id_key("twoFactor.disable") {
+            let step_up = auth.require_step_up_db(snap, req)?
+            let resp = provide { auth.ProvidedStepUp(step_up) } {
+                eval_two_factor_disable()?
+            }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}

@@ -1,0 +1,432 @@
+/// Core domain types, configuration, cryptographic & mail service traits, composable `Catalog`
+/// plugin interface, and unforgeable capability proofs (`VerifiedActor`, `SignedInProof`,
+/// `StepUpProof`) for `blood-auth` (`pkg/auth`).
+///
+/// Pure Blood with zero FFI and zero hardcoded knowledge of specific plugins. Constructor fields
+/// of `VerifiedActor`, `SignedInProof`, and `StepUpProof` are `priv` to `namespace auth`,
+/// preventing external packages from forging proofs.
+namespace auth
+
+@derive(Copy, Eq, Show)
+pub enum CryptoError {
+    OverlongPassword,
+    InvalidFormat,
+    InvalidParams,
+    Backend,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PasswordVerify {
+    Valid,
+    NeedsRehash,
+    Invalid,
+}
+
+/// Shareable password hashing service producing and verifying PHC strings.
+pub shareable service PasswordHasher {
+    fn hash(password: [u8]) -> str from {} fails { CryptoError }
+    fn verify(password: [u8], phc: str) -> PasswordVerify fails { CryptoError }
+}
+
+/// Shareable asymmetric signature verifier (`ES256`, `RS256`, `PS256`).
+pub shareable service AsymmetricVerifier {
+    fn verify_es256(pub_key: [u8], msg: [u8], sig: [u8]) -> bool
+    fn verify_rs256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool
+    fn verify_ps256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Unauthorized,
+    Forbidden,
+    CsrfRejected,
+    RateLimited,
+    NotFound,
+    Conflict,
+    BadRequest,
+    Internal,
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    pub error: ErrorDetail,
+}
+
+pub fn error_status(err: Error) -> u16 {
+    match err {
+        .Unauthorized => 401,
+        .Forbidden => 403,
+        .CsrfRejected => 403,
+        .RateLimited => 429,
+        .NotFound => 404,
+        .Conflict => 409,
+        .BadRequest => 400,
+        .Internal => 500,
+    }
+}
+
+pub fn error_code(err: Error) -> str {
+    match err {
+        .Unauthorized => "unauthorized",
+        .Forbidden => "forbidden",
+        .CsrfRejected => "csrf_rejected",
+        .RateLimited => "rate_limited",
+        .NotFound => "not_found",
+        .Conflict => "conflict",
+        .BadRequest => "bad_request",
+        .Internal => "internal_error",
+    }
+}
+
+pub fn error_json_status(status: u16, code: str, message: str = "") -> http.Response {
+    let msg = if message.is_empty() { code.clone() } else { message.clone() }
+    http.Response.json(status, ErrorBody {
+        error: ErrorDetail {
+            code: code.clone(),
+            message: msg,
+        },
+    })
+}
+
+pub fn error_response(err: Error, message: str = "") -> http.Response {
+    error_json_status(error_status(err), error_code(err), message)
+}
+
+/// Shareable outbound transactional mail service (`email_verify`, `password_reset`, `magic_link`, `org_invite`).
+pub shareable service Mailer {
+    fn send(kind: str, to: str, token: str) fails { Error }
+}
+
+@derive(std.Json)
+priv struct OutboxLine {
+    pub kind: str,
+    pub to: str,
+    pub token: str,
+}
+
+/// JSONL file outbox `Mailer` layer appending one JSON object per sent message.
+pub layer FileMailer(outbox_path: str): Mailer needs { std.sys.Fs } {
+    let lock: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn send(kind: str, to: str, token: str) fails { Error } {
+        if outbox_path.is_empty() {
+            return
+        }
+        let line = std.json.encode(OutboxLine {
+            kind: kind.clone(),
+            to: to.clone(),
+            token: token.clone(),
+        })
+        std.sync.Mutex.with(lock, { mut _cnt =>
+            let read_opt: Option<str> = try std.sys.Fs.read_text(outbox_path)
+            let existing = read_opt ?? ""
+            let out = existing
+            out.push(line)
+            out.push("\n")
+            if (try std.sys.write_text(outbox_path, out)).is_err() {
+                fail Error.Internal
+            }
+        })
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OAuthProviderConfig {
+    pub id: str = "",
+    pub issuer: str = "",
+    pub client_id: str = "",
+    pub client_secret: str = "",
+    pub authorize_url: str = "",
+    pub token_url: str = "",
+    pub jwks_url: str = "",
+    pub ed25519_public_key_hex: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub base_url: str = "https://app.example.test",
+    pub trusted_origins: Vec<str> = [],
+    pub master_secret_hex: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    pub key_epoch: u32 = 1,
+    pub session_ttl_ms: i64 = 3_600_000,
+    pub session_cookie_cache_ttl_ms: i64 = 300_000,
+    pub step_up_max_age_ms: i64 = 900_000,
+    pub rp_id: str = "app.example.test",
+    pub rp_origin: str = "https://app.example.test",
+    pub mail_outbox_path: str = "",
+    pub require_email_verification: bool = false,
+    pub expose_manifest: bool = false,
+    pub allow_insecure_http: bool = false,
+    pub allow_loopback_http_idp: bool = false,
+    pub api_key_prefix: str = "zrl_",
+    pub oauth_providers: Vec<OAuthProviderConfig> = [],
+}
+
+pub shareable service Settings {
+    fn get() -> Config
+}
+
+pub layer StaticConfig(config: Config): Settings {
+    fn get() -> Config { config.clone() }
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct User {
+    pub id: str,
+    pub email: str,
+    pub email_normalized: str,
+    pub email_verified: bool,
+    pub name: str,
+    pub image: Option<str> = .None,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Declarative mapping between a plugin's `Session.plugins.<wire_key>.<field_name>` entry
+/// and the corresponding `auth_sessions.<db_column>` column added by `ColumnPatch`.
+@derive(Eq, Show)
+pub struct SessionExtColumn {
+    pub plugin_id: str,
+    pub field_name: str,
+    pub db_column: str,
+}
+
+/// Normalizes a plugin ID (`"audit-log"`) to its runtime `session.plugins` wire & TypeScript property key (`"audit_log"`).
+pub fn ext_wire_key(plugin_id: str) -> str {
+    plugin_id.replace("-", "_")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionView {
+    pub id: str,
+    pub user_id: str,
+    pub expires_at_ms: i64,
+    pub mfa_verified_at_ms: Option<i64> = .None,
+    pub plugins: Map<str, Map<str, Option<str>>>,
+}
+
+@derive(Eq, Show)
+pub struct SessionRecord {
+    pub id: str,
+    pub user_id: str,
+    pub token_hash: str,
+    pub expires_at_ms: i64,
+    pub mfa_verified_at_ms: Option<i64>,
+    pub extensions: Map<str, Map<str, Option<str>>>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+pub fn SessionRecord.ext_value(rec: SessionRecord, plugin_id: str, field_name: str) -> Option<str> {
+    let key = ext_wire_key(plugin_id)
+    if rec.extensions.lookup(key) is .Some(inner) {
+        if inner.lookup(field_name) is .Some(v) {
+            return v
+        }
+    }
+    .None
+}
+
+pub fn set_session_ext(
+    mut extensions: Map<str, Map<str, Option<str>>>,
+    plugin_id: str,
+    field_name: str,
+    value: Option<str>,
+) {
+    let key = ext_wire_key(plugin_id)
+    let inner = extensions.lookup(key.clone()) ?? Map.new<str, Option<str>>()
+    inner.insert(field_name.clone(), value.clone())
+    extensions.insert(key, move inner)
+}
+
+pub fn normalize_session_extensions(
+    raw: Map<str, Map<str, Option<str>>>,
+    cols: [SessionExtColumn],
+) -> Map<str, Map<str, Option<str>>> {
+    let out: Map<str, Map<str, Option<str>>> = Map.new()
+    for i in 0..cols.len() {
+        let col = cols[i].clone()
+        let wire_k = ext_wire_key(col.plugin_id)
+        let val: Option<str> = match raw.lookup(wire_k) {
+            .Some(inner) => inner.lookup(col.field_name.clone()) ?? .None,
+            .None => .None,
+        }
+        set_session_ext(mut out, col.plugin_id, col.field_name, val)
+    }
+    out
+}
+
+pub fn session_to_view(rec: SessionRecord, cols: [SessionExtColumn]) -> SessionView {
+    SessionView {
+        id: rec.id.clone(),
+        user_id: rec.user_id.clone(),
+        expires_at_ms: rec.expires_at_ms,
+        mfa_verified_at_ms: rec.mfa_verified_at_ms,
+        plugins: normalize_session_extensions(rec.extensions, cols),
+    }
+}
+
+/// Plugin-declared challenge handoff contract (e.g. an MFA plugin advertising a discriminated-union
+/// challenge branch for sign-in endpoints carrying a matching `handoff_tag`).
+@derive(Eq, Show)
+pub struct ChallengeHandoff {
+    pub tag: str,
+    pub discriminator_field: str,
+    pub challenge_fields: Vec<FieldSpec>,
+}
+
+/// Plugin-declared endpoint entry pairing an `EndpointSpec` with an optional challenge `handoff_tag`.
+@derive(Eq, Show)
+pub struct PluginEndpoint {
+    pub spec: EndpointSpec,
+    pub handoff_tag: Option<str> = .None,
+}
+
+/// Immutable snapshot of the outermost composed `Catalog` passed down during HTTP dispatch.
+@derive(Eq, Show)
+pub struct CatalogSnapshot {
+    pub plugin_ids: Vec<str>,
+    pub session_ext_columns: Vec<SessionExtColumn>,
+    pub endpoints: Vec<PluginEndpoint>,
+    pub handoffs: Vec<ChallengeHandoff>,
+}
+
+pub fn CatalogSnapshot.has_plugin(snap: CatalogSnapshot, want: str) -> bool {
+    for i in 0..snap.plugin_ids.len() {
+        if snap.plugin_ids[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Composable wrapping-layer plugin spine (`DESIGN.md` §2.1).
+///
+/// Base layer `auth.Core` provides the `core` schema and `/session` + `/sign-out` + `/manifest`.
+/// Each plugin implements `layer <Name>Plugin: auth.Catalog needs { auth.Catalog, ... }`, chaining
+/// its ID, `PluginSchema`, `PluginEndpoint`s, `ChallengeHandoff`s, session extension columns, and
+/// routes onto the inner `auth.Catalog` and delegating unmatched `route_id`s downstream.
+pub service Catalog {
+    fn plugin_ids() -> Vec<str>
+    fn schemas() -> Vec<PluginSchema>
+    fn endpoints() -> Vec<PluginEndpoint>
+    fn handoffs() -> Vec<ChallengeHandoff>
+    fn session_ext_columns() -> Vec<SessionExtColumn>
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    fn dispatch(snap: CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { Error }
+}
+
+@derive(Eq, Show)
+pub enum Actor {
+    Anonymous,
+    Session {
+        user: User,
+        session: SessionRecord,
+        raw_token: str,
+        via_cookie: bool,
+        from_cache: bool,
+    },
+    ApiKey {
+        key_id: str,
+        owner_user_id: str,
+        org_id: Option<str>,
+        scopes: Vec<str>,
+    },
+}
+
+/// Unforgeable proof of an authenticated request `Actor` (`priv` constructor inside `pkg/auth`).
+pub struct VerifiedActor {
+    priv actor: Actor,
+}
+
+pub fn VerifiedActor.actor(v: VerifiedActor) -> Actor { v.actor.clone() }
+
+priv fn mint_verified_actor(actor: Actor) -> VerifiedActor {
+    VerifiedActor { actor: actor.clone() }
+}
+
+/// Unforgeable proof of a live DB-verified user session (`priv` fields prevent forgery outside `pkg/auth`).
+pub struct SignedInProof {
+    priv user: User,
+    priv session: SessionRecord,
+    priv raw_token: str,
+    priv via_cookie: bool,
+}
+
+pub fn SignedInProof.user(p: SignedInProof) -> User { p.user.clone() }
+pub fn SignedInProof.session(p: SignedInProof) -> SessionRecord { p.session.clone() }
+pub fn SignedInProof.raw_token(p: SignedInProof) -> str { p.raw_token.clone() }
+pub fn SignedInProof.via_cookie(p: SignedInProof) -> bool { p.via_cookie }
+
+priv fn mint_signed_in(user: User, session: SessionRecord, raw_token: str, via_cookie: bool) -> SignedInProof {
+    SignedInProof {
+        user: user.clone(),
+        session: session.clone(),
+        raw_token: raw_token.clone(),
+        via_cookie,
+    }
+}
+
+/// Unforgeable proof of recent MFA/Passkey verification within `step_up_max_age_ms`.
+pub struct StepUpProof {
+    priv inner: SignedInProof,
+    priv mfa_verified_at_ms: i64,
+}
+
+pub fn StepUpProof.user(p: StepUpProof) -> User { p.inner.user.clone() }
+pub fn StepUpProof.session(p: StepUpProof) -> SessionRecord { p.inner.session.clone() }
+pub fn StepUpProof.raw_token(p: StepUpProof) -> str { p.inner.raw_token.clone() }
+pub fn StepUpProof.signed_in(p: StepUpProof) -> SignedInProof {
+    mint_signed_in(p.inner.user, p.inner.session, p.inner.raw_token, p.inner.via_cookie)
+}
+pub fn StepUpProof.mfa_verified_at_ms(p: StepUpProof) -> i64 { p.mfa_verified_at_ms }
+
+priv fn mint_step_up(move inner: SignedInProof, mfa_verified_at_ms: i64) -> StepUpProof {
+    StepUpProof { inner, mfa_verified_at_ms }
+}
+
+pub service ActorContext {
+    fn current() -> Actor
+}
+
+pub layer ProvidedActor(verified: VerifiedActor): ActorContext {
+    fn current() -> Actor { verified.actor() }
+}
+
+pub service SignedIn {
+    fn current() -> SignedInProof
+}
+
+pub layer ProvidedSignedIn(proof: SignedInProof): SignedIn {
+    fn current() -> SignedInProof {
+        mint_signed_in(proof.user, proof.session, proof.raw_token, proof.via_cookie)
+    }
+}
+
+pub service StepUp {
+    fn current() -> StepUpProof
+}
+
+pub layer ProvidedStepUp(proof: StepUpProof): StepUp {
+    fn current() -> StepUpProof {
+        let base = mint_signed_in(proof.inner.user, proof.inner.session, proof.inner.raw_token, proof.inner.via_cookie)
+        mint_step_up(move base, proof.mfa_verified_at_ms)
+    }
+}
+
+/// Hook service implemented by `api-key` plugin when enabled, called by Core's header-precedence guard.
+pub service ApiKeyHook {
+    fn authenticate(raw_key: str, now_ms: i64) -> Actor fails { Error }
+}
+
+pub layer NoApiKeyHook: ApiKeyHook {
+    fn authenticate(_raw_key: str, _now_ms: i64) -> Actor fails { Error } {
+        fail Error.Unauthorized
+    }
+}

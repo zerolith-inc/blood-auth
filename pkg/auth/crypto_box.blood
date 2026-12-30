@@ -1,0 +1,271 @@
+/// Cryptographic token generation, SHA-256 hex digests, field-level AES-256-GCM (`enc:v1:`),
+/// and short-lived encrypted Session Cookie Cache (`v1.<epoch>.<b64url>`) for `pkg/auth`.
+namespace auth
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn sha256_str_hex(s: str) -> str {
+    sha256_hex(std.bytes.of_str(s).view_of())
+}
+
+pub fn normalize_email(email: str) -> str {
+    let trimmed = email.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => trimmed,
+    }
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    match try std.sys.Random.bytes(n) {
+        .Ok(b) => b,
+        .Err(_) => fail Error.Internal,
+    }
+}
+
+pub fn random_nonce12() -> [u8; 12] needs { std.sys.Random } fails { Error } {
+    let raw = random_bytes(12)?
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+pub fn random_id(prefix: str) -> str needs { std.sys.Random } fails { Error } {
+    let raw = random_bytes(12)?
+    let out = prefix.clone()
+    out.push("_")
+    out.push(std.enc.hex_str(raw.view_of()))
+    out
+}
+
+pub fn random_token(prefix: str) -> str needs { std.sys.Random } fails { Error } {
+    let raw = random_bytes(32)?
+    let out = prefix.clone()
+    out.push(std.enc.base64_str(raw.view_of(), .UrlNoPad))
+    out
+}
+
+pub fn master_secret_bytes(config: Config) -> [u8; 32] fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    if config.master_secret_hex.len() != 64 {
+        return std.crypto.sha256(std.bytes.of_str(config.master_secret_hex).view_of())
+    }
+    let .Ok(decoded) = (try std.enc.hex_decode(config.master_secret_hex, mut out)) else {
+        fail Error.Internal
+    }
+    if decoded != 32 {
+        fail Error.Internal
+    }
+    out
+}
+
+pub fn derive_field_key(master_secret: [u8; 32], epoch: u32) -> [u8; 32] needs { crypto.Crypto } fails { Error } {
+    let info = "blood-auth.field-enc.key.v1|epoch:${epoch.to_u64()}"
+    match try crypto.Crypto.hmac_sha256(master_secret, std.bytes.of_str(info).view_of()) {
+        .Ok(k) => k,
+        .Err(_) => fail Error.Internal,
+    }
+}
+
+/// Encrypts field secret as `enc:v1:<epoch>:<b64url_nopad(12B_nonce || ct || 16B_tag)>` bound to `aad`.
+pub fn seal_field(
+    config: Config,
+    aad: str,
+    plaintext: [u8],
+) -> str needs { crypto.Crypto, std.sys.Random } fails { Error } {
+    let master = master_secret_bytes(config)?
+    let key = derive_field_key(master, config.key_epoch)?
+    let nonce = random_nonce12()?
+    let blob: Vec<u8> = Vec.with_capacity(12 + plaintext.len() + 16)
+    for i in 0..12 {
+        blob.push(nonce[i])
+    }
+    if (try crypto.Crypto.aes_gcm_seal_into(
+        key,
+        nonce,
+        std.bytes.of_str(aad).view_of(),
+        plaintext,
+        mut blob,
+    )).is_err() {
+        fail Error.Internal
+    }
+    let encoded = std.enc.base64_str(blob.view_of(), .UrlNoPad)
+    "enc:v1:${config.key_epoch.to_u64()}:$encoded"
+}
+
+/// Decrypts an `enc:v1:<epoch>:<b64url_nopad>` field value, failing closed on AAD or tag mismatch.
+pub fn open_field(
+    config: Config,
+    aad: str,
+    ciphertext: str,
+) -> Vec<u8> needs { crypto.Crypto } fails { Error } {
+    let parts = ciphertext.split(":")
+    if parts.len() != 4 || parts[0] != "enc" || parts[1] != "v1" {
+        fail Error.BadRequest
+    }
+    let epoch_opt: Option<u64> = try std.num.parse_u64(parts[2])
+    let .Some(epoch_u64) = epoch_opt else {
+        fail Error.BadRequest
+    }
+    if epoch_u64 > std.u32.MAX.to_u64() {
+        fail Error.BadRequest
+    }
+    let .Ok(raw) = (try std.enc.base64_decode_vec(std.bytes.of_str(parts[3]).view_of(), .UrlNoPad)) else {
+        fail Error.BadRequest
+    }
+    if raw.len() < 28 {
+        fail Error.Unauthorized
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 {
+        nonce[i] = raw[i]
+    }
+    let master = master_secret_bytes(config)?
+    let key = derive_field_key(master, epoch_u64.to_u32())?
+    let out: Vec<u8> = []
+    if (try crypto.Crypto.aes_gcm_open_into(
+        key,
+        nonce,
+        std.bytes.of_str(aad).view_of(),
+        raw.view_of()[12..raw.len()],
+        mut out,
+    )).is_err() {
+        fail Error.Unauthorized
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CookieCachePayload {
+    pub user: User,
+    pub session: SessionView,
+    pub cached_at_ms: i64,
+    pub cache_expires_at_ms: i64,
+}
+
+pub fn derive_cookie_cache_key(master_secret: [u8; 32], epoch: u32) -> [u8; 32] needs { crypto.Crypto } fails { Error } {
+    let label = "blood-auth.session-cache.key.v1|epoch:${epoch.to_u64()}"
+    match try crypto.Crypto.hmac_sha256(master_secret, std.bytes.of_str(label).view_of()) {
+        .Ok(k) => k,
+        .Err(_) => fail Error.Internal,
+    }
+}
+
+pub fn cookie_cache_aad(cookie_name: str, epoch: u32, raw_session_token: str) -> str {
+    let tok_hash = sha256_str_hex(raw_session_token)
+    "blood-auth.session-cache.v1|$cookie_name|${epoch.to_u64()}|$tok_hash"
+}
+
+/// Issues `v1.<epoch>.<b64url_nopad(12B_nonce || ct || 16B_tag)>` per DESIGN §3.2.
+pub fn seal_cookie_cache(
+    config: Config,
+    cookie_name: str,
+    raw_session_token: str,
+    user: User,
+    sess_view: SessionView,
+    current_ms: i64,
+) -> Option<str> needs { crypto.Crypto, std.sys.Random } {
+    if config.session_cookie_cache_ttl_ms <= 0 || sess_view.expires_at_ms <= current_ms {
+        return .None
+    }
+    let ttl_end = current_ms + config.session_cookie_cache_ttl_ms
+    let cache_exp = if ttl_end < sess_view.expires_at_ms { ttl_end } else { sess_view.expires_at_ms }
+    let payload = CookieCachePayload {
+        user: user.clone(),
+        session: sess_view.clone(),
+        cached_at_ms: current_ms,
+        cache_expires_at_ms: cache_exp,
+    }
+    let json_bytes = std.bytes.of_str(std.json.encode(payload))
+    let .Ok(master) = (try master_secret_bytes(config)) else { return .None }
+    let .Ok(key) = (try derive_cookie_cache_key(master, config.key_epoch)) else { return .None }
+    let .Ok(nonce) = (try random_nonce12()) else { return .None }
+    let aad = cookie_cache_aad(cookie_name, config.key_epoch, raw_session_token)
+    let blob: Vec<u8> = Vec.with_capacity(12 + json_bytes.len() + 16)
+    for i in 0..12 {
+        blob.push(nonce[i])
+    }
+    if (try crypto.Crypto.aes_gcm_seal_into(
+        key,
+        nonce,
+        std.bytes.of_str(aad).view_of(),
+        json_bytes.view_of(),
+        mut blob,
+    )).is_err() {
+        return .None
+    }
+    let b64 = std.enc.base64_str(blob.view_of(), .UrlNoPad)
+    .Some("v1.${config.key_epoch.to_u64()}.$b64")
+}
+
+/// Verifies and decrypts `session_data` cookie bound to `raw_session_token` via AAD.
+pub fn open_cookie_cache(
+    config: Config,
+    cookie_name: str,
+    raw_session_token: str,
+    cookie_val: str,
+    current_ms: i64,
+) -> Option<CookieCachePayload> needs { crypto.Crypto } {
+    if config.session_cookie_cache_ttl_ms <= 0 || raw_session_token.is_empty() || cookie_val.is_empty() {
+        return .None
+    }
+    let parts = cookie_val.split(".")
+    if parts.len() != 3 || parts[0] != "v1" {
+        return .None
+    }
+    let epoch_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(epoch_u64) = epoch_opt else { return .None }
+    if epoch_u64 > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let epoch = epoch_u64.to_u32()
+    let .Ok(raw) = (try std.enc.base64_decode_vec(std.bytes.of_str(parts[2]).view_of(), .UrlNoPad)) else {
+        return .None
+    }
+    if raw.len() < 28 {
+        return .None
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 {
+        nonce[i] = raw[i]
+    }
+    let .Ok(master) = (try master_secret_bytes(config)) else { return .None }
+    let .Ok(key) = (try derive_cookie_cache_key(master, epoch)) else { return .None }
+    let aad = cookie_cache_aad(cookie_name, epoch, raw_session_token)
+    let pt: Vec<u8> = []
+    if (try crypto.Crypto.aes_gcm_open_into(
+        key,
+        nonce,
+        std.bytes.of_str(aad).view_of(),
+        raw.view_of()[12..raw.len()],
+        mut pt,
+    )).is_err() {
+        return .None
+    }
+    let .Ok(json_str) = (try std.text.from_utf8(pt)) else { return .None }
+    let .Ok(payload) = (try std.json.decode<CookieCachePayload>(json_str)) else { return .None }
+    if current_ms >= payload.cache_expires_at_ms || current_ms >= payload.session.expires_at_ms {
+        return .None
+    }
+    if payload.cache_expires_at_ms > payload.session.expires_at_ms {
+        return .None
+    }
+    .Some(payload)
+}

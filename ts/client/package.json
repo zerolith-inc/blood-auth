@@ -1,0 +1,23 @@
+{
+  "name": "@zerolith/blood-auth-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./solid": "./src/solid.ts",
+    "./react": "./src/react.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit && oxlint --deny-warnings && oxfmt --check && fallow dead-code --no-cache && vitest run --passWithNoTests=false",
+    "fmt": "oxfmt",
+    "test": "vitest run --passWithNoTests=false"
+  },
+  "devDependencies": {
+    "fallow": "^4.1.0",
+    "oxfmt": "^0.85.0",
+    "oxlint": "^1.100.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

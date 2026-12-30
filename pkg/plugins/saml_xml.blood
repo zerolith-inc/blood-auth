@@ -1,0 +1,414 @@
+/// Pure-Blood X.509 PEM RSA public-key parser, `pkg/xml` tree builder (forbidding DTDs and
+/// duplicate `ID` attributes), and W3C Exclusive XML Canonicalization (`xml-exc-c14n#`) +
+/// XSW-hardened SAML 2.0 Response / Assertion verifier (`namespace plugins`).
+namespace plugins
+
+pub const SAML_NS: str = "urn:oasis:names:tc:SAML:2.0:assertion"
+pub const SAMLP_NS: str = "urn:oasis:names:tc:SAML:2.0:protocol"
+pub const DS_NS: str = "http://www.w3.org/2000/09/xmldsig#"
+
+@derive(Eq, Show)
+pub struct XmlAttr {
+    pub prefix: str,
+    pub local: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub enum XmlChild {
+    Elem(u64),
+    Text(str),
+}
+
+@derive(Eq, Show)
+pub struct XmlElem {
+    pub prefix: str,
+    pub local: str,
+    pub ns_decls: Vec<(str, str)>,
+    pub attrs: Vec<XmlAttr>,
+    pub children: Vec<XmlChild>,
+    pub parent: Option<u64>,
+}
+
+pub struct XmlTree {
+    pub nodes: Vec<XmlElem>,
+    pub root: u64,
+}
+
+priv fn parse_der_len(der: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos >= der.len() { return .None }
+    let first = der[pos]
+    if (first & 0x80u8) == 0u8 {
+        return .Some((first.to_u64(), pos + 1))
+    }
+    let nbytes = (first & 0x7fu8).to_u64()
+    if nbytes == 0 || nbytes > 4 || pos + 1 + nbytes > der.len() {
+        return .None
+    }
+    let len_val: u64 = 0
+    for i in 0..nbytes {
+        len_val = (len_val << 8) | der[pos + 1 + i].to_u64()
+    }
+    .Some((len_val, pos + 1 + nbytes))
+}
+
+/// Extracts big-endian RSA `(n, e)` from a PEM-encoded X.509 certificate's `SubjectPublicKeyInfo`.
+pub fn extract_rsa_pub_from_cert_pem(cert_pem: str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let lines = cert_pem.lines()
+    let b64_clean = ""
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() && !line.starts_with("-----") {
+            b64_clean.push(line)
+        }
+    }
+    let der_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(b64_clean).view_of(), .Standard)
+    let .Some(der_vec) = der_opt else { return .None }
+    let der = der_vec.view_of()
+    let rsa_oid: [u8; 11] = [0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8]
+    let oid_end: Option<u64> = .None
+    if der.len() < 32 { return .None }
+    for idx in 0..(der.len() - 11) {
+        if der[idx..(idx + 11)] == rsa_oid {
+            oid_end = .Some(idx + 11)
+        }
+    }
+    let .Some(cur0) = oid_end else { return .None }
+    let cur = cur0
+    if cur + 2 <= der.len() && der[cur] == 0x05u8 && der[cur + 1] == 0x00u8 {
+        cur += 2
+    }
+    if cur >= der.len() || der[cur] != 0x03u8 { return .None }
+    let .Some((bs_len, bs_pos)) = parse_der_len(der, cur + 1) else { return .None }
+    if bs_len < 4 || bs_pos + bs_len > der.len() || der[bs_pos] != 0x00u8 { return .None }
+    let seq_pos = bs_pos + 1
+    if der[seq_pos] != 0x30u8 { return .None }
+    let .Some((_seq_len, int1_tag)) = parse_der_len(der, seq_pos + 1) else { return .None }
+    if int1_tag >= der.len() || der[int1_tag] != 0x02u8 { return .None }
+    let .Some((n_raw_len, n_start)) = parse_der_len(der, int1_tag + 1) else { return .None }
+    if n_raw_len == 0 || n_start + n_raw_len > der.len() { return .None }
+    let n_slice = if der[n_start] == 0x00u8 && n_raw_len > 1 {
+        der[(n_start + 1)..(n_start + n_raw_len)]
+    } else {
+        der[n_start..(n_start + n_raw_len)]
+    }
+    let int2_tag = n_start + n_raw_len
+    if int2_tag >= der.len() || der[int2_tag] != 0x02u8 { return .None }
+    let .Some((e_raw_len, e_start)) = parse_der_len(der, int2_tag + 1) else { return .None }
+    if e_raw_len == 0 || e_start + e_raw_len > der.len() { return .None }
+    let e_slice = if der[e_start] == 0x00u8 && e_raw_len > 1 {
+        der[(e_start + 1)..(e_start + e_raw_len)]
+    } else {
+        der[e_start..(e_start + e_raw_len)]
+    }
+    let n_vec: Vec<u8> = []
+    let e_vec: Vec<u8> = []
+    std.Vec.push_bytes(mut n_vec, n_slice)
+    std.Vec.push_bytes(mut e_vec, e_slice)
+    .Some((n_vec, e_vec))
+}
+
+/// Parses XML into an `XmlTree` via `pkg/xml`, rejecting DTDs, malformed closing tags, and duplicate `ID`s.
+pub fn parse_saml_xml(xml_text: str) -> XmlTree fails { auth.Error } {
+    let raw = std.bytes.of_str(xml_text)
+    let scanner = xml.Scanner.new()
+    if (try scanner.try_push(raw.view_of())).is_err() {
+        fail auth.Error.BadRequest
+    }
+    scanner.finish()
+
+    let nodes: Vec<XmlElem> = []
+    let stack: Vec<u64> = []
+    let root_idx: Option<u64> = .None
+    let seen_ids: Set<str> = Set.new()
+
+    loop {
+        let step_opt: Option<xml.Step> = try scanner.next()
+        let .Some(step) = step_opt else { fail auth.Error.BadRequest }
+        match step {
+            .NeedMore | .Eof => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .Declaration => fail auth.Error.BadRequest,
+                    .Comment | .Pi => {},
+                    .Text | .Cdata => {
+                        if stack.len() > 0 {
+                            let parent_id = stack[stack.len() - 1]
+                            let decoded = if token.kind is .Text {
+                                xml.decode(token.content(buf))
+                            } else {
+                                let s_opt: Option<str> = try std.bytes.to_str(token.content(buf))
+                                let .Some(s) = s_opt else { fail auth.Error.BadRequest }
+                                s
+                            }
+                            nodes[parent_id].children.push(.Text(decoded))
+                        }
+                    },
+                    .StartTag | .EmptyTag => {
+                        let pfx_opt: Option<str> = try std.bytes.to_str(token.prefix(buf))
+                        let loc_opt: Option<str> = try std.bytes.to_str(token.local(buf))
+                        let .Some(pfx) = pfx_opt else { fail auth.Error.BadRequest }
+                        let .Some(loc) = loc_opt else { fail auth.Error.BadRequest }
+                        let ns_decls: Vec<(str, str)> = []
+                        let attrs: Vec<XmlAttr> = []
+                        let ait = token.attrs(buf)
+                        loop {
+                            match ait.next(buf) {
+                                .None => break,
+                                .Some(a) => {
+                                    let ap_opt: Option<str> = try std.bytes.to_str(a.prefix(buf))
+                                    let al_opt: Option<str> = try std.bytes.to_str(a.local(buf))
+                                    let .Some(ap) = ap_opt else { fail auth.Error.BadRequest }
+                                    let .Some(al) = al_opt else { fail auth.Error.BadRequest }
+                                    let av = a.value(buf)
+                                    if ap.is_empty() && al == "xmlns" {
+                                        ns_decls.push(("", av))
+                                    } else if ap == "xmlns" {
+                                        ns_decls.push((al, av))
+                                    } else {
+                                        if ap.is_empty() && al == "ID" {
+                                            if seen_ids.contains(av) {
+                                                fail auth.Error.Forbidden
+                                            }
+                                            let _ = seen_ids.insert(av.clone())
+                                        }
+                                        attrs.push(XmlAttr { prefix: ap, local: al, value: av })
+                                    }
+                                },
+                            }
+                        }
+                        let parent_opt: Option<u64> = if stack.len() > 0 {
+                            .Some(stack[stack.len() - 1])
+                        } else {
+                            .None
+                        }
+                        let idx = nodes.len()
+                        nodes.push(XmlElem {
+                            prefix: pfx,
+                            local: loc,
+                            ns_decls,
+                            attrs,
+                            children: [],
+                            parent: parent_opt,
+                        })
+                        if parent_opt is .Some(pid) {
+                            nodes[pid].children.push(.Elem(idx))
+                        } else if root_idx.is_none() {
+                            root_idx = .Some(idx)
+                        } else {
+                            fail auth.Error.BadRequest
+                        }
+                        if token.kind is .StartTag {
+                            stack.push(idx)
+                        }
+                    },
+                    .EndTag => {
+                        if stack.is_empty() { fail auth.Error.BadRequest }
+                        let pfx_opt: Option<str> = try std.bytes.to_str(token.prefix(buf))
+                        let loc_opt: Option<str> = try std.bytes.to_str(token.local(buf))
+                        let .Some(pfx) = pfx_opt else { fail auth.Error.BadRequest }
+                        let .Some(loc) = loc_opt else { fail auth.Error.BadRequest }
+                        let top = stack[stack.len() - 1]
+                        if nodes[top].prefix != pfx || nodes[top].local != loc {
+                            fail auth.Error.BadRequest
+                        }
+                        if (try stack.pop()).is_err() {
+                            fail auth.Error.BadRequest
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if stack.len() > 0 { fail auth.Error.BadRequest }
+    let .Some(root) = root_idx else { fail auth.Error.BadRequest }
+    XmlTree { nodes, root }
+}
+
+pub fn lookup_ns_uri(tree: XmlTree, node_id: u64, prefix: str) -> str {
+    let cur: Option<u64> = .Some(node_id)
+    while cur is .Some(idx) {
+        let decls = tree.nodes[idx].ns_decls.view_of()
+        for i in 0..decls.len() {
+            if decls[i].0 == prefix {
+                return decls[i].1.clone()
+            }
+        }
+        cur = tree.nodes[idx].parent
+    }
+    ""
+}
+
+pub fn elem_attr(elem: XmlElem, local_name: str) -> Option<str> {
+    for i in 0..elem.attrs.len() {
+        if elem.attrs[i].prefix.is_empty() && elem.attrs[i].local == local_name {
+            return .Some(elem.attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn elem_text(tree: XmlTree, node_id: u64) -> str {
+    let out = ""
+    let ch = tree.nodes[node_id].children.view_of()
+    for i in 0..ch.len() {
+        match ch[i] {
+            .Text(s) => out.push(s),
+            .Elem(cid) => out.push(elem_text(tree, cid)),
+        }
+    }
+    out
+}
+
+priv fn push_c14n_text(mut out: str, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push("&amp;") }
+        else if b == '<' { out.push("&lt;") }
+        else if b == '>' { out.push("&gt;") }
+        else if b == '\r' { out.push("&#xD;") }
+        else {
+            let one: [u8; 1] = [b]
+            if (try std.bytes.to_str(one)) is .Ok(ch) { out.push(ch) }
+        }
+    }
+}
+
+priv fn push_c14n_attr_val(mut out: str, s: str) {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc = if b == '&' { "&amp;" }
+            else if b == '<' { "&lt;" }
+            else if b == '"' { "&quot;" }
+            else if b == '\t' { "&#x9;" }
+            else if b == '\n' { "&#xA;" }
+            else if b == '\r' { "&#xD;" }
+            else { "" }
+        if !esc.is_empty() {
+            if start < i { out.push(s[start..i]) }
+            out.push(esc)
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+}
+
+priv fn render_exc_c14n_inner(
+    tree: XmlTree,
+    node_id: u64,
+    skip_node: Option<u64>,
+    rendered_ns: Vec<(str, str)>,
+    mut out: str,
+) {
+    if skip_node == .Some(node_id) {
+        return
+    }
+    let elem = tree.nodes[node_id].clone()
+    out.push("<")
+    if !elem.prefix.is_empty() {
+        out.push(elem.prefix)
+        out.push(":")
+    }
+    out.push(elem.local)
+
+    let used_prefixes: Vec<str> = [elem.prefix.clone()]
+    for ai in 0..elem.attrs.len() {
+        let ap = elem.attrs[ai].prefix.clone()
+        if !ap.is_empty() && !used_prefixes.contains(ap) {
+            used_prefixes.push(ap)
+        }
+    }
+
+    let next_rendered = rendered_ns.clone()
+    let to_emit_ns: Vec<(str, str)> = []
+    for ui in 0..used_prefixes.len() {
+        let pfx = used_prefixes[ui].clone()
+        let uri = lookup_ns_uri(tree, node_id, pfx)
+        let already = false
+        let found_in_anc = false
+        for ri in (0..rendered_ns.len()) {
+            let r_idx = rendered_ns.len() - 1 - ri
+            if !found_in_anc && rendered_ns[r_idx].0 == pfx {
+                found_in_anc = true
+                if rendered_ns[r_idx].1 == uri {
+                    already = true
+                }
+            }
+        }
+        if !found_in_anc && pfx.is_empty() && uri.is_empty() {
+            already = true
+        }
+        if !already {
+            to_emit_ns.push((pfx.clone(), uri.clone()))
+            next_rendered.push((pfx, uri))
+        }
+    }
+    to_emit_ns.sort_by({ a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    })
+    for ni in 0..to_emit_ns.len() {
+        let (np, nu) = to_emit_ns[ni].clone()
+        if np.is_empty() {
+            out.push(" xmlns=\"")
+        } else {
+            out.push(" xmlns:")
+            out.push(np)
+            out.push("=\"")
+        }
+        push_c14n_attr_val(mut out, nu)
+        out.push("\"")
+    }
+
+    let sorted_attrs: Vec<(str, str, XmlAttr)> = []
+    for ai in 0..elem.attrs.len() {
+        let a = elem.attrs[ai].clone()
+        let a_uri = if a.prefix.is_empty() { "" } else { lookup_ns_uri(tree, node_id, a.prefix) }
+        sorted_attrs.push((a_uri, a.local.clone(), a))
+    }
+    sorted_attrs.sort_by({ x, y =>
+        if x.0 < y.0 { Ordering.Less }
+        else if x.0 > y.0 { Ordering.Greater }
+        else if x.1 < y.1 { Ordering.Less }
+        else if x.1 > y.1 { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    for sai in 0..sorted_attrs.len() {
+        let a = sorted_attrs[sai].2.clone()
+        out.push(" ")
+        if !a.prefix.is_empty() {
+            out.push(a.prefix)
+            out.push(":")
+        }
+        out.push(a.local)
+        out.push("=\"")
+        push_c14n_attr_val(mut out, a.value)
+        out.push("\"")
+    }
+    out.push(">")
+
+    for ci in 0..elem.children.len() {
+        match elem.children[ci].clone() {
+            .Text(txt) => push_c14n_text(mut out, txt),
+            .Elem(cid) => render_exc_c14n_inner(tree, cid, skip_node, next_rendered, mut out),
+        }
+    }
+
+    out.push("</")
+    if !elem.prefix.is_empty() {
+        out.push(elem.prefix)
+        out.push(":")
+    }
+    out.push(elem.local)
+    out.push(">")
+}
+
+/// Renders W3C Exclusive XML Canonicalization (`http://www.w3.org/2001/10/xml-exc-c14n#`) of `node_id`.
+pub fn render_exc_c14n(tree: XmlTree, node_id: u64, skip_node: Option<u64>) -> str {
+    let out = ""
+    render_exc_c14n_inner(tree, node_id, skip_node, [], mut out)
+    out
+}

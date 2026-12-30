@@ -1,0 +1,37 @@
+namespace auth.openssl
+
+test "openssl native argon2id, pbkdf2, aead aad binding, and ed25519" {
+    provide { Sys, Live } {
+        let tag: [u8; 32] = [0u8; 32]
+        let params = crypto.argon2.Params { mem_kib: 8192, iterations: 2, parallelism: 2, variant: .Argon2id }
+        crypto.Crypto.argon2_hash_into(b"CorrectHorseBatteryStaple!", b"0123456789abcdef", params, mut tag)?
+        let tag2: [u8; 32] = [0u8; 32]
+        crypto.Crypto.argon2_hash_into(b"CorrectHorseBatteryStaple!", b"0123456789abcdef", params, mut tag2)?
+        assert std.crypto.ct_eq(tag, tag2)
+
+        let pbk: [u8; 32] = [0u8; 32]
+        crypto.Crypto.pbkdf2_sha256_into(b"pw", b"0123456789abcdef", 10_000, mut pbk)?
+        assert !std.crypto.ct_eq(pbk, [0u8; 32])
+
+        let key: [u8; 32] = [0x42u8; 32]
+        let nonce: [u8; 12] = [0x07u8; 12]
+        let sealed: Vec<u8> = []
+        crypto.Crypto.aes_gcm_seal_into(key, nonce, b"blood-auth.totp.v1|usr_1", b"JBSWY3DPEHPK3PXP", mut sealed)?
+        let opened: Vec<u8> = []
+        crypto.Crypto.aes_gcm_open_into(key, nonce, b"blood-auth.totp.v1|usr_1", sealed.view_of(), mut opened)?
+        assert std.crypto.ct_eq(opened.view_of(), b"JBSWY3DPEHPK3PXP")
+
+        let swapped: Vec<u8> = []
+        let bad = try crypto.Crypto.aes_gcm_open_into(key, nonce, b"blood-auth.totp.v1|usr_2", sealed.view_of(), mut swapped)
+        assert bad.is_err()
+
+        let seed: [u8; 32] = [0x11u8; 32]
+        let pk = crypto.Crypto.ed25519_public_key(seed)?
+        let sig = crypto.Crypto.ed25519_sign(seed, b"msg")?
+        assert crypto.Crypto.ed25519_verify(pk, b"msg", sig)
+        assert !crypto.Crypto.ed25519_verify(pk, b"tampered", sig)
+        assert !Asymmetric.verify_es256(b"bad", b"msg", b"bad")
+        assert !Asymmetric.verify_rs256(b"bad", b"bad", b"msg", b"bad")
+        assert !Asymmetric.verify_ps256(b"bad", b"bad", b"msg", b"bad")
+    }
+}

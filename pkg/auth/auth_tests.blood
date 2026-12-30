@@ -1,0 +1,159 @@
+namespace auth
+
+priv fn external_audit_endpoints() -> Vec<PluginEndpoint> {
+    [
+        plain_endpoint(EndpointSpec {
+            id: "auditLog.ping",
+            r#namespace: "auditLog",
+            action: "ping",
+            method: "GET",
+            path: "/audit-log/ping",
+            request_fields: [],
+            response_fields: [req_field("ok", "boolean")],
+        }),
+    ]
+}
+
+priv layer ExternalAuditPlugin: Catalog needs { Catalog } {
+    fn plugin_ids() -> Vec<str> {
+        let ids = Catalog.plugin_ids()
+        ids.push("audit-log")
+        ids
+    }
+
+    fn schemas() -> Vec<PluginSchema> {
+        let out = Catalog.schemas()
+        out.push(PluginSchema {
+            id: "audit-log",
+            depends_on: ["core"],
+            migrations: [
+                MigrationStep {
+                    version: 1,
+                    name: "add_audit_ext",
+                    alter_columns: [
+                        AlterColumnDef {
+                            table: "auth_sessions",
+                            column: ColumnDef { name: "audit_tag", col_type: .Text, nullable: true },
+                        },
+                    ],
+                },
+            ],
+        })
+        out
+    }
+
+    fn endpoints() -> Vec<PluginEndpoint> {
+        let out = Catalog.endpoints()
+        let my_eps = external_audit_endpoints()
+        for i in 0..my_eps.len() {
+            out.push(my_eps[i].clone())
+        }
+        out
+    }
+
+    fn handoffs() -> Vec<ChallengeHandoff> {
+        Catalog.handoffs()
+    }
+
+    fn session_ext_columns() -> Vec<SessionExtColumn> {
+        let out = Catalog.session_ext_columns()
+        out.push(SessionExtColumn {
+            plugin_id: "audit-log",
+            field_name: "tag",
+            db_column: "audit_tag",
+        })
+        out
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        Catalog.routes(mut b)?
+        let my_eps = external_audit_endpoints()
+        register_plugin_endpoints(mut b, "/api/auth", my_eps.view_of())?
+    }
+
+    fn dispatch(snap: CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { Error } {
+        if route_id == endpoint_id_key("auditLog.ping") {
+            return .Some(http.Response.json(200, CoreOkEnvelope { ok: true }))
+        }
+        Catalog.dispatch(snap, route_id, req)?
+    }
+}
+
+test "core schema topological sort, migration checksum tamper rejection, and custom Catalog plugin wrapping" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let s_core = core_schema()
+        let s_org = PluginSchema {
+            id: "organization",
+            depends_on: ["core"],
+            migrations: [
+                MigrationStep {
+                    version: 1,
+                    name: "add_org_col",
+                    alter_columns: [
+                        AlterColumnDef {
+                            table: "auth_sessions",
+                            column: ColumnDef { name: "org_active_id", col_type: .Id, nullable: true },
+                        },
+                    ],
+                },
+            ],
+        }
+        let ordered = topo_sort_schemas([s_org.clone(), s_core.clone()])?
+        assert ordered[0].id == "core"
+        assert ordered[1].id == "organization"
+
+        let applied1 = run_migrations([s_org.clone(), s_core.clone()], .Sqlite, 1000)?
+        assert applied1 == 2
+        let applied2 = run_migrations([s_org.clone(), s_core.clone()], .Sqlite, 2000)?
+        assert applied2 == 0
+
+        let _ = sql"UPDATE auth_migrations SET checksum = 'tampered' WHERE plugin_id = 'core'".exec()?
+        let tampered_res = try run_migrations([s_core], .Sqlite, 3000)
+        assert tampered_res.is_err()
+    }
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        crypto.Unaudited,
+        sql.sqlite.Memory,
+        StaticConfig(Config {}),
+        NoApiKeyHook,
+        Core,
+        ExternalAuditPlugin,
+    } {
+        let m = catalog_manifest("/api/auth")?
+        assert m.plugins == ["audit-log"]
+        assert m.endpoints.len() == 1
+        assert m.endpoints[0].id == "auditLog.ping"
+        assert m.session_extensions.contains("audit-log")
+        let ts_out = generate_typescript_client(m)
+        assert ts_out.contains("readonly audit_log?: { readonly tag: string | null };")
+        assert ts_out.contains("readonly auditLog: {")
+
+        let raw_exts: Map<str, Map<str, Option<str>>> = Map.new()
+        set_session_ext(mut raw_exts, "audit-log", "tag", .Some("review"))
+        let snap = catalog_snapshot()
+        let view = session_to_view(
+            SessionRecord {
+                id: "ses_1",
+                user_id: "usr_1",
+                token_hash: "h",
+                expires_at_ms: 9000,
+                mfa_verified_at_ms: .None,
+                extensions: raw_exts,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+            },
+            snap.session_ext_columns.view_of(),
+        )
+        assert std.json.encode(view).contains("\"audit_log\":{\"tag\":\"review\"}")
+
+        let legacy_raw: Map<str, Map<str, Option<str>>> = Map.new()
+        let legacy_inner: Map<str, Option<str>> = Map.new()
+        legacy_inner.insert("tag", .Some("unnormalized"))
+        legacy_raw.insert("audit-log", move legacy_inner)
+        let norm_only = normalize_session_extensions(legacy_raw, snap.session_ext_columns.view_of())
+        assert (norm_only.lookup("audit_log") ?? Map.new<str, Option<str>>()).lookup("tag") == .Some(.None)
+    }
+}

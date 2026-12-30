@@ -1,0 +1,361 @@
+/// Shared JSON envelopes, declarative `PluginEndpoint` / FK helpers, HTTP request/query/form
+/// helpers, user persistence helpers, 2FA challenge handoff, and cookie-cache refresh helpers for
+/// `pkg/plugins` (`namespace plugins`, pure Blood with zero FFI).
+namespace plugins
+
+@derive(std.Json, Eq, Show)
+pub struct SessionEnvelope {
+    pub user: auth.User,
+    pub session: auth.SessionView,
+    pub token: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChangePasswordEnvelope {
+    pub ok: bool,
+    pub user: auth.User,
+    pub session: auth.SessionView,
+    pub token: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TwoFactorChallengeEnvelope {
+    pub two_factor_required: bool,
+    pub challenge_token: str,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct OkEnvelope {
+    pub ok: bool,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct SentEnvelope {
+    pub sent: bool,
+}
+
+@derive(Copy, sql.Row)
+priv struct TwoFactorFlagRow {
+    pub two_factor_enabled: bool,
+}
+
+pub fn fk(table: str, column: str) -> Option<auth.FkRef> {
+    .Some(auth.FkRef { table: table.clone(), column: column.clone() })
+}
+
+pub fn ep(
+    ns: str,
+    action: str,
+    method: http.Method,
+    path: str,
+    req_f: Vec<auth.FieldSpec>,
+    resp_f: Vec<auth.FieldSpec>,
+) -> auth.PluginEndpoint {
+    auth.plain_endpoint(auth.EndpointSpec {
+        id: "$ns.$action",
+        r#namespace: ns.clone(),
+        action: action.clone(),
+        method: http.method_name(method),
+        path: path.clone(),
+        request_fields: req_f.clone(),
+        response_fields: resp_f.clone(),
+    })
+}
+
+pub fn handoff_ep(
+    ns: str,
+    action: str,
+    method: http.Method,
+    path: str,
+    req_f: Vec<auth.FieldSpec>,
+    resp_f: Vec<auth.FieldSpec>,
+    tag: str,
+) -> auth.PluginEndpoint {
+    auth.handoff_endpoint(
+        auth.EndpointSpec {
+            id: "$ns.$action",
+            r#namespace: ns.clone(),
+            action: action.clone(),
+            method: http.method_name(method),
+            path: path.clone(),
+            request_fields: req_f.clone(),
+            response_fields: resp_f.clone(),
+        },
+        tag,
+    )
+}
+
+pub fn session_resp_fields() -> Vec<auth.FieldSpec> {
+    [
+        auth.req_field("user", "User"),
+        auth.req_field("session", "Session"),
+        auth.req_field("token", "string"),
+    ]
+}
+
+pub fn append_specs(base: Vec<auth.PluginEndpoint>, extra: [auth.PluginEndpoint]) -> Vec<auth.PluginEndpoint> {
+    let out = base.clone()
+    for i in 0..extra.len() {
+        out.push(extra[i].clone())
+    }
+    out
+}
+
+pub fn decode_body<T: std.Json>(req: http.Request) -> T fails { auth.Error } {
+    let raw = req.body_bytes()
+    let txt_opt: Option<str> = try std.bytes.to_str(raw)
+    let .Some(txt) = txt_opt else { fail auth.Error.BadRequest }
+    let body_str = if txt.trim().is_empty() { "{}" } else { txt }
+    let parsed_opt: Option<T> = try std.json.decode<T>(body_str)
+    match parsed_opt {
+        .Some(v) => v,
+        .None => fail auth.Error.BadRequest,
+    }
+}
+
+pub fn urlencoded_param(encoded: str, key: str) -> Option<str> {
+    if encoded.is_empty() {
+        return .None
+    }
+    let pairs = encoded.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        let eq_opt: Option<u64> = try pair.find("=")
+        if eq_opt is .Some(pos) {
+            let raw_k = pair[0..pos]
+            let dec_k = ""
+            std.enc.push_percent_decode_form_lossy(mut dec_k, raw_k)
+            if dec_k == key {
+                let raw_v = pair[pos + 1..pair.len()]
+                let out = ""
+                std.enc.push_percent_decode_form_lossy(mut out, raw_v)
+                if !out.is_empty() {
+                    return .Some(out)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn query_param(req: http.Request, key: str) -> Option<str> {
+    let q_opt: Option<str> = try std.bytes.to_str(req.query())
+    let .Some(q) = q_opt else { return .None }
+    urlencoded_param(q, key)
+}
+
+pub fn find_user_by_email(email: str) -> Option<auth.User> needs { sql.Db } fails { auth.Error } {
+    let norm = auth.normalize_email(email)
+    let res: Option<Option<auth.User>> = try sql"SELECT id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms FROM auth_users WHERE email_normalized = $norm".query_opt<auth.User>()
+    match res {
+        .Some(opt_u) => opt_u,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn find_user_by_id(user_id: str) -> Option<auth.User> needs { sql.Db } fails { auth.Error } {
+    let res: Option<Option<auth.User>> = try sql"SELECT id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms FROM auth_users WHERE id = $user_id".query_opt<auth.User>()
+    match res {
+        .Some(opt_u) => opt_u,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn create_user_record(
+    email: str,
+    name: str,
+    email_verified: bool,
+) -> auth.User needs { sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let trimmed = email.trim()
+    let norm = auth.normalize_email(trimmed)
+    if norm.is_empty() || !norm.contains("@") {
+        fail auth.Error.BadRequest
+    }
+    let ts = auth.now_ms()
+    let uid = auth.random_id("usr")?
+    let display = if name.trim().is_empty() { trimmed.clone() } else { name.trim() }
+    let img: Option<str> = .None
+    match try sql"INSERT INTO auth_users(id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms) VALUES($uid, $trimmed, $norm, $email_verified, $display, $img, $ts, $ts)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    auth.User {
+        id: uid,
+        email: trimmed,
+        email_normalized: norm,
+        email_verified,
+        name: display,
+        image: .None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    }
+}
+
+/// Reclaims a pre-registered unverified local account upon trusted email ownership proof
+/// (`magic-link`, `email_verified=true` OAuth/SSO, or `password_reset`), purging all pre-verification
+/// DB credentials (passwords, sessions, pending challenges, 2FA/recovery codes, Passkeys, and API keys)
+/// so pre-verification DB credentials are invalidated (subject to the bounded short-lived cookie cache TTL
+/// in `DESIGN.md` §3.2) and a pre-registering attacker cannot lock out the mailbox owner via 2FA.
+pub fn reclaim_unverified_user_on_verified_login(
+    snap: auth.CatalogSnapshot,
+    existing: auth.User,
+) -> auth.User needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    if existing.email_verified {
+        return existing.clone()
+    }
+    let ts = auth.now_ms()
+    let uid = existing.id.clone()
+    if (try sql"DELETE FROM auth_accounts WHERE user_id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    auth.revoke_all_user_sessions(uid)?
+    if (try sql"DELETE FROM auth_verifications WHERE target_id = $uid AND consumed_at_ms IS NULL".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    if snap.has_plugin("two-factor") {
+        if (try sql"DELETE FROM auth_recovery_codes WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"DELETE FROM auth_two_factors WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+        if (try sql"UPDATE auth_users SET two_factor_enabled = ${false} WHERE id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("passkey") {
+        if (try sql"DELETE FROM auth_passkeys WHERE user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if snap.has_plugin("api-key") {
+        if (try sql"DELETE FROM auth_api_keys WHERE owner_user_id = $uid".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+    if (try sql"UPDATE auth_users SET email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    auth.User {
+        id: uid,
+        email: existing.email.clone(),
+        email_normalized: existing.email_normalized.clone(),
+        email_verified: true,
+        name: existing.name.clone(),
+        image: existing.image.clone(),
+        created_at_ms: existing.created_at_ms,
+        updated_at_ms: ts,
+    }
+}
+
+/// Detects whether an OAuth / SSO-OIDC callback originates from a web browser user agent
+/// (top-level `GET` redirect, `Cookie` jar, Fetch Metadata `Sec-Fetch-*` headers, or browser `User-Agent`).
+/// Browser callbacks MUST prove possession of the initiating `__Host-auth.oauth_state` cookie (`RFC 6749` §10.12);
+/// non-browser headless API callers receive JSON `{ user, session, token }` without `Set-Cookie` headers.
+pub fn is_browser_oauth_callback_request(req: http.Request, require_browser_cookie: bool) -> bool {
+    if require_browser_cookie
+        || req.header("Cookie").is_some()
+        || req.header("Sec-Fetch-Site").is_some()
+        || req.header("Sec-Fetch-Mode").is_some()
+        || req.header("Sec-Fetch-Dest").is_some() {
+        return true
+    }
+    match req.header("User-Agent") {
+        .Some(ua) => ua.trim().starts_with("Mozilla/"),
+        .None => false,
+    }
+}
+
+pub fn initial_org_extensions(active_org_id: Option<str>) -> Map<str, Map<str, Option<str>>> {
+    let exts: Map<str, Map<str, Option<str>>> = Map.new()
+    if active_org_id is .Some(oid) {
+        auth.set_session_ext(mut exts, "organization", "active_org_id", .Some(oid.clone()))
+    }
+    exts
+}
+
+pub fn issue_session_response_with_cookies(
+    snap: auth.CatalogSnapshot,
+    status: u16,
+    user: auth.User,
+    mfa_verified_at_ms: Option<i64>,
+    active_org_id: Option<str>,
+    set_browser_cookies: bool,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let config = auth.Settings.get()
+    let ts = auth.now_ms()
+    let exts = initial_org_extensions(active_org_id)
+    let (raw_tok, _rec, view) = auth.create_session(snap, user, mfa_verified_at_ms, exts)?
+    let body = SessionEnvelope {
+        user: user.clone(),
+        session: view.clone(),
+        token: raw_tok.clone(),
+    }
+    let resp = http.Response.json(status, body)
+    if !set_browser_cookies {
+        return resp
+    }
+    auth.attach_session_cookies(move resp, config, raw_tok, user, view, ts)
+}
+
+pub fn issue_session_response(
+    snap: auth.CatalogSnapshot,
+    status: u16,
+    user: auth.User,
+    mfa_verified_at_ms: Option<i64>,
+    active_org_id: Option<str>,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    issue_session_response_with_cookies(snap, status, user, mfa_verified_at_ms, active_org_id, true)?
+}
+
+pub fn user_has_two_factor_enabled(user_id: str) -> bool needs { sql.Db } fails { auth.Error } {
+    let tf_res: Option<Option<TwoFactorFlagRow>> = try sql"SELECT two_factor_enabled FROM auth_users WHERE id = $user_id".query_opt<TwoFactorFlagRow>()
+    match tf_res {
+        .Some(.Some(tf)) => tf.two_factor_enabled,
+        .Some(.None) => false,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+/// Checks `two_factor_enabled` when `two-factor` is composed into `Catalog`, issuing a `pending_2fa`
+/// challenge instead of a full session (`DESIGN.md` §§5.1, 5.3).
+pub fn issue_session_or_2fa_challenge(
+    snap: auth.CatalogSnapshot,
+    status: u16,
+    user: auth.User,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    if snap.has_plugin("two-factor") {
+        let uid = user.id.clone()
+        if user_has_two_factor_enabled(uid)? {
+            let chal_tok = auth.issue_verification(
+                user.email_normalized,
+                "two_factor_challenge",
+                .Some(uid),
+                .None,
+                300_000,
+            )?
+            return http.Response.json(200, TwoFactorChallengeEnvelope {
+                two_factor_required: true,
+                challenge_token: chal_tok,
+            })
+        }
+    }
+    issue_session_response(snap, status, user, .None, .None)?
+}
+
+/// Re-seals `__Host-auth.session_data` after mutating session state so subsequent cached `GET /session`
+/// reads match `?fresh=1` DB reads without stale state (`DESIGN.md` §3.2).
+pub fn refresh_cookie_session_if_needed(
+    move resp: http.Response,
+    snap: auth.CatalogSnapshot,
+    proof: auth.SignedInProof,
+    updated_rec: auth.SessionRecord,
+    ts: i64,
+) -> http.Response needs { auth.Settings, crypto.Crypto, std.sys.Random } {
+    if !proof.via_cookie() {
+        return resp
+    }
+    let view = auth.session_to_view(updated_rec, snap.session_ext_columns.view_of())
+    auth.attach_session_cookies(move resp, auth.Settings.get(), proof.raw_token(), proof.user(), view, ts)
+}

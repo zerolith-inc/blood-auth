@@ -1,0 +1,153 @@
+/// Composable `ProtectedAppRoutes` wrapping `Catalog` layer (`/api/app/*`) and preset `bundle`
+/// definitions (`CoreEpBundle`, `B2bOnlyBundle`, `Full10Bundle`) per `DESIGN.md` §§2.1, 7.
+namespace plugins
+
+@derive(std.Json)
+priv struct PublicAppEnvelope {
+    pub status: str,
+}
+
+@derive(std.Json)
+priv struct MeEnvelope {
+    pub actor: str,
+    pub user_id: Option<str>,
+    pub key_id: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ProjectsEnvelope {
+    pub org_id: str,
+    pub action: str,
+}
+
+priv fn eval_app_me() -> http.Response needs { auth.ActorContext } fails { auth.Error } {
+    match auth.ActorContext.current() {
+        .Anonymous => fail auth.Error.Unauthorized,
+        .Session { user, .. } => http.Response.json(200, MeEnvelope {
+            actor: "session",
+            user_id: .Some(user.id),
+            key_id: .None,
+        }),
+        .ApiKey { key_id, owner_user_id, .. } => http.Response.json(200, MeEnvelope {
+            actor: "api_key",
+            user_id: .Some(owner_user_id),
+            key_id: .Some(key_id),
+        }),
+    }
+}
+
+priv fn eval_app_step_up() -> http.Response needs { auth.StepUp } {
+    let proof = auth.StepUp.current()
+    http.Response.json(200, MeEnvelope {
+        actor: "step_up",
+        user_id: .Some(proof.user().id),
+        key_id: .None,
+    })
+}
+
+priv fn eval_app_projects(
+    snap: auth.CatalogSnapshot,
+    org_id: str,
+    permission: str,
+    action: str,
+) -> http.Response needs { auth.ActorContext, sql.Db } fails { auth.Error } {
+    if !snap.has_plugin("organization") {
+        fail auth.Error.NotFound
+    }
+    require_actor_org_permission(auth.ActorContext.current(), org_id, permission)?
+    http.Response.json(200, ProjectsEnvelope { org_id: org_id.clone(), action: action.clone() })
+}
+
+/// Protected sample application routes (`/api/app/*`) mounted as an `auth.Catalog` wrapping layer.
+pub layer ProtectedAppRoutes: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+} {
+    fn plugin_ids() -> Vec<str> { auth.Catalog.plugin_ids() }
+    fn schemas() -> Vec<auth.PluginSchema> { auth.Catalog.schemas() }
+    fn endpoints() -> Vec<auth.PluginEndpoint> { auth.Catalog.endpoints() }
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        b.add(.Get, "/api/app/public", auth.route_key(.Get, "/api/app/public"))?
+        b.add(.Get, "/api/app/me", auth.route_key(.Get, "/api/app/me"))?
+        b.add(.Get, "/api/app/step-up", auth.route_key(.Get, "/api/app/step-up"))?
+        b.add(.Get, "/api/app/orgs/{org_id}/projects", auth.route_key(.Get, "/api/app/orgs/{org_id}/projects"))?
+        b.add(.Delete, "/api/app/orgs/{org_id}/projects", auth.route_key(.Delete, "/api/app/orgs/{org_id}/projects"))?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.route_key(.Get, "/api/app/public") {
+            return .Some(http.Response.json(200, PublicAppEnvelope { status: "ok" }))
+        }
+        if route_id == auth.route_key(.Get, "/api/app/me") {
+            let verified = auth.authenticate_verified_actor(snap, req, true)?
+            let resp = provide { auth.ProvidedActor(verified) } { eval_app_me()? }
+            return .Some(resp)
+        }
+        if route_id == auth.route_key(.Get, "/api/app/step-up") {
+            let step_up = auth.require_step_up_db(snap, req)?
+            let resp = provide { auth.ProvidedStepUp(step_up) } { eval_app_step_up() }
+            return .Some(resp)
+        }
+        let r_proj_get = auth.route_key(.Get, "/api/app/orgs/{org_id}/projects")
+        let r_proj_del = auth.route_key(.Delete, "/api/app/orgs/{org_id}/projects")
+        if route_id == r_proj_get || route_id == r_proj_del {
+            let .Some(org_id) = req.param(0) else { fail auth.Error.BadRequest }
+            let perm = if route_id == r_proj_get { "projects:read" } else { "projects:delete" }
+            let act = if route_id == r_proj_get { "list" } else { "delete" }
+            let verified = auth.authenticate_verified_actor(snap, req, false)?
+            let resp = provide { auth.ProvidedActor(verified) } {
+                eval_app_projects(snap, org_id, perm, act)?
+            }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}
+
+/// Minimal Core + `email-password` composition bundle (`core_ep`).
+pub bundle CoreEpBundle = {
+    auth.NoApiKeyHook,
+    auth.Core,
+    EmailPasswordPlugin,
+    ProtectedAppRoutes,
+}
+
+/// B2B multi-tenant RBAC + API key + SSO composition bundle (`b2b_only`).
+pub bundle B2bOnlyBundle = {
+    LiveApiKeyHook,
+    OrgLive,
+    auth.Core,
+    EmailPasswordPlugin,
+    OrganizationPlugin,
+    TeamPlugin,
+    RolePlugin,
+    ApiKeyPlugin,
+    SsoPlugin,
+    ProtectedAppRoutes,
+}
+
+/// Full 10-plugin composition bundle (`full_10`).
+pub bundle Full10Bundle = {
+    LiveApiKeyHook,
+    OrgLive,
+    auth.Core,
+    EmailPasswordPlugin,
+    OAuthPlugin,
+    MagicLinkPlugin,
+    TwoFactorPlugin,
+    PasskeyPlugin,
+    OrganizationPlugin,
+    TeamPlugin,
+    RolePlugin,
+    ApiKeyPlugin,
+    SsoPlugin,
+    ProtectedAppRoutes,
+}

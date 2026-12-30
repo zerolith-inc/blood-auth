@@ -1,0 +1,432 @@
+/// `AuthManifest` (`schema_version: 1`) representation, `Catalog` manifest extraction,
+/// `EndpointSpec.id`-derived route registration, and single-path plugin-agnostic TypeScript 7
+/// client code generator (`pkg/auth`).
+namespace auth
+
+@derive(std.Json, Eq, Show)
+pub struct FieldSpec {
+    pub name: str,
+    pub r#type: str,
+    pub required: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EndpointHandoffSpec {
+    pub discriminator_field: str,
+    pub challenge_fields: Vec<FieldSpec>,
+    pub success_fields: Vec<FieldSpec>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EndpointSpec {
+    pub id: str,
+    pub r#namespace: str,
+    pub action: str,
+    pub method: str,
+    pub path: str,
+    pub request_fields: Vec<FieldSpec>,
+    pub response_fields: Vec<FieldSpec>,
+    @std.Json(omit_empty)
+    pub handoff: Option<EndpointHandoffSpec> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionExtFieldSpec {
+    pub r#type: str,
+    pub nullable: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginSessionExtSpec {
+    pub fields: Map<str, SessionExtFieldSpec>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Manifest {
+    pub schema_version: u32,
+    pub base_path: str,
+    pub plugins: Vec<str>,
+    pub session_extensions: Map<str, PluginSessionExtSpec>,
+    pub endpoints: Vec<EndpointSpec>,
+}
+
+pub fn req_field(name: str, field_type: str) -> FieldSpec {
+    FieldSpec { name: name.clone(), r#type: field_type.clone(), required: true }
+}
+
+pub fn opt_field(name: str, field_type: str) -> FieldSpec {
+    FieldSpec { name: name.clone(), r#type: field_type.clone(), required: false }
+}
+
+pub fn plain_endpoint(spec: EndpointSpec) -> PluginEndpoint {
+    PluginEndpoint { spec: spec.clone(), handoff_tag: .None }
+}
+
+pub fn handoff_endpoint(spec: EndpointSpec, tag: str) -> PluginEndpoint {
+    PluginEndpoint { spec: spec.clone(), handoff_tag: .Some(tag.clone()) }
+}
+
+@overflow(wrap)
+priv fn fnv1a_32(text: str) -> u32 {
+    let h: u32 = 0x811c_9dc5u32
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u32()) * 0x0100_0193u32
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+/// Deterministic FNV-1a 32-bit route identifier for non-manifest routes (Core `/session`, OAuth GET redirects, app routes).
+pub fn route_key(method: http.Method, full_path: str) -> u32 {
+    fnv1a_32("route:${http.method_name(method)} $full_path")
+}
+
+/// Deterministic FNV-1a 32-bit route identifier derived solely from `EndpointSpec.id`, guaranteeing
+/// that `RouterBuilder` registration and `Catalog.dispatch` never duplicate HTTP methods or paths.
+pub fn endpoint_id_key(endpoint_id: str) -> u32 {
+    fnv1a_32("ep:$endpoint_id")
+}
+
+priv fn method_from_name(name: str) -> http.Method {
+    if name == "GET" { return .Get }
+    if name == "PUT" { return .Put }
+    if name == "PATCH" { return .Patch }
+    if name == "DELETE" { return .Delete }
+    .Post
+}
+
+/// Registers every declarative `PluginEndpoint` in `endpoints` under `base_path`, deriving `route_id` from `ep.spec.id`.
+pub fn register_plugin_endpoints(
+    mut b: http.RouterBuilder,
+    base_path: str,
+    endpoints: [PluginEndpoint],
+) fails { http.RouteConflict } {
+    for i in 0..endpoints.len() {
+        let m = method_from_name(endpoints[i].spec.method)
+        let full = "$base_path${endpoints[i].spec.path}"
+        b.add(m, full, endpoint_id_key(endpoints[i].spec.id))?
+    }
+}
+
+pub fn catalog_snapshot() -> CatalogSnapshot needs { Catalog } {
+    CatalogSnapshot {
+        plugin_ids: Catalog.plugin_ids(),
+        session_ext_columns: Catalog.session_ext_columns(),
+        endpoints: Catalog.endpoints(),
+        handoffs: Catalog.handoffs(),
+    }
+}
+
+pub fn catalog_schemas() -> Vec<PluginSchema> needs { Catalog } {
+    Catalog.schemas()
+}
+
+priv fn find_handoff(handoffs: [ChallengeHandoff], tag: str) -> Option<ChallengeHandoff> {
+    for i in 0..handoffs.len() {
+        if handoffs[i].tag == tag {
+            return .Some(handoffs[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn build_manifest_from_snapshot(base_path: str, snap: CatalogSnapshot) -> Manifest fails { Error } {
+    let seen_plugins: Set<str> = Set.new()
+    for i in 0..snap.plugin_ids.len() {
+        let pid = snap.plugin_ids[i].clone()
+        if seen_plugins.contains(pid) {
+            fail Error.Conflict
+        }
+        let _ = seen_plugins.insert(move pid)
+    }
+
+    let ext_map: Map<str, PluginSessionExtSpec> = Map.new()
+    for i in 0..snap.session_ext_columns.len() {
+        let col = snap.session_ext_columns[i].clone()
+        if !seen_plugins.contains(col.plugin_id) {
+            fail Error.BadRequest
+        }
+        let existing = ext_map.lookup(col.plugin_id.clone()) ?? PluginSessionExtSpec { fields: Map.new() }
+        existing.fields.insert(col.field_name, SessionExtFieldSpec { r#type: "string", nullable: true })
+        ext_map.insert(col.plugin_id, move existing)
+    }
+
+    let seen_eps: Set<str> = Set.new()
+    let resolved_eps: Vec<EndpointSpec> = []
+    let handoffs_view = snap.handoffs.view_of()
+    for i in 0..snap.endpoints.len() {
+        let pep = snap.endpoints[i].clone()
+        let ep = pep.spec
+        if seen_eps.contains(ep.id) {
+            fail Error.Conflict
+        }
+        let _ = seen_eps.insert(ep.id.clone())
+        let active_handoff: Option<ChallengeHandoff> = match pep.handoff_tag {
+            .Some(tag) => find_handoff(handoffs_view, tag),
+            .None => .None,
+        }
+        if active_handoff is .Some(h) {
+            let merged_resp: Vec<FieldSpec> = [opt_field(h.discriminator_field, "boolean")]
+            for ci in 0..h.challenge_fields.len() {
+                merged_resp.push(opt_field(h.challenge_fields[ci].name, h.challenge_fields[ci].r#type))
+            }
+            for ri in 0..ep.response_fields.len() {
+                merged_resp.push(opt_field(ep.response_fields[ri].name, ep.response_fields[ri].r#type))
+            }
+            resolved_eps.push(EndpointSpec {
+                id: ep.id,
+                r#namespace: ep.r#namespace,
+                action: ep.action,
+                method: ep.method,
+                path: ep.path,
+                request_fields: ep.request_fields,
+                response_fields: merged_resp,
+                handoff: .Some(EndpointHandoffSpec {
+                    discriminator_field: h.discriminator_field,
+                    challenge_fields: h.challenge_fields,
+                    success_fields: ep.response_fields,
+                }),
+            })
+        } else {
+            resolved_eps.push(move ep)
+        }
+    }
+
+    Manifest {
+        schema_version: 1,
+        base_path: base_path.clone(),
+        plugins: snap.plugin_ids.clone(),
+        session_extensions: ext_map,
+        endpoints: resolved_eps,
+    }
+}
+
+pub fn catalog_manifest(base_path: str) -> Manifest needs { Catalog } fails { Error } {
+    build_manifest_from_snapshot(base_path, catalog_snapshot())?
+}
+
+priv fn ts_type_for(spec_type: str) -> str {
+    if spec_type == "string" { return "string" }
+    if spec_type == "number" { return "number" }
+    if spec_type == "boolean" { return "boolean" }
+    if spec_type == "string[]" { return "string[]" }
+    if spec_type == "User" { return "AuthUser" }
+    if spec_type == "Session" { return "AuthSession<GeneratedSessionExtensions>" }
+    if spec_type == "Organization" { return "AuthOrganization" }
+    if spec_type == "Organization[]" { return "AuthOrganization[]" }
+    if spec_type == "Team" { return "AuthTeam" }
+    if spec_type == "Team[]" { return "AuthTeam[]" }
+    if spec_type == "Member[]" { return "AuthMember[]" }
+    if spec_type == "Role" { return "AuthRole" }
+    if spec_type == "ApiKey" { return "AuthApiKeyMeta" }
+    if spec_type == "ApiKey[]" { return "AuthApiKeyMeta[]" }
+    if spec_type == "Passkey" { return "AuthPasskeyMeta" }
+    if spec_type == "Passkey[]" { return "AuthPasskeyMeta[]" }
+    if spec_type == "SsoProvider" { return "AuthSsoProviderMeta" }
+    "string"
+}
+
+pub fn plugin_namespace_for(plugin_id: str) -> str {
+    let parts = plugin_id.split("-")
+    if parts.len() <= 1 {
+        return plugin_id.clone()
+    }
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let seg = parts[i]
+        if !seg.is_empty() {
+            let b0 = seg.byte(0)
+            let head_b: [u8; 1] = [if b0 >= 'a' && b0 <= 'z' { b0 - 32 } else { b0 }]
+            if (try std.bytes.to_str(head_b)) is .Ok(ch) {
+                out.push(ch)
+            }
+            if seg.len() > 1 {
+                out.push(seg[1..seg.len()])
+            }
+        }
+    }
+    out
+}
+
+priv fn render_handoff_union_ts(handoff: EndpointHandoffSpec) -> str {
+    let ok_props: Vec<str> = ["readonly ${handoff.discriminator_field}?: false"]
+    for ci in 0..handoff.challenge_fields.len() {
+        ok_props.push("readonly ${handoff.challenge_fields[ci].name}?: undefined")
+    }
+    for ri in 0..handoff.success_fields.len() {
+        let rf = handoff.success_fields[ri].clone()
+        let ropt = if rf.required { "" } else { "?" }
+        let rf_ts = ts_type_for(rf.r#type)
+        ok_props.push("readonly ${rf.name}$ropt: $rf_ts")
+    }
+
+    let ch_props: Vec<str> = ["readonly ${handoff.discriminator_field}: true"]
+    for ci in 0..handoff.challenge_fields.len() {
+        let cf = handoff.challenge_fields[ci].clone()
+        let copt = if cf.required { "" } else { "?" }
+        let cf_ts = ts_type_for(cf.r#type)
+        ch_props.push("readonly ${cf.name}$copt: $cf_ts")
+    }
+    for ri in 0..handoff.success_fields.len() {
+        ch_props.push("readonly ${handoff.success_fields[ri].name}?: undefined")
+    }
+
+    let ok_joined = std.text.join(ok_props, "; ")
+    let ch_joined = std.text.join(ch_props, "; ")
+    "Promise<{ $ok_joined } | { $ch_joined }>"
+}
+
+/// Renders a strictly typed, zero-`any` TypeScript 7 client module directly from `manifest` (`DESIGN.md` §6).
+pub fn generate_typescript_client(manifest: Manifest) -> str {
+    let out = "// Auto-generated by blood-auth generate-client. Do not edit.\n"
+    out.push("import {\n")
+    out.push("  AuthTransport,\n")
+    out.push("  type AuthClientOptions,\n")
+    out.push("  type AuthUser,\n")
+    out.push("  type AuthSession,\n")
+    out.push("  type AuthOrganization,\n")
+    out.push("  type AuthTeam,\n")
+    out.push("  type AuthMember,\n")
+    out.push("  type AuthRole,\n")
+    out.push("  type AuthApiKeyMeta,\n")
+    out.push("  type AuthPasskeyMeta,\n")
+    out.push("  type AuthSsoProviderMeta,\n")
+    out.push("} from \"@zerolith/blood-auth-client\";\n\n")
+
+    out.push("export interface GeneratedSessionExtensions {\n")
+    let ext_pids = manifest.session_extensions.keys_view()
+    for i in 0..ext_pids.len() {
+        let pid = ext_pids[i].clone()
+        if manifest.session_extensions.lookup(pid.clone()) is .Some(ext_spec) {
+            let prop_key = ext_wire_key(pid)
+            let f_keys = ext_spec.fields.keys_view()
+            let f_parts: Vec<str> = []
+            for fi in 0..f_keys.len() {
+                let fname = f_keys[fi].clone()
+                if ext_spec.fields.lookup(fname.clone()) is .Some(fspec) {
+                    let base_ts = ts_type_for(fspec.r#type)
+                    let null_part = if fspec.nullable { " | null" } else { "" }
+                    f_parts.push("readonly $fname: $base_ts$null_part")
+                }
+            }
+            let joined_ext = std.text.join(f_parts, "; ")
+            out.push("  readonly $prop_key?: { $joined_ext };\n")
+        }
+    }
+    out.push("}\n\n")
+
+    out.push("export interface GeneratedAuthClient {\n")
+    out.push("  setBearerToken(token: string | null): void;\n")
+    out.push("  getBearerToken(): string | null;\n")
+    out.push("  getSession(options?: { readonly fresh?: boolean }): Promise<{ readonly user: AuthUser | null; readonly session: AuthSession<GeneratedSessionExtensions> | null }>;\n")
+    out.push("  signOut(): Promise<{ readonly ok: boolean }>;\n")
+
+    for pi in 0..manifest.plugins.len() {
+        let ns = plugin_namespace_for(manifest.plugins[pi])
+        out.push("  readonly ")
+        out.push(ns)
+        out.push(": {\n")
+        for ei in 0..manifest.endpoints.len() {
+            let ep = manifest.endpoints[ei].clone()
+            if ep.r#namespace == ns {
+                let has_req = false
+                let req_props: Vec<str> = []
+                for fi in 0..ep.request_fields.len() {
+                    let f = ep.request_fields[fi].clone()
+                    if f.required { has_req = true }
+                    let opt_mark = if f.required { "" } else { "?" }
+                    let f_ts = ts_type_for(f.r#type)
+                    req_props.push("readonly ${f.name}$opt_mark: $f_ts")
+                }
+                let param_sig = if ep.request_fields.is_empty() {
+                    "input?: Record<string, never>"
+                } else if has_req {
+                    let joined_req = std.text.join(req_props, "; ")
+                    "input: { $joined_req }"
+                } else {
+                    let joined_opt = std.text.join(req_props, "; ")
+                    "input?: { $joined_opt }"
+                }
+                let ret_sig = match ep.handoff {
+                    .Some(hspec) => render_handoff_union_ts(hspec),
+                    .None => {
+                        let resp_props: Vec<str> = []
+                        for rfi in 0..ep.response_fields.len() {
+                            let rf = ep.response_fields[rfi].clone()
+                            let ropt = if rf.required { "" } else { "?" }
+                            let rf_ts = ts_type_for(rf.r#type)
+                            resp_props.push("readonly ${rf.name}$ropt: $rf_ts")
+                        }
+                        let joined_resp = std.text.join(resp_props, "; ")
+                        "Promise<{ $joined_resp }>"
+                    },
+                }
+                out.push("    ")
+                out.push(ep.action)
+                out.push("(")
+                out.push(param_sig)
+                out.push("): ")
+                out.push(ret_sig)
+                out.push(";\n")
+            }
+        }
+        out.push("  };\n")
+    }
+    out.push("}\n\n")
+
+    out.push("export function createAuthClient(options: AuthClientOptions): GeneratedAuthClient {\n")
+    out.push("  const transport = new AuthTransport(options);\n")
+    out.push("  return {\n")
+    out.push("    setBearerToken(token: string | null): void { transport.setBearerToken(token); },\n")
+    out.push("    getBearerToken(): string | null { return transport.getBearerToken(); },\n")
+    out.push("    getSession(opts?: { readonly fresh?: boolean }) {\n")
+    out.push("      return transport.request(\"GET\", opts?.fresh ? \"/session?fresh=1\" : \"/session\");\n")
+    out.push("    },\n")
+    out.push("    signOut() {\n")
+    out.push("      return transport.request(\"POST\", \"/sign-out\", {});\n")
+    out.push("    },\n")
+    for pi in 0..manifest.plugins.len() {
+        let ns = plugin_namespace_for(manifest.plugins[pi])
+        out.push("    ")
+        out.push(ns)
+        out.push(": {\n")
+        for ei in 0..manifest.endpoints.len() {
+            let ep = manifest.endpoints[ei].clone()
+            if ep.r#namespace == ns {
+                out.push("      ")
+                out.push(ep.action)
+                if ep.request_fields.is_empty() {
+                    out.push("(_input?: Record<string, never>) {\n")
+                    out.push("        return transport.request(\"")
+                    out.push(ep.method)
+                    out.push("\", \"")
+                    out.push(ep.path)
+                    if ep.method == "GET" {
+                        out.push("\");\n")
+                    } else {
+                        out.push("\", {});\n")
+                    }
+                    out.push("      },\n")
+                } else {
+                    let has_req = false
+                    for fi in 0..ep.request_fields.len() {
+                        if ep.request_fields[fi].required { has_req = true }
+                    }
+                    let opt_param = if has_req { "input" } else { "input = {}" }
+                    out.push("(")
+                    out.push(opt_param)
+                    out.push(") {\n")
+                    out.push("        return transport.request(\"")
+                    out.push(ep.method)
+                    out.push("\", \"")
+                    out.push(ep.path)
+                    out.push("\", input);\n")
+                    out.push("      },\n")
+                }
+            }
+        }
+        out.push("    },\n")
+    }
+    out.push("  };\n")
+    out.push("}\n")
+    out
+}

@@ -1,0 +1,36 @@
+Package {
+    name: "auth.openssl"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "crypto", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_auth_ossl_ctx_new",
+            "blood_auth_ossl_ctx_free",
+            "blood_auth_ossl_hmac",
+            "blood_auth_ossl_pbkdf2_sha256",
+            "blood_auth_ossl_argon2id",
+            "blood_auth_ossl_ed25519_public_key",
+            "blood_auth_ossl_ed25519_sign",
+            "blood_auth_ossl_ed25519_verify",
+            "blood_auth_ossl_aes_gcm_seal",
+            "blood_auth_ossl_aes_gcm_open",
+            "blood_auth_ossl_es256_verify",
+            "blood_auth_ossl_rs256_verify",
+            "blood_auth_ossl_ps256_verify",
+        ]
+        linux: Link {
+            c_sources: ["crypto_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["crypto"]
+        }
+        macos: Link {
+            c_sources: ["crypto_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["crypto"]
+        }
+    }
+}
