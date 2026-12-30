@@ -445,15 +445,15 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
 
         # Table-driven RBAC guard check across ALL 10 admin endpoints for BOTH plain member Charlie AND outsider Mallory!
         admin_endpoints_table = [
-            ("/api/auth/organization/invite", {"org_id": org_id, "email": "escalate@acme.test", "role": "owner"}),
-            ("/api/auth/organization/remove-member", {"org_id": org_id, "user_id": alice["user"]["id"]}),
+            ("/api/auth/organization/invite", {"org_id": org_id, "email": "escalate@acme.test", "role": "member"}),
+            ("/api/auth/organization/remove-member", {"org_id": org_id, "user_id": bob["user"]["id"]}),
             ("/api/auth/team/create", {"org_id": org_id, "name": "Rogue", "slug": "rogue"}),
             ("/api/auth/team/add-member", {"org_id": org_id, "team_id": team_id, "user_id": charlie["user"]["id"]}),
             ("/api/auth/team/remove-member", {"org_id": org_id, "team_id": team_id, "user_id": bob["user"]["id"]}),
             ("/api/auth/role/create", {"org_id": org_id, "name": "rogue_role", "permissions": ["projects:delete"]}),
             ("/api/auth/role/update", {"org_id": org_id, "name": "project_ops", "permissions": ["projects:delete"]}),
-            ("/api/auth/role/assign", {"org_id": org_id, "user_id": charlie["user"]["id"], "role": "owner"}),
-            ("/api/auth/sso/register", {"org_id": org_id, "kind": "saml", "domain": "rogue.test", "default_role": "owner"}),
+            ("/api/auth/role/assign", {"org_id": org_id, "user_id": charlie["user"]["id"], "role": "project_ops"}),
+            ("/api/auth/sso/register", {"org_id": org_id, "kind": "saml", "domain": "rogue.test", "default_role": "member"}),
             ("/api/auth/sso/verify-domain", {"provider_id": provider_id, "token": domain_verify_token}),
         ]
         for actor_label, unpriv_hdr in (("member", h_charlie), ("outsider", h_mallory)):
@@ -567,8 +567,11 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         assert code_saml_replay in (400, 401, 403, 409), f"SAML AssertionID replay accepted: {code_saml_replay}"
 
         # Full-database plaintext audit across all B2B / API-key / invitation / SSO tables!
-        raw_key_secret = raw_key.rsplit("_", 1)[-1]
-        charlie_key_secret = ak_charlie["key"].rsplit("_", 1)[-1]
+        ak_id = ak.get("id") or ak.get("api_key", {}).get("id")
+        assert ak_id and f"{ak_id}_" in raw_key, f"API key does not follow <prefix><id>_<secret> format: {ak}"
+        raw_key_secret = raw_key.split(f"{ak_id}_", 1)[1]
+        assert f"{ck_id}_" in ak_charlie["key"], f"API key does not follow <prefix><id>_<secret> format: {ak_charlie}"
+        charlie_key_secret = ak_charlie["key"].split(f"{ck_id}_", 1)[1]
         audit_db_no_plaintext_secrets(
             db_url,
             [
@@ -578,7 +581,7 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
                 domain_verify_token, saml_login["token"],
             ],
             required_hashes=[
-                ("auth_api_keys", "key_hash", (raw_key_secret, raw_key)),
+                ("auth_api_keys", "key_hash", raw_key_secret),
             ],
         )
 

@@ -19,17 +19,16 @@ import psycopg
 def audit_db_no_plaintext_secrets(
     db_url: str,
     raw_secrets: list[str],
-    required_hashes: list[tuple[str, str, str | tuple[str, ...]]] = (),
+    required_hashes: list[tuple[str, str, str]] = (),
 ) -> None:
     non_empty_secrets = [s for s in raw_secrets if s]
     cells: list[str] = []
 
     def check_hashes(fetch_col_fn) -> None:
-        for tbl, col, candidate_spec in required_hashes:
-            candidates = (candidate_spec,) if isinstance(candidate_spec, str) else candidate_spec
-            wants = {hashlib.sha256(c.encode()).hexdigest() for c in candidates if c}
+        for tbl, col, raw_val in required_hashes:
+            want = hashlib.sha256(raw_val.encode()).hexdigest()
             got = set(fetch_col_fn(tbl, col))
-            if not (wants & got):
+            if want not in got:
                 raise AssertionError(f"Expected SHA-256 hash of secret missing from {tbl}.{col}")
 
     if db_url.startswith("sqlite://"):

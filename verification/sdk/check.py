@@ -207,16 +207,17 @@ def validate_manifest(manifest: dict) -> None:
             raise ValueError(f"incomplete_plugin_routes:{pid}:{sorted(missing_routes)}")
         for route_key, (must_req, allowed_opt) in req_map.items():
             actual_specs = observed_routes[route_key]
-            allowed_all = {**must_req, **allowed_opt}
             for req_name, req_type in must_req.items():
                 if actual_specs.get(req_name) != (req_type, True):
                     raise ValueError(f"invalid_required_field:{route_key}:{req_name}:got={actual_specs.get(req_name)}")
             for fname, (ftype, freq) in actual_specs.items():
-                if fname not in allowed_all:
-                    if freq:
-                        raise ValueError(f"unexpected_required_field:{route_key}:{fname}")
-                elif ftype != allowed_all[fname]:
-                    raise ValueError(f"mismatched_field_type:{route_key}:{fname}:{ftype}!={allowed_all[fname]}")
+                if fname in must_req:
+                    continue
+                if fname in allowed_opt:
+                    if (ftype, freq) != (allowed_opt[fname], False):
+                        raise ValueError(f"invalid_optional_field:{route_key}:{fname}:got={(ftype, freq)}")
+                elif freq:
+                    raise ValueError(f"unexpected_required_field:{route_key}:{fname}")
 
 
 def run_tsc_check(workdir: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -548,7 +549,7 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
         ["pnpm", "--dir", str(ts_dir), "exec", "oxlint", "--deny-warnings"],
         ["pnpm", "--dir", str(ts_dir), "exec", "oxfmt", "--check"],
         ["pnpm", "--dir", str(ts_dir), "exec", "fallow", "dead-code", "--no-cache"],
-        ["pnpm", "--dir", str(ts_dir), "exec", "vitest", "run"],
+        ["pnpm", "--dir", str(ts_dir), "exec", "vitest", "run", "--passWithNoTests=false"],
     ):
         subprocess.run(tool_cmd, check=True, timeout=120)
 

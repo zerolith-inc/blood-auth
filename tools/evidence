@@ -31,7 +31,7 @@ def is_product_path(path: str) -> bool:
     return (
         path.startswith(("pkg/", "ts/"))
         or Path(path).name in {"workspace.blood", "package.blood", "package.lock", "package.json", "pnpm-lock.yaml"}
-        or path.endswith((".blood", ".ts", ".tsx", ".js", ".mjs", ".cjs"))
+        or path.endswith((".blood", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"))
     )
 
 
