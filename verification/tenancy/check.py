@@ -28,6 +28,14 @@ SAML_NS = "urn:oasis:names:tc:SAML:2.0:assertion"
 SAMLP_NS = "urn:oasis:names:tc:SAML:2.0:protocol"
 
 
+def iso_utc(unix_sec: int) -> str:
+    return dt.datetime.fromtimestamp(unix_sec, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(text: str) -> int:
+    return int(dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp())
+
+
 def generate_idp_credentials() -> tuple[rsa.RSAPrivateKey, bytes, bytes]:
     sk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "idp.acme.test")])
@@ -58,16 +66,19 @@ def build_signed_saml_assertion(
     not_before: int,
     not_on_or_after: int,
 ) -> tuple[str, str]:
+    issue_ts = iso_utc(not_before)
+    nb_ts = iso_utc(not_before)
+    noa_ts = iso_utc(not_on_or_after)
     unsigned_assertion = (
-        f'<saml:Assertion xmlns:saml="{SAML_NS}" ID="{assertion_id}" IssueInstant="2026-12-30T00:00:00Z" Version="2.0">'
+        f'<saml:Assertion xmlns:saml="{SAML_NS}" ID="{assertion_id}" IssueInstant="{issue_ts}" Version="2.0">'
         f"<saml:Issuer>{issuer}</saml:Issuer>"
         f"<saml:Subject>"
         f'<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{email}</saml:NameID>'
         f'<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">'
-        f'<saml:SubjectConfirmationData NotOnOrAfter="{not_on_or_after}" Recipient="{recipient}"/>'
+        f'<saml:SubjectConfirmationData NotOnOrAfter="{noa_ts}" Recipient="{recipient}"/>'
         f"</saml:SubjectConfirmation>"
         f"</saml:Subject>"
-        f'<saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{not_on_or_after}">'
+        f'<saml:Conditions NotBefore="{nb_ts}" NotOnOrAfter="{noa_ts}">'
         f"<saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction>"
         f"</saml:Conditions>"
         f"</saml:Assertion>"
@@ -149,9 +160,10 @@ def ref_verify_saml_response(
         or (aud_el.text or "").strip() != expected_audience
     ):
         raise ValueError("claim_mismatch")
-    nb = int(cond_el.get("NotBefore", "0"))
-    noa = int(cond_el.get("NotOnOrAfter", "0"))
-    if not (nb <= now_sec < noa):
+    nb = parse_iso_utc(cond_el.get("NotBefore", ""))
+    noa = parse_iso_utc(cond_el.get("NotOnOrAfter", ""))
+    scd_noa = parse_iso_utc(scd_el.get("NotOnOrAfter", ""))
+    if not (nb <= now_sec < noa and now_sec < scd_noa):
         raise ValueError("assertion_expired")
     email = (nid_el.text or "").strip().lower()
     if email.split("@")[-1] != expected_domain:
@@ -207,14 +219,16 @@ def build_xsw_attacks(rsa_sk: rsa.RSAPrivateKey, cert_pem: bytes, now_sec: int) 
         "https://app.example.test/api/auth/sso/saml/acs", "https://app.example.test",
         "employee@acme.test", now_sec - 60, now_sec + 300,
     )
+    evil_nb = iso_utc(now_sec - 60)
+    evil_noa = iso_utc(now_sec + 300)
     evil_unsigned = (
-        f'<saml:Assertion xmlns:saml="{SAML_NS}" ID="_assert_evil_1" IssueInstant="2026-12-30T00:00:00Z" Version="2.0">'
+        f'<saml:Assertion xmlns:saml="{SAML_NS}" ID="_assert_evil_1" IssueInstant="{evil_nb}" Version="2.0">'
         "<saml:Issuer>https://idp.acme.test</saml:Issuer>"
         '<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">ceo@acme.test</saml:NameID>'
         '<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">'
-        f'<saml:SubjectConfirmationData NotOnOrAfter="{now_sec + 300}" Recipient="https://app.example.test/api/auth/sso/saml/acs"/>'
+        f'<saml:SubjectConfirmationData NotOnOrAfter="{evil_noa}" Recipient="https://app.example.test/api/auth/sso/saml/acs"/>'
         "</saml:SubjectConfirmation></saml:Subject>"
-        f'<saml:Conditions NotBefore="{now_sec - 60}" NotOnOrAfter="{now_sec + 300}">'
+        f'<saml:Conditions NotBefore="{evil_nb}" NotOnOrAfter="{evil_noa}">'
         "<saml:AudienceRestriction><saml:Audience>https://app.example.test</saml:Audience></saml:AudienceRestriction></saml:Conditions>"
         "</saml:Assertion>"
     )
@@ -234,8 +248,17 @@ def verify_reference_and_mutations() -> dict[str, str]:
     now = 1_700_000_000
     good_xml, attacks = build_xsw_attacks(rsa_sk, cert_pem, now)
 
-    # Prove standard W3C Exclusive-C14N XML-DSig compatibility in Java 21 JSR-105 as well as signxml!
+    # Prove standard W3C Exclusive-C14N XML-DSig compatibility in Java 21 JSR-105 AND W3C XSD xs:dateTime compliance!
     verify_java_jsr105_interop(good_xml, pub_der)
+    cond_node = etree.fromstring(good_xml.encode()).find(f".//{{{SAML_NS}}}Conditions")
+    assert cond_node is not None
+    dt_xsd = etree.XMLSchema(etree.fromstring(
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="c"><xs:complexType>'
+        b'<xs:attribute name="NotBefore" type="xs:dateTime" use="required"/>'
+        b'<xs:attribute name="NotOnOrAfter" type="xs:dateTime" use="required"/>'
+        b"</xs:complexType></xs:element></xs:schema>"
+    ))
+    dt_xsd.assertValid(etree.Element("c", NotBefore=cond_node.get("NotBefore", ""), NotOnOrAfter=cond_node.get("NotOnOrAfter", "")))
 
     seen: set[str] = set()
     email = ref_verify_saml_response(
@@ -358,6 +381,36 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         assert http_json("GET", f"{base}/api/app/orgs/{org_id}/projects", headers=h_ak)[0] == 200
         assert http_json("GET", f"{base}/api/app/orgs/{org_id}/projects", headers=h_ak)[0] == 429
 
+        # API-key least-privilege intersection & bound-org isolation & revocation:
+        # 1. Charlie is a plain `member` (only projects:read, NOT projects:delete). Even if Charlie mints an API key
+        #    requesting `projects:delete`, effective permission MUST intersect with Charlie's member permissions -> 403!
+        _, _, charlie = http_json("POST", f"{base}/api/auth/email-password/sign-up", {"email": "charlie@acme.test", "password": "Password123!Strong", "name": "Charlie"}, headers=origin)
+        h_charlie = {"Authorization": f"Bearer {charlie['token']}"}
+        _, _, inv_c = http_json("POST", f"{base}/api/auth/organization/invite", {"org_id": org_id, "email": "charlie@acme.test", "role": "member"}, headers=h_alice)
+        assert http_json("POST", f"{base}/api/auth/organization/accept-invite", {"token": inv_c["token"]}, headers=h_charlie)[0] == 200
+        code_ck, _, ak_charlie = http_json(
+            "POST", f"{base}/api/auth/api-key/create",
+            {"name": "Over-Scoped Member Key", "org_id": org_id, "scopes": ["projects:read", "projects:delete"]},
+            headers=h_charlie,
+        )
+        assert code_ck in (200, 201), ak_charlie
+        h_ck = {"X-API-Key": ak_charlie["key"]}
+        assert http_json("GET", f"{base}/api/app/orgs/{org_id}/projects", headers=h_ck)[0] == 200
+        assert http_json("DELETE", f"{base}/api/app/orgs/{org_id}/projects", headers=h_ck)[0] == 403, (
+            "API key granted projects:delete beyond owner's member permissions!"
+        )
+        # 2. Bound-org check: key bound to org_id MUST NOT authorize access to a second org owned by Charlie!
+        _, _, org_b = http_json("POST", f"{base}/api/auth/organization/create", {"name": "Beta Org", "slug": "beta-org"}, headers=h_charlie)
+        org_b_id = org_b["organization"]["id"]
+        assert http_json("GET", f"{base}/api/app/orgs/{org_b_id}/projects", headers=h_ck)[0] == 403, (
+            "API key bound to org A authorized access on org B!"
+        )
+        # 3. Revoked API key MUST fail with 401!
+        ck_id = ak_charlie.get("id") or ak_charlie.get("api_key", {}).get("id")
+        assert ck_id, f"Missing API key id in create response: {ak_charlie}"
+        assert http_json("POST", f"{base}/api/auth/api-key/revoke", {"id": ck_id}, headers=h_charlie)[0] == 200
+        assert http_json("GET", f"{base}/api/app/orgs/{org_id}/projects", headers=h_ck)[0] == 401, "Revoked API key still accepted!"
+
         code, _, sso_reg = http_json(
             "POST", f"{base}/api/auth/sso/register",
             {
@@ -404,6 +457,44 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
                 headers=origin,
             )
             assert xsw_code in (400, 401, 403), f"SAML XSW attack {xsw_name} succeeded ({xsw_code}): {xsw_body}"
+
+        # Additional SAML cryptographic & claim negative controls (single-assertion signature tamper, rogue IdP key, expired, wrong audience, wrong email domain):
+        rogue_sk, rogue_cert, _ = generate_idp_credentials()
+        rogue_xml, _ = build_signed_saml_assertion(
+            rogue_sk, rogue_cert, "_assert_rogue_1", "https://idp.acme.test",
+            "https://app.example.test/api/auth/sso/saml/acs", "https://app.example.test",
+            "ceo@acme.test", now_sec - 60, now_sec + 300,
+        )
+        expired_xml, _ = build_signed_saml_assertion(
+            rsa_sk, cert_pem, "_assert_exp_1", "https://idp.acme.test",
+            "https://app.example.test/api/auth/sso/saml/acs", "https://app.example.test",
+            "employee@acme.test", now_sec - 600, now_sec - 60,
+        )
+        bad_aud_xml, _ = build_signed_saml_assertion(
+            rsa_sk, cert_pem, "_assert_aud_1", "https://idp.acme.test",
+            "https://app.example.test/api/auth/sso/saml/acs", "https://wrong-sp.example.test",
+            "employee@acme.test", now_sec - 60, now_sec + 300,
+        )
+        bad_dom_xml, _ = build_signed_saml_assertion(
+            rsa_sk, cert_pem, "_assert_dom_1", "https://idp.acme.test",
+            "https://app.example.test/api/auth/sso/saml/acs", "https://app.example.test",
+            "intruder@other.test", now_sec - 60, now_sec + 300,
+        )
+        tampered_single_xml = good_xml.replace("employee@acme.test", "ceo@acme.test")
+        for neg_label, neg_xml in (
+            ("tampered_nameid_digest", tampered_single_xml),
+            ("untrusted_rogue_idp_key", rogue_xml),
+            ("expired_conditions", expired_xml),
+            ("wrong_audience", bad_aud_xml),
+            ("mismatched_email_domain", bad_dom_xml),
+        ):
+            neg_b64 = base64.b64encode(neg_xml.encode("utf-8")).decode("ascii")
+            neg_code, _, neg_body = http_json(
+                "POST", f"{base}/api/auth/sso/saml/acs",
+                {"provider_id": provider_id, "saml_response_b64": neg_b64},
+                headers=origin,
+            )
+            assert neg_code in (400, 401, 403), f"SAML negative case {neg_label} succeeded ({neg_code}): {neg_body}"
 
         code_saml, _, saml_login = http_json(
             "POST", f"{base}/api/auth/sso/saml/acs",

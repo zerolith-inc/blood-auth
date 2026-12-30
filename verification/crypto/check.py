@@ -52,15 +52,17 @@ def ref_phc_verify(password: bytes, phc: str, min_m: int = 65536, min_t: int = 3
     if len(parts) == 6 and parts[1] == "argon2id" and parts[2] == "v=19":
         kv = dict(item.split("=") for item in parts[3].split(","))
         m_kib, t, p = int(kv["m"]), int(kv["t"]), int(kv["p"])
-        if m_kib > 262144 or t > 10 or p > 16:
+        if m_kib < 8192 or m_kib > 262144 or t < 1 or t > 10 or p < 1 or p > 16:
             raise ValueError("params_exceed_ceiling")
         try:
             Argon2id.verify_phc_encoded(password, phc)
         except InvalidKey:
             return "Invalid"
-        return "NeedsRehash" if (m_kib < min_m or t < min_t) else "Valid"
+        return "NeedsRehash" if (m_kib < min_m or t < min_t or p < 4) else "Valid"
     if len(parts) == 5 and parts[1] == "pbkdf2-sha256":
         iters = int(parts[2].split("=")[1])
+        if iters < 10000 or iters > 2000000:
+            raise ValueError("params_exceed_ceiling")
         salt = b64_std_decode(parts[3])
         expected = b64_std_decode(parts[4])
         actual = PBKDF2HMAC(algorithm=hashes.SHA256(), length=len(expected), salt=salt, iterations=iters).derive(password)
@@ -129,7 +131,22 @@ def build_vectors(stress: bool) -> list[dict]:
         {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": pbkdf2_strong, "expect": "Valid"},
         {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": pbkdf2_weak, "expect": "NeedsRehash"},
         {"op": "phc_verify", "password_b64": b64u_nopad(b"wrong-pbkdf2"), "phc": pbkdf2_strong, "expect": "Invalid"},
+        {"op": "phc_verify", "password_b64": b64u_nopad(b"A" * 129), "phc": phc_strong, "expect": "Rejected"},
+        {
+            "op": "phc_verify",
+            "password_b64": b64u_nopad(pw),
+            "phc": "$argon2id$v=19$m=524288,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "expect": "Rejected",
+        },
+        {
+            "op": "phc_verify",
+            "password_b64": b64u_nopad(pw),
+            "phc": "$pbkdf2-sha256$i=5000000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "expect": "Rejected",
+        },
         {"op": "phc_hash", "password_b64": b64u_nopad(fresh_pw), "expect": "Valid"},
+        {"op": "phc_hash", "password_b64": b64u_nopad(fresh_pw), "expect": "Valid"},
+        {"op": "phc_hash", "password_b64": b64u_nopad(b"A" * 129), "expect": "Rejected"},
     ])
 
     key = hashlib.sha256(b"blood-auth-master-secret-epoch-1").digest()
@@ -215,16 +232,27 @@ def verify_reference_and_mutations(vectors: list[dict]) -> dict[str, str]:
         op = vec["op"]
         if op == "phc_verify":
             pw = b64u_decode(vec["password_b64"])
-            res = ref_phc_verify(pw, vec["phc"])
-            assert res == vec["expect"], vec
-            if res == "NeedsRehash":
-                parts = vec["phc"].split("$")
-                if len(parts) > 1:
-                    rehashed_algs.add(parts[1])
+            if vec["expect"] == "Rejected":
+                rejected = False
+                try:
+                    ref_phc_verify(pw, vec["phc"])
+                except ValueError:
+                    rejected = True
+                assert rejected, vec
+            else:
+                res = ref_phc_verify(pw, vec["phc"])
+                assert res == vec["expect"], vec
+                if res == "NeedsRehash":
+                    parts = vec["phc"].split("$")
+                    if len(parts) > 1:
+                        rehashed_algs.add(parts[1])
         elif op == "phc_hash":
             pw = b64u_decode(vec["password_b64"])
-            generated = ref_phc_argon2id(pw, os.urandom(16))
-            assert ref_phc_verify(pw, generated) == "Valid"
+            if vec["expect"] == "Rejected":
+                assert len(pw) > 128
+            else:
+                generated = ref_phc_argon2id(pw, os.urandom(16))
+                assert ref_phc_verify(pw, generated) == "Valid"
         elif op == "aead_open":
             key = bytes.fromhex(vec["key_hex"])
             blob = b64u_decode(vec["sealed_b64"])
@@ -311,13 +339,29 @@ def run_product_adapter(adapter: Path, vectors: list[dict]) -> int:
     lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     if len(lines) != len(vectors):
         raise AssertionError(f"crypto-probe count mismatch: got {len(lines)}, expected {len(vectors)}")
+    seen_phc_hashes: set[str] = set()
     for idx, (vec, got) in enumerate(zip(vectors, lines)):
         op = vec["op"]
         if op == "phc_verify":
             if got.get("result") != vec["expect"]:
                 raise AssertionError(f"Vector {idx} ({op}): expected {vec['expect']}, got {got}")
         elif op == "phc_hash":
+            if vec["expect"] == "Rejected":
+                if got.get("result") != "Rejected":
+                    raise AssertionError(f"Vector {idx} ({op}): expected Rejected on overlong password, got {got}")
+                continue
             phc_out = got.get("phc", "")
+            parts = phc_out.split("$")
+            if len(parts) != 6 or parts[1] != "argon2id" or parts[2] != "v=19":
+                raise AssertionError(f"Vector {idx} ({op}): expected Argon2id v=19 PHC, got {got}")
+            kv = dict(item.split("=") for item in parts[3].split(","))
+            if int(kv.get("m", 0)) < 65536 or int(kv.get("t", 0)) < 3 or int(kv.get("p", 0)) < 4:
+                raise AssertionError(f"Vector {idx} ({op}): Argon2id cost below DESIGN floor (m=65536,t=3,p=4): {phc_out}")
+            if len(b64_std_decode(parts[4])) < 16 or len(b64_std_decode(parts[5])) != 32:
+                raise AssertionError(f"Vector {idx} ({op}): invalid Argon2id salt/tag byte length: {phc_out}")
+            if phc_out in seen_phc_hashes:
+                raise AssertionError(f"Vector {idx} ({op}): non-random salt reused across phc_hash calls: {phc_out}")
+            seen_phc_hashes.add(phc_out)
             pw = b64u_decode(vec["password_b64"])
             if ref_phc_verify(pw, phc_out) != "Valid":
                 raise AssertionError(f"Vector {idx} ({op}): product PHC failed independent Argon2id verification: {got}")

@@ -99,11 +99,11 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
   - プラグイン依存グラフをトポロジカルソート（閉路・未解決依存は拒否）し、未適用バージョンのみをトランザクション単位で適用する。
   - 適用済み `(plugin_id, version)` の `checksum`（正規化 DDL の SHA-256）が変化していた場合は `MigrationMismatch` で即座に失敗させる。
 - **Core テーブル（`plugin_id = "core"`, `version = 1`）**:
-  - `auth_users (id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms)`（`UNIQUE(email_normalized)`）
-  - `auth_sessions (id, user_id REFERENCES auth_users(id) ON DELETE CASCADE, token_hash UNIQUE, expires_at_ms, ip_address, user_agent, mfa_verified_at_ms, created_at_ms, updated_at_ms)`
-  - `auth_accounts (id, user_id REFERENCES auth_users(id) ON DELETE CASCADE, provider_id, account_id, password_hash, access_token_enc, refresh_token_enc, access_token_expires_at_ms, scope, created_at_ms, updated_at_ms)`（`UNIQUE(provider_id, account_id)`）
-  - `auth_verifications (id, identifier, kind, target_id, token_hash UNIQUE, payload_json, expires_at_ms, consumed_at_ms, created_at_ms)`
-- **Core 拡張カラム**: プラグインは `ColumnPatch` により `auth_users` または `auth_sessions` に `<plugin_id>_<col>` 形式の NULL 許容または DEFAULT 付きカラムを追加できる（例: `auth_users.two_factor_enabled`, `auth_sessions.org_active_id`, `auth_sessions.team_active_id`）。
+  - `auth_users (id TEXT PRIMARY KEY, email TEXT NOT NULL, email_normalized TEXT NOT NULL UNIQUE, email_verified BOOL NOT NULL DEFAULT FALSE, name TEXT NOT NULL, image TEXT, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL)`
+  - `auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, expires_at_ms BIGINT NOT NULL, ip_address TEXT, user_agent TEXT, mfa_verified_at_ms BIGINT, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL)`
+  - `auth_accounts (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, provider_id TEXT NOT NULL, account_id TEXT NOT NULL, password_hash TEXT, access_token_enc TEXT, refresh_token_enc TEXT, access_token_expires_at_ms BIGINT, scope TEXT, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL, UNIQUE(provider_id, account_id))`
+  - `auth_verifications (id TEXT PRIMARY KEY, identifier TEXT NOT NULL, kind TEXT NOT NULL, target_id TEXT, token_hash TEXT NOT NULL UNIQUE, payload_json TEXT, expires_at_ms BIGINT NOT NULL, consumed_at_ms BIGINT, created_at_ms BIGINT NOT NULL)`
+- **Core 拡張カラム**: プラグインは `ColumnPatch` により `auth_users` または `auth_sessions` にカラムを追加できる（`auth_users.two_factor_enabled BOOL NOT NULL DEFAULT FALSE`, `auth_sessions.org_active_id TEXT`, `auth_sessions.team_active_id TEXT`）。
 
 ---
 
@@ -127,7 +127,8 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
    - `POST /magic-link/verify`: `{ token }` → 原子的に単一消費し、`email_verified = true` 更新＋セッション発行（2FA 有効時は `pending_2fa` チャレンジへ遷移）
 
 4. **`two-factor`**
-   - テーブル: `auth_two_factors (user_id PRIMARY KEY, secret_enc, last_totp_step BIGINT, enabled_at_ms)`, `auth_recovery_codes (id, user_id, code_hash UNIQUE, used_at_ms)`
+   - テーブル: `auth_two_factors (user_id TEXT PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE, secret_enc TEXT NOT NULL, last_totp_step BIGINT NOT NULL, enabled_at_ms BIGINT)`, `auth_recovery_codes (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, code_hash TEXT NOT NULL UNIQUE, used_at_ms BIGINT)`
+   - Core 拡張: `auth_users.two_factor_enabled BOOL NOT NULL DEFAULT FALSE`
    - `POST /two-factor/setup`: `SignedIn` 必須 → AES-256-GCM 暗号化 TOTP シークレット仮保存＋ `otpauth://` URI と10個の単一消費リカバリーコード平文（一度限り）を返却
    - `POST /two-factor/enable`: `{ code }` → 初回 TOTP 検証成功で `two_factor_enabled = true` 化＋ `last_totp_step` 記録
    - `POST /two-factor/verify-totp`: `{ challenge_token, code }` → RFC 6238（30秒窓、`±1` step 許容）かつ **`step > last_totp_step` を原子的に更新して同一窓リプレイを拒否** し、`mfa_verified_at_ms = now` の本セッションを発行
@@ -135,37 +136,39 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
    - `POST /two-factor/disable`: `SignedIn` + `StepUp` 必須
 
 5. **`passkey` (WebAuthn)**
-   - テーブル: `auth_passkeys (id, user_id, name, credential_id UNIQUE, public_key_cose BYTEA/BLOB, alg BIGINT, sign_count BIGINT, backed_up BOOL, transports TEXT, created_at_ms, last_used_at_ms)`
+   - テーブル: `auth_passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, name TEXT NOT NULL, credential_id TEXT NOT NULL UNIQUE, public_key_cose BYTEA/BLOB NOT NULL, alg BIGINT NOT NULL, sign_count BIGINT NOT NULL, backed_up BOOL NOT NULL, transports TEXT NOT NULL, created_at_ms BIGINT NOT NULL, last_used_at_ms BIGINT)`
    - `POST /passkey/register/options` & `POST /passkey/register/verify`: `SignedIn` 必須。単一消費チャレンジ検証、`clientDataJSON`（`type == "webauthn.create"`, `origin` 完全一致, `challenge` 一致）、`authenticatorData`（`rpIdHash == SHA256(rp_id)`, `UP` ビット必須）、COSE 公開鍵抽出（`ES256 = -7`, `EdDSA = -8`, `RS256 = -257`）保存
    - `POST /passkey/authenticate/options` & `POST /passkey/authenticate/verify`: `type == "webauthn.get"`, `origin`, `challenge`, `rpIdHash`, `UP`（および設定に応じた `UV`）、`AsymmetricVerifier` による `authenticatorData || SHA256(clientDataJSON)` 署名検証、**`sign_count` 単調増加検査（クローン検知時は拒否）**、`UV` 成立時は `mfa_verified_at_ms = now`（`StepUp` 付与）でセッション発行
    - `GET /passkey/list` & `POST /passkey/delete`（`StepUp` 必須）
 
 6. **`organization`**
-   - テーブル: `auth_organizations (id, name, slug UNIQUE, created_at_ms)`, `auth_members (id, org_id, user_id, roles_json, created_at_ms, UNIQUE(org_id, user_id))`, `auth_invitations (id, org_id, email_normalized, role, token_hash UNIQUE, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms)`
+   - テーブル: `auth_organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, created_at_ms BIGINT NOT NULL)`, `auth_members (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES auth_organizations(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, roles_json TEXT NOT NULL, created_at_ms BIGINT NOT NULL, UNIQUE(org_id, user_id))`, `auth_invitations (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES auth_organizations(id) ON DELETE CASCADE, email_normalized TEXT NOT NULL, role TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, inviter_user_id TEXT NOT NULL, expires_at_ms BIGINT NOT NULL, accepted_at_ms BIGINT, revoked_at_ms BIGINT)`
+   - Core 拡張: `auth_sessions.org_active_id TEXT`
    - エンドポイント: `POST /organization/create`（作成者を `owner` として登録しアクティブ組織に設定）、`GET /organization/list`、`POST /organization/set-active`（メンバーシップ検証後に `auth_sessions.org_active_id` 更新）、`POST /organization/invite`、`POST /organization/accept-invite`、`GET /organization/members`、`POST /organization/remove-member`（対象メンバーの同組織チーム所属とアクティブ組織状態も連動解除）
 
 7. **`team`**（`organization` 依存）
-   - テーブル: `auth_teams (id, org_id REFERENCES auth_organizations(id) ON DELETE CASCADE, name, slug, created_at_ms, UNIQUE(org_id, slug))`, `auth_team_members (id, team_id REFERENCES auth_teams(id) ON DELETE CASCADE, org_id, user_id, created_at_ms, UNIQUE(team_id, user_id))`
+   - テーブル: `auth_teams (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES auth_organizations(id) ON DELETE CASCADE, name TEXT NOT NULL, slug TEXT NOT NULL, created_at_ms BIGINT NOT NULL, UNIQUE(org_id, slug))`, `auth_team_members (id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES auth_teams(id) ON DELETE CASCADE, org_id TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, created_at_ms BIGINT NOT NULL, UNIQUE(team_id, user_id))`
+   - Core 拡張: `auth_sessions.team_active_id TEXT`
    - エンドポイント: `POST /team/create`、`GET /team/list`、`POST /team/add-member`（**対象ユーザーが同一 `org_id` の `auth_members` に存在しない場合は `403` で拒否**）、`POST /team/remove-member`、`POST /team/set-active`
 
 8. **`role`**（`organization` 依存、RBAC）
-   - テーブル: `auth_org_roles (id, org_id REFERENCES auth_organizations(id) ON DELETE CASCADE, name, permissions_json, created_at_ms, UNIQUE(org_id, name))`
+   - テーブル: `auth_org_roles (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES auth_organizations(id) ON DELETE CASCADE, name TEXT NOT NULL, permissions_json TEXT NOT NULL, created_at_ms BIGINT NOT NULL, UNIQUE(org_id, name))`
    - 組み込みロール（`owner`, `admin`, `member`）のコード定義権限マップと、組織ごとの DB カスタムロールを統合評価する。
    - エンドポイント: `POST /role/create`、`POST /role/update`、`POST /role/assign`、`POST /role/check`（`{ org_id, permission }` → `{ allowed: bool }`）
 
 9. **`api-key`**
-   - テーブル: `auth_api_keys (id, name, key_prefix, key_hash UNIQUE, owner_user_id, org_id, scopes_json, rate_limit_max BIGINT, rate_limit_window_ms BIGINT, expires_at_ms, revoked_at_ms, last_used_at_ms, created_at_ms)`
+   - テーブル: `auth_api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, key_prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, owner_user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, org_id TEXT, scopes_json TEXT NOT NULL, rate_limit_max BIGINT, rate_limit_window_ms BIGINT, expires_at_ms BIGINT, revoked_at_ms BIGINT, last_used_at_ms BIGINT, created_at_ms BIGINT NOT NULL)`
    - エンドポイント: `POST /api-key/create`（平文キー `<prefix><id>_<secret>` を一度だけ返却、DB は SHA-256 のみ）、`GET /api-key/list`（秘密部非含有）、`POST /api-key/revoke`、`POST /api-key/verify`
    - レート制限設定があるキーは時間窓あたりのリクエスト上限超過時に `429 rate_limited` を返す。
 
 10. **`sso`**（Enterprise OIDC & SAML 2.0、`organization` 依存）
-    - テーブル: `auth_sso_providers (id, org_id REFERENCES auth_organizations(id) ON DELETE CASCADE, kind, domain UNIQUE, domain_verified BOOL, domain_token_hash, oidc_issuer, oidc_client_id, oidc_client_secret_enc, oidc_jwks_json, saml_entity_id, saml_sso_url, saml_idp_cert_pem, saml_sp_acs_url, default_role, created_at_ms)`, `auth_sso_replay (assertion_id PRIMARY KEY, provider_id, expires_at_ms)`
+    - テーブル: `auth_sso_providers (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES auth_organizations(id) ON DELETE CASCADE, kind TEXT NOT NULL, domain TEXT NOT NULL UNIQUE, domain_verified BOOL NOT NULL DEFAULT FALSE, domain_token_hash TEXT, oidc_issuer TEXT, oidc_client_id TEXT, oidc_client_secret_enc TEXT, oidc_jwks_json TEXT, saml_entity_id TEXT, saml_sso_url TEXT, saml_idp_cert_pem TEXT, saml_sp_acs_url TEXT, default_role TEXT NOT NULL, created_at_ms BIGINT NOT NULL)`, `auth_sso_replay (assertion_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL REFERENCES auth_sso_providers(id) ON DELETE CASCADE, expires_at_ms BIGINT NOT NULL)`
     - エンドポイント:
       - `POST /sso/register`（組織 `owner`/`admin` 必須、初期 `domain_verified = false`）
       - `POST /sso/verify-domain`（ドメイン検証トークン照合後に `domain_verified = true` 化。**未検証ドメインでは自動 SSO ルーティングおよび JIT 組織参加を一切許可しない**）
       - `POST /sso/authorize`（メールアドレスまたは `domain` から検証済み SSO プロバイダを解決し OIDC / SAML AuthnRequest URL を生成）
       - `POST /sso/oidc/callback`（OIDC `state` + PKCE + `id_token` 署名・クレーム検証 ＋ メールドメイン一致検証 ＋ JIT `auth_members` 登録）
-      - `POST /sso/saml/acs`（SAMLResponse Base64 検証: Exclusive XML Canonicalization `xml-exc-c14n#` 上での RSA-SHA256 Enveloped 署名検証 ＋ **XML Signature Wrapping (XSW) 防御**として単一 `<Assertion>`・署名 `<Reference URI="#<AssertionID>">` 完全一致・重複 ID 拒否・`Destination` / `Recipient` / `Audience` / `NotBefore` / `NotOnOrAfter` / `auth_sso_replay` 単一消費検証 ＋ メールドメイン一致検証 ＋ JIT `auth_members` 登録）
+      - `POST /sso/saml/acs`（SAMLResponse Base64 検証: Exclusive XML Canonicalization `xml-exc-c14n#` 上での RSA-SHA256 Enveloped 署名検証 ＋ **XML Signature Wrapping (XSW) 防御**として単一 `<Assertion>`・署名 `<Reference URI="#<AssertionID>">` 完全一致・重複 ID 拒否・`Destination` / `Recipient` / `Audience` / ISO 8601 UTC `xs:dateTime` 形式の `NotBefore` / `NotOnOrAfter` / `auth_sso_replay` 単一消費検証 ＋ メールドメイン一致検証 ＋ JIT `auth_members` 登録）
 
 ---
 
@@ -223,7 +226,7 @@ Blood 側の構成から以下の JSON（`schema_version: 1`）を出力する�
    - Blood ワークスペース全体の `blood check`・`blood lint`・`blood test`・`blood test --release`、および `pkg/auth`・`pkg/plugins` に `allow_ffi` / `ffi` / `std.Unsafe` が混入していないことの静的境界検査
    - `ts/client` の `pnpm run check`（`tsc --noEmit` + `oxlint` + `oxfmt --check` + `fallow dead-code` + `vitest run`）
    - `pkg/cli` からビルドした `blood-auth` バイナリの以下のサブコマンドを通じた外部オラクル照合：
-     - `blood-auth crypto-probe`: 標準入力の JSON Lines ベクタ（PHC Argon2id/PBKDF2, AES-256-GCM AAD, ES256, Ed25519, RS256, PS256）を `pkg/openssl` で処理し独立暗号オラクルと照合
+     - `blood-auth crypto-probe`: 標準入力の JSON Lines ベクタ（PHC Argon2id/PBKDF2, 128B パスワード上限・コスト上限超過時の `"Rejected"` 応答, AES-256-GCM AAD, ES256, Ed25519, RS256, PS256）を `pkg/openssl` で処理し独立暗号オラクルと照合
      - `blood-auth manifest --preset <core_ep|b2b_only|full_10>`: マニフェスト出力と TypeScript 型生成（有効/無効プラグインのコンパイル時型検査）
      - `blood-auth generate-sql` / `blood-auth migrate`: **SQLite** と一時起動した実 **PostgreSQL 18** の双方に対する段階的プラグイン追加マイグレーション・改ざん検知・制約等価性検査
      - `blood-auth serve --preset full_10 --db <sqlite://...|postgres://...> --port <PORT> --config <PATH>`: 実 TCP HTTP サーバー（`/api/auth/*` ＋ 保護サンプル API `/api/app/public`, `/api/app/me`, `/api/app/step-up`, `/api/app/orgs/{org_id}/projects`）を起動し、SQLite と PostgreSQL 18 の両エンジン上で全10プラグインの正例・攻撃負例・単一消費トークン並列競合・平文非保存 DB 監査・生成 TypeScript SDK からの実 HTTP E2E を照合する。

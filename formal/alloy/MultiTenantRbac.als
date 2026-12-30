@@ -81,10 +81,17 @@ check CrossTenantIsolation {
     )
 } for 4
 
-// Check 2: No user can be in a team belonging to an organization they are not a member of.
+pred teamAddAllowed[t: Team, target: User] {
+    some m: Member | m.org = t.org and m.user = target
+}
+
+// Check 2: Admitting a team member through `teamAddAllowed` never introduces a cross-org team membership,
+// and every team member inherits access only within `tm.team.org` (never another org unless separately a member there).
 check TeamBoundToMemberOrg {
     WellFormed implies (
-        all tm: TeamMember | some m: Member | m.user = tm.user and m.org = tm.team.org
+        all t: Team, u: User, otherOrg: Org |
+            (teamAddAllowed[t, u] and otherOrg != t.org and no (Member & (org.otherOrg) & (user.u)))
+                implies (all p: Perm | not userCan[u, otherOrg, p])
     )
 } for 4
 

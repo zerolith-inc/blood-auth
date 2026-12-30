@@ -29,6 +29,88 @@ PLUGIN_TO_NAMESPACE = {
     "sso": "sso",
 }
 
+REQUIRED_PLUGIN_ENDPOINTS: dict[str, set[tuple[str, str]]] = {
+    "email-password": {
+        ("POST", "/email-password/sign-up"),
+        ("POST", "/email-password/sign-in"),
+        ("POST", "/email-password/send-verification"),
+        ("POST", "/email-password/verify-email"),
+        ("POST", "/email-password/forgot-password"),
+        ("POST", "/email-password/reset-password"),
+        ("POST", "/email-password/change-password"),
+    },
+    "oauth": {
+        ("POST", "/oauth/authorize"),
+        ("POST", "/oauth/callback"),
+    },
+    "magic-link": {
+        ("POST", "/magic-link/send"),
+        ("POST", "/magic-link/verify"),
+    },
+    "two-factor": {
+        ("POST", "/two-factor/setup"),
+        ("POST", "/two-factor/enable"),
+        ("POST", "/two-factor/verify-totp"),
+        ("POST", "/two-factor/verify-recovery"),
+        ("POST", "/two-factor/disable"),
+    },
+    "passkey": {
+        ("POST", "/passkey/register/options"),
+        ("POST", "/passkey/register/verify"),
+        ("POST", "/passkey/authenticate/options"),
+        ("POST", "/passkey/authenticate/verify"),
+        ("GET", "/passkey/list"),
+        ("POST", "/passkey/delete"),
+    },
+    "organization": {
+        ("POST", "/organization/create"),
+        ("GET", "/organization/list"),
+        ("POST", "/organization/set-active"),
+        ("POST", "/organization/invite"),
+        ("POST", "/organization/accept-invite"),
+        ("GET", "/organization/members"),
+        ("POST", "/organization/remove-member"),
+    },
+    "team": {
+        ("POST", "/team/create"),
+        ("GET", "/team/list"),
+        ("POST", "/team/add-member"),
+        ("POST", "/team/remove-member"),
+        ("POST", "/team/set-active"),
+    },
+    "role": {
+        ("POST", "/role/create"),
+        ("POST", "/role/update"),
+        ("POST", "/role/assign"),
+        ("POST", "/role/check"),
+    },
+    "api-key": {
+        ("POST", "/api-key/create"),
+        ("GET", "/api-key/list"),
+        ("POST", "/api-key/revoke"),
+        ("POST", "/api-key/verify"),
+    },
+    "sso": {
+        ("POST", "/sso/register"),
+        ("POST", "/sso/verify-domain"),
+        ("POST", "/sso/authorize"),
+        ("POST", "/sso/oidc/callback"),
+        ("POST", "/sso/saml/acs"),
+    },
+}
+
+ZERO_INPUT_PATHS = {
+    "/two-factor/setup",
+    "/two-factor/disable",
+    "/passkey/register/options",
+    "/passkey/authenticate/options",
+    "/passkey/list",
+    "/organization/list",
+    "/organization/members",
+    "/team/list",
+    "/api-key/list",
+}
+
 SAMPLE_LITERAL_FOR_TYPE = {
     "string": '"sample"',
     "number": "1",
@@ -76,6 +158,7 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("empty_endpoints")
     seen_ids: set[str] = set()
     observed_namespaces: set[str] = set()
+    observed_routes: set[tuple[str, str]] = set()
     for ep in endpoints:
         eid = ep["id"]
         if eid in seen_ids:
@@ -87,9 +170,20 @@ def validate_manifest(manifest: dict) -> None:
         observed_namespaces.add(ns)
         if ep["method"] not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             raise ValueError(f"invalid_method:{ep['method']}")
+        observed_routes.add((ep["method"], ep["path"]))
+        req_f = ep.get("request_fields")
+        resp_f = ep.get("response_fields")
+        if not isinstance(req_f, list) or (ep["path"] not in ZERO_INPUT_PATHS and not req_f):
+            raise ValueError(f"missing_request_fields:{eid}")
+        if not isinstance(resp_f, list) or not resp_f:
+            raise ValueError(f"missing_response_fields:{eid}")
     missing_ns = allowed_namespaces - observed_namespaces
     if missing_ns:
         raise ValueError(f"enabled_plugins_missing_endpoints:{sorted(missing_ns)}")
+    for pid in enabled_set:
+        missing_routes = REQUIRED_PLUGIN_ENDPOINTS[pid] - observed_routes
+        if missing_routes:
+            raise ValueError(f"incomplete_plugin_routes:{pid}:{sorted(missing_routes)}")
 
 
 def run_tsc_check(workdir: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -120,15 +214,53 @@ def verify_reference_and_mutations() -> dict[str, str]:
         "base_path": "/api/auth",
         "plugins": ["email-password"],
         "session_extensions": {},
-        "endpoints": [{
-            "id": "emailPassword.signIn",
-            "namespace": "emailPassword",
-            "action": "signIn",
-            "method": "POST",
-            "path": "/email-password/sign-in",
-        }],
+        "endpoints": [
+            {
+                "id": "emailPassword.signUp", "namespace": "emailPassword", "action": "signUp", "method": "POST", "path": "/email-password/sign-up",
+                "request_fields": [{"name": "email", "type": "string", "required": True}, {"name": "password", "type": "string", "required": True}, {"name": "name", "type": "string", "required": True}],
+                "response_fields": [{"name": "user", "type": "User", "required": True}, {"name": "session", "type": "Session", "required": True}, {"name": "token", "type": "string", "required": True}],
+            },
+            {
+                "id": "emailPassword.signIn", "namespace": "emailPassword", "action": "signIn", "method": "POST", "path": "/email-password/sign-in",
+                "request_fields": [{"name": "email", "type": "string", "required": True}, {"name": "password", "type": "string", "required": True}],
+                "response_fields": [{"name": "user", "type": "User", "required": True}, {"name": "session", "type": "Session", "required": True}, {"name": "token", "type": "string", "required": True}],
+            },
+            {
+                "id": "emailPassword.sendVerification", "namespace": "emailPassword", "action": "sendVerification", "method": "POST", "path": "/email-password/send-verification",
+                "request_fields": [{"name": "email", "type": "string", "required": True}],
+                "response_fields": [{"name": "sent", "type": "boolean", "required": True}],
+            },
+            {
+                "id": "emailPassword.verifyEmail", "namespace": "emailPassword", "action": "verifyEmail", "method": "POST", "path": "/email-password/verify-email",
+                "request_fields": [{"name": "token", "type": "string", "required": True}],
+                "response_fields": [{"name": "ok", "type": "boolean", "required": True}],
+            },
+            {
+                "id": "emailPassword.forgotPassword", "namespace": "emailPassword", "action": "forgotPassword", "method": "POST", "path": "/email-password/forgot-password",
+                "request_fields": [{"name": "email", "type": "string", "required": True}],
+                "response_fields": [{"name": "sent", "type": "boolean", "required": True}],
+            },
+            {
+                "id": "emailPassword.resetPassword", "namespace": "emailPassword", "action": "resetPassword", "method": "POST", "path": "/email-password/reset-password",
+                "request_fields": [{"name": "token", "type": "string", "required": True}, {"name": "new_password", "type": "string", "required": True}],
+                "response_fields": [{"name": "ok", "type": "boolean", "required": True}],
+            },
+            {
+                "id": "emailPassword.changePassword", "namespace": "emailPassword", "action": "changePassword", "method": "POST", "path": "/email-password/change-password",
+                "request_fields": [{"name": "current_password", "type": "string", "required": True}, {"name": "new_password", "type": "string", "required": True}],
+                "response_fields": [{"name": "ok", "type": "boolean", "required": True}],
+            },
+        ],
     }
     validate_manifest(minimal_manifest)
+
+    incomplete_rejected = False
+    try:
+        validate_manifest({**minimal_manifest, "endpoints": minimal_manifest["endpoints"][:1]})
+    except ValueError:
+        incomplete_rejected = True
+    if not incomplete_rejected:
+        raise AssertionError("Incomplete plugin manifest was not rejected")
 
     # Combined positive + exact `@ts-expect-error` negative check on reference minimal client
     with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-ref-") as ref_dir:
@@ -205,12 +337,15 @@ def assert_generated_preset_types(
     # - Every required request field MUST trigger a TS error when omitted (if optional, TS2578 fails compilation!).
     lines = [
         'import { createAuthClient } from "./client.ts";',
+        "type AssertNotAny<T> = 0 extends (1 & T) ? never : true;",
         'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });',
         'export async function verifyGeneratedSurface() {',
         '  const s = await c.emailPassword.signUp({ email: "a@b.c", password: "pw", name: "Ada" });',
+        '  const _s_no_any: AssertNotAny<typeof s> = true; void _s_no_any;',
         '  await c.emailPassword.signIn({ email: "a@b.c", password: "pw" });',
         '  const uid: string = s.user.id;',
         '  const sess = (await c.getSession()).session;',
+        '  const _sess_no_any: AssertNotAny<typeof sess> = true; void _sess_no_any;',
     ]
 
     # 1. Require every enabled plugin namespace to exist on `c` and reject loose `any`/index signatures
@@ -237,11 +372,12 @@ def assert_generated_preset_types(
             '  const _req_slug = () => c.organization.create({ name: "Acme" }); void _req_slug;',
         ])
 
-    # 3. Check every declared endpoint + optional omission + required omission + wrong field type + every declared session extension
+    # 3. Check every declared endpoint + optional omission + required omission + wrong field type + non-any response fields + every declared session extension
     for e_idx, ep in enumerate(manifest.get("endpoints", [])):
         ns = ep["namespace"]
         act = ep["action"]
         req_fields = ep.get("request_fields", [])
+        resp_fields = ep.get("response_fields", [])
         full_args = ", ".join(
             f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
             for f in req_fields
@@ -251,10 +387,18 @@ def assert_generated_preset_types(
             f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
             for f in only_req_fields
         )
-        call_expr = f"c.{ns}.{act}({{ {full_args} }})" if req_fields else f"c.{ns}.{act}({{}})"
-        min_call_expr = f"c.{ns}.{act}({{ {req_only_args} }})" if only_req_fields else f"c.{ns}.{act}()"
+        call_expr = f"c.{ns}.{act}({{ {full_args} }})" if req_fields else f"c.{ns}.{act}()"
         lines.append(f"  const _ep_{e_idx} = () => {call_expr}; void _ep_{e_idx};")
-        lines.append(f"  const _ep_min_{e_idx} = () => {min_call_expr}; void _ep_min_{e_idx};")
+        lines.append(f"  const _ret_ok_{e_idx}: AssertNotAny<Awaited<ReturnType<typeof _ep_{e_idx}>>> = true; void _ret_ok_{e_idx};")
+        if req_fields and len(only_req_fields) < len(req_fields):
+            min_call_expr = f"c.{ns}.{act}({{ {req_only_args} }})" if only_req_fields else f"c.{ns}.{act}()"
+            lines.append(f"  const _ep_min_{e_idx} = () => {min_call_expr}; void _ep_min_{e_idx};")
+        for r_idx, resp_f in enumerate(resp_fields):
+            lines.append(
+                f"  const _rf_{e_idx}_{r_idx} = async () => (await {call_expr}).{resp_f['name']}; "
+                f"const _rf_ok_{e_idx}_{r_idx}: AssertNotAny<Awaited<ReturnType<typeof _rf_{e_idx}_{r_idx}>>> = true; "
+                f"void _rf_ok_{e_idx}_{r_idx};"
+            )
         for f_idx, rf in enumerate(req_fields):
             wrong_args = ", ".join(
                 f"{f['name']}: {'Symbol(\"bad\")' if f['name'] == rf['name'] else SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"

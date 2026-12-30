@@ -372,8 +372,20 @@ def assert_core_tables_and_constraints(exec_fn, query_fn, bool_true, integrity_e
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (uid, f"pk_{email_norm}", f"pk_{email_norm}", bool_true, "DupPK", 1001, 1001),
+        "PRIMARY KEY(auth_users.id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
         (f"{uid}_dup", email_norm, email_norm, bool_true, "Dup", 1001, 1001),
         "UNIQUE(auth_users.email_normalized)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (sid, uid, hashlib.sha256(f"pk_ses_{tag}".encode()).hexdigest(), 999999, 1001, 1001),
+        "PRIMARY KEY(auth_sessions.id)",
     )
     expect_integrity_error(
         exec_fn, integrity_exc,
@@ -390,6 +402,17 @@ def assert_core_tables_and_constraints(exec_fn, query_fn, bool_true, integrity_e
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (aid, uid, "github", f"gh_pk_{tag}", 1001, 1001),
+        "PRIMARY KEY(auth_accounts.id)",
+    )
+    # Composite UNIQUE(provider_id, account_id): same account_id under a different provider_id MUST succeed!
+    exec_fn(
+        "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (f"{aid}_gh", uid, "github", uid, 1001, 1001),
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
         (f"{aid}_dup", uid, "credential", uid, 1001, 1001),
         "UNIQUE(auth_accounts.provider_id, account_id)",
     )
@@ -398,6 +421,12 @@ def assert_core_tables_and_constraints(exec_fn, query_fn, bool_true, integrity_e
         "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
         (f"{aid}_fk", "usr_nonexistent", "github", f"gh_{tag}", 1001, 1001),
         "FOREIGN KEY(auth_accounts.user_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_verifications(id, identifier, kind, token_hash, expires_at_ms, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (vid, email_norm, "email_verify", hashlib.sha256(f"pk_ver_{tag}".encode()).hexdigest(), 999999, 1001),
+        "PRIMARY KEY(auth_verifications.id)",
     )
     expect_integrity_error(
         exec_fn, integrity_exc,
@@ -458,6 +487,12 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     exec_fn("INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES (%s, %s, %s, %s)", ("rc_1", "usr_stage1", "d" * 64, None))
     expect_integrity_error(
         exec_fn, integrity_exc,
+        "INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES (%s, %s, %s, %s)",
+        ("rc_1", "usr_stage1", "7" * 64, None),
+        "PRIMARY KEY(auth_recovery_codes.id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
         "INSERT INTO auth_recovery_codes(id, user_id, code_hash) VALUES (%s, %s, %s)",
         ("rc_dup", "usr_stage1", "d" * 64),
         "UNIQUE(auth_recovery_codes.code_hash)",
@@ -477,6 +512,12 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        ("pk_1", "usr_stage1", "KeyPk", "cred_pk_other", blob_val, -7, 1, bool_true, "internal", 2001),
+        "PRIMARY KEY(auth_passkeys.id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         ("pk_dup", "usr_stage1", "Key2", "cred_1", blob_val, -7, 1, bool_true, "internal", 2001),
         "UNIQUE(auth_passkeys.credential_id)",
     )
@@ -488,6 +529,13 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
         "FOREIGN KEY(auth_teams.org_id)",
     )
     exec_fn("INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)", ("org_1", "Acme", "acme", 2000))
+    exec_fn("INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)", ("org_2", "Beta", "beta", 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)",
+        ("org_1", "AcmePk", "acme-pk", 2001),
+        "PRIMARY KEY(auth_organizations.id)",
+    )
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)",
@@ -508,6 +556,14 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     )
     exec_fn("INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("mem_1", "org_1", "usr_stage1", '["owner"]', 2000))
     exec_fn("INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("mem_2", "org_1", "usr_stage2", '["member"]', 2000))
+    # Composite UNIQUE(org_id, user_id): same user_id in org_2 MUST succeed!
+    exec_fn("INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("mem_org2", "org_2", "usr_stage1", '["owner"]', 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("mem_1", "org_2", "usr_stage2", '["member"]', 2001),
+        "PRIMARY KEY(auth_members.id)",
+    )
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
@@ -528,10 +584,24 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        ("inv_1", "org_1", "invitee_pk@acme.test", "member", "6" * 64, "usr_stage2", 999999),
+        "PRIMARY KEY(auth_invitations.id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
         ("inv_dup", "org_1", "invitee2@acme.test", "member", "e" * 64, "usr_stage2", 999999),
         "UNIQUE(auth_invitations.token_hash)",
     )
     exec_fn("INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tm_1", "org_1", "Core", "core", 2000))
+    # Composite UNIQUE(org_id, slug): same slug="core" in org_2 MUST succeed!
+    exec_fn("INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tm_2", "org_2", "Core", "core", 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("tm_1", "org_1", "CorePk", "core-pk", 2001),
+        "PRIMARY KEY(auth_teams.id)",
+    )
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
@@ -552,6 +622,14 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     )
     exec_fn("INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tmm_1", "tm_1", "org_1", "usr_stage1", 2000))
     exec_fn("INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tmm_2", "tm_1", "org_1", "usr_stage2", 2000))
+    # Composite UNIQUE(team_id, user_id): same user_id in tm_2 MUST succeed!
+    exec_fn("INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tmm_tm2", "tm_2", "org_2", "usr_stage1", 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("tmm_1", "tm_2", "org_2", "usr_stage2", 2001),
+        "PRIMARY KEY(auth_team_members.id)",
+    )
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
@@ -559,6 +637,14 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
         "UNIQUE(auth_team_members.team_id, user_id)",
     )
     exec_fn("INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("rol_1", "org_1", "ops", '["projects:read"]', 2000))
+    # Composite UNIQUE(org_id, name): same role name="ops" in org_2 MUST succeed!
+    exec_fn("INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("rol_2", "org_2", "ops", '["projects:read"]', 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("rol_1", "org_1", "ops_pk", "[]", 2001),
+        "PRIMARY KEY(auth_org_roles.id)",
+    )
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
@@ -579,6 +665,12 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     expect_integrity_error(
         exec_fn, integrity_exc,
         "INSERT INTO auth_api_keys(id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        ("ak_1", "CIPk", "zrl_", "5" * 64, "usr_stage1", "org_1", "[]", 2001),
+        "PRIMARY KEY(auth_api_keys.id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_api_keys(id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
         ("ak_dup", "CI2", "zrl_", "f" * 64, "usr_stage1", "org_1", "[]", 2001),
         "UNIQUE(auth_api_keys.key_hash)",
     )
@@ -586,6 +678,12 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
         "INSERT INTO auth_sso_providers(id, org_id, kind, domain, domain_verified, domain_token_hash, oidc_issuer, oidc_client_id, oidc_client_secret_enc, oidc_jwks_json, saml_entity_id, saml_sso_url, saml_idp_cert_pem, saml_sp_acs_url, default_role, created_at_ms) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         ("sso_1", "org_1", "saml", "acme.test", bool_true, "1" * 64, None, None, None, None, "https://idp.acme.test", "https://idp.acme.test/sso", "PEM", "https://app.example.test/acs", "member", 2000),
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_sso_providers(id, org_id, kind, domain, domain_verified, default_role, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        ("sso_1", "org_1", "saml", "acme-pk.test", bool_true, "member", 2001),
+        "PRIMARY KEY(auth_sso_providers.id)",
     )
     expect_integrity_error(
         exec_fn, integrity_exc,
@@ -635,6 +733,7 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
     ):
         if query_fn(f"SELECT {col} FROM {tbl} WHERE {col} = %s", (val,)) != []:
             raise AssertionError(f"ON DELETE CASCADE from auth_organizations failed on {tbl} ({tag})")
+    exec_fn("DELETE FROM auth_organizations WHERE id = %s", ("org_2",))
     exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_stage2",))
 
 

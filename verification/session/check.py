@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from cryptography.exceptions import InvalidTag
@@ -216,8 +217,21 @@ def verify_live_server(adapter: Path, db_url: str, audit_query_fn) -> None:
         tok_a = body_a["token"]
         assert "__Host-auth.session_token" in jar_a, jar_a
         assert "__Host-auth.session_data" in jar_a, jar_a
-        set_cookie_raw = "\n".join(hdrs_a.get("set-cookie", []))
-        assert "HttpOnly" in set_cookie_raw and "Secure" in set_cookie_raw and "Path=/" in set_cookie_raw
+        cookie_lines = {line.split("=", 1)[0].strip(): line for line in hdrs_a.get("set-cookie", []) if "=" in line}
+        for cname in ("__Host-auth.session_token", "__Host-auth.session_data"):
+            cline = cookie_lines.get(cname, "")
+            assert "HttpOnly" in cline and "Secure" in cline and "Path=/" in cline, f"Missing __Host- flags on {cname}: {cline}"
+            assert "Domain=" not in cline and "domain=" not in cline, f"Forbidden Domain attribute on {cname}: {cline}"
+
+        # Independently decrypt __Host-auth.session_data using DESIGN §3.2 HMAC-SHA256 key derivation + AAD!
+        master_secret = bytes.fromhex("0123456789abcdef" * 4)
+        decrypted_cache = verify_cookie_cache(
+            master_secret, 1, "__Host-auth.session_data", tok_a, jar_a["__Host-auth.session_data"], int(time.time() * 1000)
+        )
+        assert decrypted_cache is not None and decrypted_cache.get("user", {}).get("email") == "alice@example.test", (
+            f"__Host-auth.session_data failed independent AES-256-GCM AAD decryption: {jar_a['__Host-auth.session_data']}"
+        )
+        assert decrypted_cache["cache_expires_at_ms"] <= decrypted_cache["session"]["expires_at_ms"], decrypted_cache
 
         code, hdrs_b, body_b = http_json(
             "POST", f"{base}/api/auth/email-password/sign-up",
@@ -226,8 +240,10 @@ def verify_live_server(adapter: Path, db_url: str, audit_query_fn) -> None:
         )
         assert code in (200, 201), (code, body_b)
         jar_b = extract_cookies(hdrs_b)
+        tok_b = body_b["token"]
 
-        # 2. Cached session read works; swapping Alice's session_data onto Bob's session_token MUST NOT return Alice!
+        # 2. Cached session read works; swapping Alice's session_data onto Bob's session_token MUST NOT return Alice,
+        # and forging a plaintext/tampered session_data with an invalid session_token MUST return 401 (or null session)!
         code, _, sess_ok = http_json("GET", f"{base}/api/auth/session", headers={"Cookie": format_cookie_header(jar_a)})
         assert code == 200 and sess_ok["user"]["email"] == "alice@example.test", sess_ok
 
@@ -239,6 +255,13 @@ def verify_live_server(adapter: Path, db_url: str, audit_query_fn) -> None:
         assert code == 200 and sess_swap["user"]["email"] == "bob@example.test", (
             f"Cookie cache AAD swap leaked Alice's session onto Bob's token: {sess_swap}"
         )
+
+        forged_jar = {
+            "__Host-auth.session_token": "ses_tok_forged_nonexistent",
+            "__Host-auth.session_data": jar_a["__Host-auth.session_data"],
+        }
+        code_forged, _, body_forged = http_json("GET", f"{base}/api/auth/session", headers={"Cookie": format_cookie_header(forged_jar)})
+        assert code_forged == 401 or body_forged.get("session") is None, f"Forged token accepted via session_data: {code_forged} {body_forged}"
 
         # 3. Confused-deputy header precedence: invalid Bearer + valid Cookie MUST return 401!
         code, _, _ = http_json(
@@ -253,12 +276,22 @@ def verify_live_server(adapter: Path, db_url: str, audit_query_fn) -> None:
         )
         assert code == 401, f"Invalid X-API-Key fell back to Cookie (got {code})"
 
-        # 4. CSRF check: mutating POST with Cookie and untrusted Origin MUST return 403!
-        code, _, _ = http_json(
-            "POST", f"{base}/api/auth/sign-out", {},
-            headers={"Cookie": format_cookie_header(jar_a), "Origin": "https://evil.attacker.test"},
+        # 4. CSRF check: mutating POST with Cookie and untrusted, prefix-spoofed, or missing Origin MUST return 403!
+        for bad_headers in (
+            {"Cookie": format_cookie_header(jar_a), "Origin": "https://evil.attacker.test"},
+            {"Cookie": format_cookie_header(jar_a), "Origin": "https://app.example.test.evil.org"},
+            {"Cookie": format_cookie_header(jar_a)},
+        ):
+            code, _, _ = http_json("POST", f"{base}/api/auth/sign-out", {}, headers=bad_headers)
+            assert code == 403, f"CSRF POST with headers={bad_headers} was not rejected with 403 (got {code})"
+
+        # Verify wrong current_password is rejected on change-password!
+        code_bad_pw, _, _ = http_json(
+            "POST", f"{base}/api/auth/email-password/change-password",
+            {"current_password": "WRONG_CURRENT_PASSWORD", "new_password": "NewPassword456!Strong"},
+            headers={"Authorization": f"Bearer {tok_b}"},
         )
-        assert code == 403, f"Cross-origin POST with Cookie was not rejected with 403 (got {code})"
+        assert code_bad_pw in (400, 401, 403), f"change-password accepted wrong current_password: {code_bad_pw}"
 
         # 5. Immediate DB revocation on strict operations even while 5-min session_data cookie cache is still unexpired!
         # Revoke Alice's session via Bearer sign-out, then replay Alice's previously captured jar_a (with unexpired session_data!)
@@ -296,35 +329,51 @@ def verify_live_server(adapter: Path, db_url: str, audit_query_fn) -> None:
             http_wins = sum(pool.map(race_magic_link, range(12)))
         assert http_wins == 1, f"Live HTTP concurrent magic-link consume succeeded {http_wins} times (expected strictly 1)"
 
-        # 7. Audit live DB: neither raw session token nor raw magic-link token appears anywhere in auth_sessions / auth_verifications!
-        stored_hashes = audit_query_fn()
-        for raw_secret in (tok_a, body_b["token"], ml_token):
-            for h in stored_hashes:
-                assert raw_secret not in str(h), f"Plaintext token leaked into DB column: {h}"
+        # 7. Audit EVERY column of EVERY row across all DB tables + verify exact SHA-256 hashes are persisted!
+        session_hashes, verif_hashes, all_cells = audit_query_fn()
+        expected_bob_hash = hashlib.sha256(tok_b.encode()).hexdigest()
+        expected_ml_hash = hashlib.sha256(ml_token.encode()).hexdigest()
+        assert expected_bob_hash in session_hashes, f"Exact SHA-256 of active session token missing from auth_sessions: {session_hashes}"
+        assert expected_ml_hash in verif_hashes, f"Exact SHA-256 of magic-link token missing from auth_verifications: {verif_hashes}"
+        for raw_secret in (tok_a, tok_b, ml_token, "Password123!Strong"):
+            for cell in all_cells:
+                assert raw_secret not in cell, f"Plaintext secret leaked into DB cell: {cell}"
+
+
+def dump_db_audit_sqlite(sq_path: Path) -> tuple[set[str], set[str], list[str]]:
+    with sqlite3.connect(sq_path) as conn:
+        sh = {r[0] for r in conn.execute("SELECT token_hash FROM auth_sessions").fetchall()}
+        vh = {r[0] for r in conn.execute("SELECT token_hash FROM auth_verifications").fetchall()}
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
+        cells: list[str] = []
+        for t in tables:
+            for row in conn.execute(f"SELECT * FROM {t}").fetchall():
+                cells.extend(str(c) for c in row if c is not None)
+        return sh, vh, cells
+
+
+def dump_db_audit_pg(dsn: str) -> tuple[set[str], set[str], list[str]]:
+    with psycopg.connect(dsn) as conn:
+        sh = {r[0] for r in conn.execute("SELECT token_hash FROM auth_sessions").fetchall()}
+        vh = {r[0] for r in conn.execute("SELECT token_hash FROM auth_verifications").fetchall()}
+        tables = [r[0] for r in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()]
+        cells: list[str] = []
+        for t in tables:
+            for row in conn.execute(f"SELECT * FROM {t}").fetchall():
+                cells.extend(str(c) for c in row if c is not None)
+        return sh, vh, cells
 
 
 def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:
     engines = {"sqlite": False, "postgres": False}
     with tempfile.TemporaryDirectory(prefix="blood-auth-sess-sq-") as tmp:
         sq_path = Path(tmp) / "sess.sqlite"
-        verify_live_server(
-            adapter,
-            f"sqlite://{sq_path}",
-            lambda: sqlite3.connect(sq_path).execute(
-                "SELECT token_hash FROM auth_sessions UNION ALL SELECT token_hash FROM auth_verifications"
-            ).fetchall(),
-        )
+        verify_live_server(adapter, f"sqlite://{sq_path}", lambda: dump_db_audit_sqlite(sq_path))
         engines["sqlite"] = True
 
     if run_pg:
         with ephemeral_postgres18() as dsn:
-            verify_live_server(
-                adapter,
-                dsn,
-                lambda: psycopg.connect(dsn).execute(
-                    "SELECT token_hash FROM auth_sessions UNION ALL SELECT token_hash FROM auth_verifications"
-                ).fetchall(),
-            )
+            verify_live_server(adapter, dsn, lambda: dump_db_audit_pg(dsn))
             engines["postgres"] = True
     return engines
 

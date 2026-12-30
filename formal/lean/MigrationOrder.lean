@@ -32,13 +32,6 @@ def applyOne (ledger : List Step) (s : Step) : Outcome :=
       else
         Outcome.mismatch s.plugin s.version
 
-def applyAll : List Step → List Step → Outcome
-  | ledger, [] => Outcome.ok ledger
-  | ledger, s :: rest =>
-      match applyOne ledger s with
-      | Outcome.ok next => applyAll next rest
-      | Outcome.mismatch p v => Outcome.mismatch p v
-
 /-- Law 1: Re-applying an already-recorded step with an identical checksum is idempotent. -/
 theorem applyOne_idempotent_on_same_checksum
     (ledger : List Step) (s : Step)

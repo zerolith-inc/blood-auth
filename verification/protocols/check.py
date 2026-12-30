@@ -10,6 +10,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -23,6 +24,7 @@ import cbor2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
+import psycopg
 
 from verification.common.db_harness import ephemeral_postgres18, free_tcp_port
 from verification.common.server_harness import http_json, running_blood_auth_server
@@ -152,16 +154,20 @@ def mock_oidc_idp() -> Iterator[dict]:
     ed_pk = ed_sk.public_key().public_bytes_raw()
     port = free_tcp_port()
     issuer = f"http://127.0.0.1:{port}"
-    state_store: dict[str, dict] = {
+    state_store: dict[str, dict | str | None] = {
         "next_user": {"sub": "gh_100", "email": "oauth-victim@example.test", "email_verified": False, "name": "Evil Unverified"},
         "expected_challenge": None,
         "nonce": None,
+        "tamper_mode": None,
     }
 
-    def sign_id_token(claims: dict) -> str:
+    def sign_id_token(claims: dict, tamper: str | None = None) -> str:
         hdr = b64u(json.dumps({"alg": "EdDSA", "typ": "JWT", "kid": "idp-ed-1"}, separators=(",", ":")).encode())
         pay = b64u(json.dumps(claims, separators=(",", ":")).encode())
-        sig = b64u(ed_sk.sign(f"{hdr}.{pay}".encode("ascii")))
+        raw_sig = ed_sk.sign(f"{hdr}.{pay}".encode("ascii"))
+        if tamper == "bad_sig":
+            raw_sig = bytes([raw_sig[0] ^ 0xFF]) + raw_sig[1:]
+        sig = b64u(raw_sig)
         return f"{hdr}.{pay}.{sig}"
 
     class Handler(BaseHTTPRequestHandler):
@@ -195,18 +201,21 @@ def mock_oidc_idp() -> Iterator[dict]:
                     self.wfile.write(err)
                     return
                 u = state_store["next_user"]
+                assert isinstance(u, dict)
+                tamper = state_store["tamper_mode"]
+                assert tamper is None or isinstance(tamper, str)
                 now = int(time.time())
                 idt = sign_id_token({
                     "iss": issuer,
                     "sub": u["sub"],
-                    "aud": "mock-client-id",
+                    "aud": "wrong-audience" if tamper == "bad_aud" else "mock-client-id",
                     "exp": now + 600,
                     "iat": now,
-                    "nonce": state_store["nonce"],
+                    "nonce": "forged-nonce" if tamper == "bad_nonce" else state_store["nonce"],
                     "email": u["email"],
                     "email_verified": u["email_verified"],
                     "name": u["name"],
-                })
+                }, tamper=tamper)
                 out = json.dumps({"access_token": "idp_at_secret", "refresh_token": "idp_rt_secret", "token_type": "Bearer", "expires_in": 3600, "id_token": idt}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -234,7 +243,7 @@ def mock_oidc_idp() -> Iterator[dict]:
         httpd.server_close()
 
 
-def verify_live_protocols(adapter: Path, db_url: str) -> None:
+def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) -> None:
     origin = {"Origin": "https://app.example.test"}
     with mock_oidc_idp() as idp:
         extra_cfg = {
@@ -277,6 +286,14 @@ def verify_live_protocols(adapter: Path, db_url: str) -> None:
             code, _, _ = http_json("GET", f"{base}/api/app/me", headers={"Authorization": f"Bearer {old_tok}"})
             assert code == 401, "Old session survived password reset!"
 
+            # Wrong password MUST be rejected with 401!
+            code_bad_pw, _, _ = http_json(
+                "POST", f"{base}/api/auth/email-password/sign-in",
+                {"email": "oauth-victim@example.test", "password": "InitialPass123!_WRONG"},
+                headers=origin,
+            )
+            assert code_bad_pw == 401, f"sign-in accepted wrong password: {code_bad_pw}"
+
             # Sign in with new password
             code, _, login_ok = http_json(
                 "POST", f"{base}/api/auth/email-password/sign-in",
@@ -285,6 +302,16 @@ def verify_live_protocols(adapter: Path, db_url: str) -> None:
             )
             assert code == 200, login_ok
             active_tok = login_ok["token"]
+
+            # Email verification single-use flow
+            code_sv, _, _ = http_json("POST", f"{base}/api/auth/email-password/send-verification", {"email": "oauth-victim@example.test"}, headers=origin)
+            assert code_sv == 200
+            mails = [json.loads(line) for line in Path(srv["mail_outbox"]).read_text().splitlines() if line.strip()]
+            ev_tok = [m["token"] for m in mails if m.get("kind") == "email_verify"][-1]
+            code_ev, _, _ = http_json("POST", f"{base}/api/auth/email-password/verify-email", {"token": ev_tok}, headers=origin)
+            assert code_ev == 200
+            code_ev_rep, _, _ = http_json("POST", f"{base}/api/auth/email-password/verify-email", {"token": ev_tok}, headers=origin)
+            assert code_ev_rep in (400, 401), f"verify-email token replay accepted: {code_ev_rep}"
 
             # 2. OAuth/OIDC PKCE S256: unverified email matching existing victim MUST be rejected!
             code, _, authz = http_json("POST", f"{base}/api/auth/oauth/authorize", {"provider": "mockoidc"}, headers=origin)
@@ -301,6 +328,22 @@ def verify_live_protocols(adapter: Path, db_url: str) -> None:
                 headers=origin,
             )
             assert code in (400, 403, 409), f"Unverified OAuth email linked onto existing victim! {code} {cb_unverified}"
+
+            # Forged OIDC id_token signature, wrong nonce, and wrong aud MUST all be rejected!
+            for tamper_mode in ("bad_sig", "bad_nonce", "bad_aud"):
+                _, _, authz_bad = http_json("POST", f"{base}/api/auth/oauth/authorize", {"provider": "mockoidc"}, headers=origin)
+                qs_bad = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(authz_bad["authorization_url"]).query))
+                idp["state"]["expected_challenge"] = qs_bad["code_challenge"]
+                idp["state"]["nonce"] = qs_bad["nonce"]
+                idp["state"]["tamper_mode"] = tamper_mode
+                idp["state"]["next_user"] = {"sub": "gh_good", "email": "verified-oauth@example.test", "email_verified": True, "name": "Good OAuth"}
+                code_tamp, _, body_tamp = http_json(
+                    "POST", f"{base}/api/auth/oauth/callback",
+                    {"provider": "mockoidc", "code": "code_tamper", "state": authz_bad["state"]},
+                    headers=origin,
+                )
+                assert code_tamp in (400, 401, 403), f"OIDC callback accepted {tamper_mode}: {code_tamp} {body_tamp}"
+            idp["state"]["tamper_mode"] = None
 
             # Verified OAuth user succeeds and state is single-use
             code, _, authz2 = http_json("POST", f"{base}/api/auth/oauth/authorize", {"provider": "mockoidc"}, headers=origin)
@@ -332,9 +375,21 @@ def verify_live_protocols(adapter: Path, db_url: str) -> None:
             totp_secret = tf_setup["secret"]
             recovery_codes = tf_setup["recovery_codes"]
             assert len(recovery_codes) >= 8
-            totp_now, _ = compute_totp(totp_secret, int(time.time()))
+            base_step_sec = (int(time.time()) // 30) * 30
+            totp_now, _ = compute_totp(totp_secret, base_step_sec)
+            totp_next, _ = compute_totp(totp_secret, base_step_sec + 30)
+            wrong_totp = f"{(int(totp_now) + 555555) % 1000000:06d}"
+            if wrong_totp == totp_next:
+                wrong_totp = f"{(int(totp_now) + 333333) % 1000000:06d}"
+            code_bad_en, _, _ = http_json("POST", f"{base}/api/auth/two-factor/enable", {"code": wrong_totp}, headers={"Authorization": f"Bearer {active_tok}"})
+            assert code_bad_en in (400, 401), f"two-factor/enable accepted wrong TOTP code: {code_bad_en}"
+
             code, _, _ = http_json("POST", f"{base}/api/auth/two-factor/enable", {"code": totp_now}, headers={"Authorization": f"Bearer {active_tok}"})
             assert code == 200
+            stored_secret_enc = query_totp_secret_enc_fn()
+            assert stored_secret_enc and stored_secret_enc.startswith("enc:v1:") and totp_secret not in stored_secret_enc, (
+                f"TOTP secret not stored as AES-256-GCM enc:v1 ciphertext: {stored_secret_enc}"
+            )
 
             # Sign in now returns pending 2FA challenge, not full session!
             code, _, chal = http_json(
@@ -350,19 +405,50 @@ def verify_live_protocols(adapter: Path, db_url: str) -> None:
                 headers=origin,
             )
             assert code_rep == 401, f"Same-window TOTP replay was not rejected: {code_rep}"
-            # Next +1 step (within +-1 skew window and > last_totp_step) OR single-use recovery code succeeds!
+            # Positive TOTP verification with +1 skew step (> last_totp_step) MUST succeed and grant StepUp!
+            code_totp_ok, _, totp_sess = http_json(
+                "POST", f"{base}/api/auth/two-factor/verify-totp",
+                {"challenge_token": chal["challenge_token"], "code": totp_next},
+                headers=origin,
+            )
+            assert code_totp_ok == 200 and "token" in totp_sess, (code_totp_ok, totp_sess)
+            assert http_json("GET", f"{base}/api/app/step-up", headers={"Authorization": f"Bearer {totp_sess['token']}"})[0] == 200
+
+            # Second challenge: test invalid recovery code rejection, valid recovery code consumption, and replay rejection!
+            _, _, chal2 = http_json(
+                "POST", f"{base}/api/auth/email-password/sign-in",
+                {"email": "oauth-victim@example.test", "password": "RotatedPass456!"},
+                headers=origin,
+            )
+            code_bad_rec, _, _ = http_json(
+                "POST", f"{base}/api/auth/two-factor/verify-recovery",
+                {"challenge_token": chal2["challenge_token"], "recovery_code": "INVALID-RECOVERY-9999"},
+                headers=origin,
+            )
+            assert code_bad_rec in (400, 401), f"Invalid recovery code was accepted: {code_bad_rec}"
             code_rec, _, mfa_sess = http_json(
                 "POST", f"{base}/api/auth/two-factor/verify-recovery",
-                {"challenge_token": chal["challenge_token"], "recovery_code": recovery_codes[0]},
+                {"challenge_token": chal2["challenge_token"], "recovery_code": recovery_codes[0]},
                 headers=origin,
             )
             assert code_rec == 200 and "token" in mfa_sess, mfa_sess
             mfa_tok = mfa_sess["token"]
+            _, _, chal3 = http_json(
+                "POST", f"{base}/api/auth/email-password/sign-in",
+                {"email": "oauth-victim@example.test", "password": "RotatedPass456!"},
+                headers=origin,
+            )
+            code_used_rec, _, _ = http_json(
+                "POST", f"{base}/api/auth/two-factor/verify-recovery",
+                {"challenge_token": chal3["challenge_token"], "recovery_code": recovery_codes[0]},
+                headers=origin,
+            )
+            assert code_used_rec in (400, 401), f"Consumed recovery code was accepted a second time: {code_used_rec}"
             # MFA-verified session now satisfies StepUp!
             code_su, _, _ = http_json("GET", f"{base}/api/app/step-up", headers={"Authorization": f"Bearer {mfa_tok}"})
             assert code_su == 200, f"MFA session rejected by StepUp guard: {code_su}"
 
-            # 4. Passkey (WebAuthn ES256) registration, authentication, wrong-origin rejection & cloned signCount rejection
+            # 4. Passkey (WebAuthn ES256) registration, negative signature/origin/rpId/UP checks, authentication & cloned signCount rejection
             pk_sk = ec.generate_private_key(ec.SECP256R1())
             cred_id = b"passkey_cred_01"
             code, _, reg_opts = http_json("POST", f"{base}/api/auth/passkey/register/options", {"name": "Laptop"}, headers={"Authorization": f"Bearer {mfa_tok}"})
@@ -370,6 +456,22 @@ def verify_live_protocols(adapter: Path, db_url: str) -> None:
             reg_payload = build_webauthn_registration("app.example.test", "https://app.example.test", reg_opts["challenge"], cred_id, pk_sk)
             code, _, reg_done = http_json("POST", f"{base}/api/auth/passkey/register/verify", {"name": "Laptop", **reg_payload}, headers={"Authorization": f"Bearer {mfa_tok}"})
             assert code in (200, 201), reg_done
+
+            # Negative WebAuthn checks BEFORE valid assertion advances sign_count:
+            _, _, neg_opts1 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
+            bad_sig_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", neg_opts1["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
+            raw_s = bytearray(b64u_dec(bad_sig_assert["signature_b64"]))
+            raw_s[-1] ^= 0x01
+            bad_sig_assert["signature_b64"] = b64u(bytes(raw_s))
+            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_sig_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted corrupted signature"
+
+            _, _, neg_opts2 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
+            bad_origin_assert = build_webauthn_assertion("app.example.test", "https://evil.example.test", neg_opts2["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
+            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_origin_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted wrong origin"
+
+            _, _, neg_opts3 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
+            bad_rp_assert = build_webauthn_assertion("evil.example.test", "https://app.example.test", neg_opts3["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
+            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_rp_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted wrong rpIdHash"
 
             # Authenticate with sign_count = 2 -> succeeds and grants StepUp
             code, _, auth_opts = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
@@ -390,11 +492,20 @@ def verify_live_protocols(adapter: Path, db_url: str) -> None:
 def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:
     engines = {"sqlite": False, "postgres": False}
     with tempfile.TemporaryDirectory(prefix="blood-auth-proto-sq-") as tmp:
-        verify_live_protocols(adapter, f"sqlite://{Path(tmp) / 'proto.sqlite'}")
+        sq_path = Path(tmp) / "proto.sqlite"
+        verify_live_protocols(
+            adapter,
+            f"sqlite://{sq_path}",
+            lambda: (sqlite3.connect(sq_path).execute("SELECT secret_enc FROM auth_two_factors").fetchone() or ("",))[0],
+        )
         engines["sqlite"] = True
     if run_pg:
         with ephemeral_postgres18() as dsn:
-            verify_live_protocols(adapter, dsn)
+            verify_live_protocols(
+                adapter,
+                dsn,
+                lambda: (psycopg.connect(dsn).execute("SELECT secret_enc FROM auth_two_factors").fetchone() or ("",))[0],
+            )
             engines["postgres"] = True
     return engines
 

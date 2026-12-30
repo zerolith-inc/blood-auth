@@ -6,7 +6,7 @@
           "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
         },
         "verification/protocols/check.py": {
-          "content_hash": "14d6cbfda737e6bf882b43203a5c2e1f6c6820607184d73db04cbb35d9de55b5"
+          "content_hash": "b30cc03c74ce3725ec544aa5a9554535798141c7e7ef473cf6a217bbb5c24bdd"
         }
       }
     },
@@ -16,7 +16,7 @@
           "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
         },
         "verification/crypto/check.py": {
-          "content_hash": "fd1c6366f0da663d12c359382bf5f9710531f44a89da7e54002bfe950d37eb33"
+          "content_hash": "245f99ff65249802c446592b57a7447397f5df067bdb2f732b4710f589e245b5"
         }
       }
     },
@@ -38,7 +38,7 @@
           "content_hash": "f0aa684f2de1a3c8bd632c0260f3753287905ec86fb297a7514ce1d38cc80a7a"
         },
         "tools/evidence": {
-          "content_hash": "3df0ddcf1069bcc3bda2683de1a7851a64535eec6da3c53a94142304c6d14483"
+          "content_hash": "8959fd98b224327b9a4c86b6a0dfdc7dd1d19eda0aabd264f1c8435562561886"
         },
         "tools/verify": {
           "content_hash": "e0cf5f00de1960c77884e968e6454acdbe480ed555a42c8e967026fd4597b3c0"
@@ -60,30 +60,30 @@
     "invariant.multitenant_rbac_and_enterprise": {
       "verifier_files": {
         "formal/alloy/MultiTenantRbac.als": {
-          "content_hash": "4acab29e64284c10fcfa101561cad53a1154b07e425648afa9bbbb75de0cf327"
+          "content_hash": "f209af068804de474165c3a6ebb4385ef39762af8fc3a7e15479ee982eded857"
         },
         "formal/lean/Capabilities.lean": {
           "content_hash": "8627b75c93ce7fac246a2c0a0badd3b9c7c891939eb68852c9ea81d4414c249a"
         },
         "verification/tenancy/check.py": {
-          "content_hash": "415353900598514f76aec40fed6b80a8aa8d6c9aaa9f10d9f0824f4bdd07fc15"
+          "content_hash": "1c7bc28d98407fba2bea568a3d795e14a0996e7fb4d42baf673b6d28c1e98d21"
         }
       }
     },
     "invariant.schema_and_migrations": {
       "verifier_files": {
         "formal/lean/MigrationOrder.lean": {
-          "content_hash": "de3af4f1182b39e05ebafe48657191b7f82a3bb5cc47f1a276fd6bd2a976d3d5"
+          "content_hash": "d72bf13c23932772c773c045895a33f1d4029864fa1861248e94c6d16e8e4112"
         },
         "verification/schema/check.py": {
-          "content_hash": "ac95eb783528ea33c95bf061bc6434600376dcedd7772f93c4d01d4f269cea81"
+          "content_hash": "3ec87c58bbd50876f92e41edddd0689419163cc1322b49b29505d0388ac71c7b"
         }
       }
     },
     "invariant.sdk_and_codegen": {
       "verifier_files": {
         "verification/sdk/check.py": {
-          "content_hash": "c31f74ffdc1bd503acf2b0a46e3101e5d2cdeb156906eed4f3b78334bbc5cbff"
+          "content_hash": "ad31d6b3659657442a899b7d9f08e36b28a9befece0cced11886e21664c8dde9"
         }
       }
     },
@@ -96,7 +96,7 @@
           "content_hash": "055d190610c0371b265521481a922f59b0e1b2f79d615cda1f64da68341d8125"
         },
         "verification/session/check.py": {
-          "content_hash": "e8d7859644421884fb92070f45da6a1d623ccbb14deb51151daf86157606c7eb"
+          "content_hash": "5a22dc08f40c22fa3ff26c248fcd9577f5b0456c7c6842b256f1b03af4bf0648"
         }
       }
     }

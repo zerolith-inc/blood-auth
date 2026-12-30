@@ -70,16 +70,11 @@ def check_against_base(base: str, by_entity: dict[str, set[str]], all_pinned_fil
 
 
 def auto_base() -> str | None:
-    head = try_git("rev-parse", "HEAD")
-    if not head:
+    if try_git("rev-parse", "--verify", "HEAD") is None:
         return None
-    origin_main = try_git("rev-parse", "--verify", "origin/main")
-    if origin_main is not None:
-        if origin_main != head:
-            return try_git("merge-base", "HEAD", "origin/main")
-        return try_git("rev-parse", "--verify", "HEAD~1")
-    local_main = try_git("rev-parse", "--verify", "main")
-    if local_main is not None and local_main != head:
+    if try_git("rev-parse", "--verify", "origin/main") is not None:
+        return try_git("merge-base", "HEAD", "origin/main")
+    if try_git("rev-parse", "--verify", "main") is not None:
         return try_git("merge-base", "HEAD", "main")
     return try_git("rev-parse", "--verify", "HEAD~1")
 
