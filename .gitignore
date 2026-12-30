@@ -1,0 +1,9 @@
+target/
+.blood/
+.blood-db/
+node_modules/
+ts/client/node_modules/
+ts/client/dist/
+ts/client/.fallow/
+*.tsbuildinfo
+.DS_Store
