@@ -216,23 +216,130 @@ priv fn eval_two_factor_enable(
     refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
 }
 
+@derive(Copy, std.Json)
+priv struct ChallengeAttemptState {
+    pub attempts: i64 = 0,
+}
+
+@derive(sql.Row)
+priv struct ChallengeAttemptRow {
+    pub id: str,
+    pub target_id: Option<str>,
+    pub payload_json: Option<str>,
+}
+
+priv enum ChallengeClaimOutcome {
+    Claimed { vid: str, user_id: str, attempt_no: i64 },
+    RateLimited,
+    Invalid,
+}
+
+priv fn decode_challenge_attempts(payload_json: Option<str>) -> i64 {
+    let .Some(raw) = payload_json else { return 0 }
+    if (try std.json.decode<ChallengeAttemptState>(raw)) is .Ok(st) {
+        return st.attempts
+    }
+    0
+}
+
+/// Atomically claims 1 verification attempt on a `two_factor_challenge` (max 5 attempts per challenge,
+/// max 10 failed attempts per user per 5-minute sliding window) to prevent 6-digit TOTP brute-forcing.
+priv fn claim_two_factor_challenge_attempt(
+    raw_token: str,
+) -> (str, str, i64) needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    if raw_token.is_empty() {
+        fail auth.Error.Unauthorized
+    }
+    let ts = auth.now_ms()
+    let tok_hash = auth.sha256_str_hex(raw_token)
+    let window_start = ts - 300_000
+    let .Ok(outcome) = (try sql.tx_retry_write(16, { mut tx: sql.Tx =>
+        try {
+            let row_opt = tx.query_opt<ChallengeAttemptRow>(
+                sql"SELECT id, target_id, payload_json FROM auth_verifications WHERE token_hash = $tok_hash AND kind = ${"two_factor_challenge"} AND consumed_at_ms IS NULL AND expires_at_ms > $ts"
+            )?
+            let .Some(row) = row_opt else {
+                return .Ok(ChallengeClaimOutcome.Invalid)
+            }
+            let .Some(uid) = row.target_id.clone() else {
+                return .Ok(ChallengeClaimOutcome.Invalid)
+            }
+            let recent_rows = tx.query_as<ChallengeAttemptRow>(
+                sql"SELECT id, target_id, payload_json FROM auth_verifications WHERE target_id = $uid AND kind = ${"two_factor_challenge"} AND created_at_ms > $window_start"
+            )?
+            let recent_failures: i64 = 0
+            for i in 0..recent_rows.len() {
+                recent_failures += decode_challenge_attempts(recent_rows[i].payload_json.clone())
+            }
+            if recent_failures >= 10 {
+                return .Ok(ChallengeClaimOutcome.RateLimited)
+            }
+            let cur_attempts = decode_challenge_attempts(row.payload_json)
+            if cur_attempts >= 5 {
+                let _ = tx.exec(
+                    sql"UPDATE auth_verifications SET consumed_at_ms = ${Option<i64>.Some(ts)} WHERE id = ${row.id} AND consumed_at_ms IS NULL"
+                )?
+                return .Ok(ChallengeClaimOutcome.Invalid)
+            }
+            let next_attempts = cur_attempts + 1
+            let next_json = std.json.encode(ChallengeAttemptState { attempts: next_attempts })
+            let _ = tx.exec(
+                sql"UPDATE auth_verifications SET payload_json = ${Option<str>.Some(next_json)} WHERE id = ${row.id} AND consumed_at_ms IS NULL"
+            )?
+            ChallengeClaimOutcome.Claimed { vid: row.id, user_id: uid, attempt_no: next_attempts }
+        }
+    })) else {
+        fail auth.Error.Internal
+    }
+    match outcome {
+        .Claimed { vid, user_id, attempt_no } => (vid, user_id, attempt_no),
+        .RateLimited => fail auth.Error.RateLimited,
+        .Invalid => fail auth.Error.Unauthorized,
+    }
+}
+
+priv fn burn_exhausted_two_factor_challenge(vid: str, attempt_no: i64) needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    if attempt_no >= 5 {
+        let ts = auth.now_ms()
+        if (try sql"UPDATE auth_verifications SET consumed_at_ms = ${Option<i64>.Some(ts)} WHERE id = $vid AND consumed_at_ms IS NULL".exec()).is_err() {
+            fail auth.Error.Internal
+        }
+    }
+}
+
+priv fn consume_claimed_two_factor_challenge(raw_token: str) needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    let ts = auth.now_ms()
+    let tok_hash = auth.sha256_str_hex(raw_token)
+    let none_str: Option<str> = .None
+    let .Ok(updated) = (try sql.tx_retry_write(16, { mut tx: sql.Tx =>
+        try tx.exec(
+            sql"UPDATE auth_verifications SET consumed_at_ms = ${Option<i64>.Some(ts)}, payload_json = $none_str WHERE token_hash = $tok_hash AND kind = ${"two_factor_challenge"} AND consumed_at_ms IS NULL AND expires_at_ms > $ts"
+        )
+    })) else {
+        fail auth.Error.Internal
+    }
+    if updated != 1 {
+        fail auth.Error.Unauthorized
+    }
+}
+
 pub fn handle_two_factor_verify_totp(
     snap: auth.CatalogSnapshot,
     req: http.Request,
 ) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<VerifyTotpInput>(req)?
     let config = auth.Settings.get()
-    let ver = auth.peek_verification("two_factor_challenge", input.challenge_token)?
-    let .Some(uid) = ver.target_id else { fail auth.Error.Unauthorized }
+    let (vid, uid, attempt_no) = claim_two_factor_challenge_attempt(input.challenge_token)?
     let .Some(user) = find_user_by_id(uid)? else { fail auth.Error.Unauthorized }
     let tf_opt: Option<Option<TwoFactorRow>> = try sql"SELECT secret_enc, last_totp_step, enabled_at_ms FROM auth_two_factors WHERE user_id = $uid".query_opt<TwoFactorRow>()
     let .Some(.Some(tf)) = tf_opt else { fail auth.Error.Unauthorized }
     let secret_b32 = decrypt_user_totp_secret(config, uid, tf.secret_enc)?
     let ts = auth.now_ms()
     let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, tf.last_totp_step) else {
+        burn_exhausted_two_factor_challenge(vid, attempt_no)?
         fail auth.Error.Unauthorized
     }
-    let _consumed = auth.consume_verification("two_factor_challenge", input.challenge_token)?
+    consume_claimed_two_factor_challenge(input.challenge_token)?
     let updated_opt: Option<i64> = try sql"UPDATE auth_two_factors SET last_totp_step = $step WHERE user_id = $uid AND last_totp_step < $step".exec()
     if (updated_opt ?? 0) != 1 {
         fail auth.Error.Unauthorized
@@ -248,8 +355,7 @@ pub fn handle_two_factor_verify_recovery(
     if input.recovery_code.is_empty() {
         fail auth.Error.Unauthorized
     }
-    let ver = auth.peek_verification("two_factor_challenge", input.challenge_token)?
-    let .Some(uid) = ver.target_id else { fail auth.Error.Unauthorized }
+    let (vid, uid, attempt_no) = claim_two_factor_challenge_attempt(input.challenge_token)?
     let .Some(user) = find_user_by_id(uid)? else { fail auth.Error.Unauthorized }
     let ts = auth.now_ms()
     let code_hash = auth.sha256_str_hex(input.recovery_code.trim())
@@ -259,9 +365,10 @@ pub fn handle_two_factor_verify_recovery(
         )
     })
     let .Some(.Some(_rc)) = consumed_opt else {
+        burn_exhausted_two_factor_challenge(vid, attempt_no)?
         fail auth.Error.Unauthorized
     }
-    let _consumed = auth.consume_verification("two_factor_challenge", input.challenge_token)?
+    consume_claimed_two_factor_challenge(input.challenge_token)?
     issue_session_response(snap, 200, user, .Some(ts), .None)?
 }
 

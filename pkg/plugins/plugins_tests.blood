@@ -237,10 +237,27 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         let rem_rc: Option<SsoLinkedAccountRow> = sql"SELECT id FROM auth_recovery_codes WHERE user_id = $uid".query_opt<SsoLinkedAccountRow>()?
         assert rem_rc.is_none()
 
-        // 2. SSO affiliation guard blocks existing unaffiliated user takeover
+        // 2. SSO link guard blocks existing unlinked user takeover EVEN when the target user is already an owner/member of the org,
+        //    and SAML XML claim extraction rejects `<ds:Object><saml:NameID>` injected inside `<ds:Signature>`
         let foreign_user = create_user_record("ceo@foreign.test", "CEO", true)?
         let _ = sql"INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES('org_rogue', 'Rogue', 'rogue', 1000)".exec()?
-        assert (try ensure_existing_user_affiliated_with_sso(foreign_user, "org_rogue", "sso:sso_rogue")).is_err()
+        let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_o', 'org_rogue', ${foreign_user.id}, '[\"owner\"]', 1000)".exec()?
+        assert (try ensure_existing_user_linked_to_sso(foreign_user, "sso:sso_rogue")).is_err()
+
+        let injected_saml = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_r1\" Version=\"2.0\" Destination=\"https://app.example.test/api/auth/sso/saml/acs\"><saml:Assertion ID=\"_a1\" Version=\"2.0\"><saml:Issuer>https://idp.test</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Reference URI=\"#_a1\"><ds:DigestValue>AAAA</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>AAAA</ds:SignatureValue><ds:Object><saml:NameID>ceo@evil.test</saml:NameID></ds:Object></ds:Signature><saml:Subject><saml:NameID>intern@legit.test</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>"
+        assert extract_saml_nameid_domain(injected_saml)? == "legit.test"
+        assert (try verify_saml_response_strict(
+            injected_saml,
+            [1u8],
+            [1u8],
+            SamlVerifyExpectations {
+                issuer: "https://idp.test",
+                acs_url: "https://app.example.test/api/auth/sso/saml/acs",
+                audience: "https://app.example.test",
+                domain: "legit.test",
+            },
+            std.time.parse_rfc3339("2026-12-30T00:00:00Z")?,
+        )) == .Err(auth.Error.Forbidden)
 
         // 3. 2FA already-enabled user: non-MFA session is rejected with 403 on BOTH /two-factor/setup and /two-factor/enable;
         //    even an authorized StepUp /two-factor/setup stages secret without erasing active recovery codes until /enable
@@ -267,10 +284,17 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         let new_same_step_code = totp_code_for_step(new_raw_sec.view_of(), (auth.now_ms() / 1000) / 30)
         assert http.call(.Post, "/api/auth/two-factor/enable", "Authorization: Bearer $stepup_mfa_tok\r\nContent-Type: application/json\r\n", "{\"code\":\"$new_same_step_code\"}").status == 200u16
 
+        // 2FA brute-force guard: 5 failed TOTP guesses burn the challenge token so even a valid code on the 6th try fails with 401
+        let bf_chal = auth.issue_verification("mfa@owner.test", "two_factor_challenge", .Some(mfa_owner.id.clone()), .None, 300_000)?
+        for _g in 0..5 {
+            assert http.call(.Post, "/api/auth/two-factor/verify-totp", json_hdrs, "{\"challenge_token\":\"$bf_chal\",\"code\":\"000000\"}").status == 401u16
+        }
+        let next_valid_code = totp_code_for_step(new_raw_sec.view_of(), ((auth.now_ms() / 1000) / 30) + 1)
+        assert http.call(.Post, "/api/auth/two-factor/verify-totp", json_hdrs, "{\"challenge_token\":\"$bf_chal\",\"code\":\"$next_valid_code\"}").status == 401u16
+
         // 4. Org `admin` cannot grant `owner`, grant an owner-defined `organization:delete` custom role (assign/invite/sso),
         //    assign undefined role names, or remove an `owner`; sole `owner` CAN leave a team while keeping org ownership
         let (owner_tok, _orec, _oview) = auth.create_session(snap, foreign_user, .None, Map.new())?
-        let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_o', 'org_rogue', ${foreign_user.id}, '[\"owner\"]', 1000)".exec()?
         let admin_u = create_user_record("admin@foreign.test", "Admin", true)?
         let (admin_tok, _arec, _aview) = auth.create_session(snap, admin_u, .None, Map.new())?
         let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_a', 'org_rogue', ${admin_u.id}, '[\"admin\"]', 1000)".exec()?

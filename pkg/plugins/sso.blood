@@ -199,6 +199,47 @@ pub struct SamlVerifyExpectations {
     pub domain: str,
 }
 
+priv fn ensure_unique_xml_ids(tree: XmlTree) fails { auth.Error } {
+    let seen: Vec<str> = []
+    for i in 0..tree.nodes.len() {
+        if elem_attr(tree.nodes[i].clone(), "ID") is .Some(id_val) {
+            if !id_val.is_empty() {
+                for j in 0..seen.len() {
+                    if seen[j] == id_val {
+                        fail auth.Error.Forbidden
+                    }
+                }
+                seen.push(id_val)
+            }
+        }
+    }
+}
+
+priv fn ensure_valid_ds_signature_children(tree: XmlTree, sig_node: u64) fails { auth.Error } {
+    let ch = tree.nodes[sig_node].children.view_of()
+    for i in 0..ch.len() {
+        if ch[i] is .Elem(cid) {
+            let ns = lookup_ns_uri(tree, cid, tree.nodes[cid].prefix.clone())
+            let loc = tree.nodes[cid].local.clone()
+            if ns != DS_NS || (loc != "SignedInfo" && loc != "SignatureValue" && loc != "KeyInfo") {
+                fail auth.Error.Forbidden
+            }
+        }
+    }
+}
+
+priv fn direct_assertion_nameid_node(tree: XmlTree, assertion_node: u64) -> u64 fails { auth.Error } {
+    let subjects = find_direct_children(tree, assertion_node, SAML_NS, "Subject")
+    if subjects.len() != 1 {
+        fail auth.Error.BadRequest
+    }
+    let name_ids = find_direct_children(tree, subjects[0], SAML_NS, "NameID")
+    if name_ids.len() != 1 {
+        fail auth.Error.BadRequest
+    }
+    name_ids[0]
+}
+
 /// Verifies a SAML 2.0 Response XML against XSW invariants, Exclusive-C14N RSA-SHA256, and claims.
 pub fn verify_saml_response_strict(
     xml_text: str,
@@ -208,6 +249,7 @@ pub fn verify_saml_response_strict(
     now_ts: std.time.Timestamp,
 ) -> (str, str, std.time.Timestamp) needs { auth.AsymmetricVerifier } fails { auth.Error } {
     let tree = parse_saml_xml(xml_text)?
+    ensure_unique_xml_ids(tree)?
     let root = tree.root
     let root_ns = lookup_ns_uri(tree, root, tree.nodes[root].prefix.clone())
     if root_ns != SAMLP_NS || tree.nodes[root].local != "Response" {
@@ -236,6 +278,7 @@ pub fn verify_saml_response_strict(
         fail auth.Error.Unauthorized
     }
     let sig_node = sig_nodes[0]
+    ensure_valid_ds_signature_children(tree, sig_node)?
     let signed_infos = find_direct_children(tree, sig_node, DS_NS, "SignedInfo")
     let sig_vals = find_direct_children(tree, sig_node, DS_NS, "SignatureValue")
     if signed_infos.len() != 1 || sig_vals.len() != 1 {
@@ -274,14 +317,23 @@ pub fn verify_saml_response_strict(
     }
 
     let issuers = find_direct_children(tree, assertion_id_node, SAML_NS, "Issuer")
+    let subjects = find_direct_children(tree, assertion_id_node, SAML_NS, "Subject")
     let conds = find_direct_children(tree, assertion_id_node, SAML_NS, "Conditions")
-    let scds: Vec<u64> = []
-    let auds: Vec<u64> = []
-    let name_ids: Vec<u64> = []
-    find_descendants(tree, assertion_id_node, SAML_NS, "SubjectConfirmationData", mut scds)
-    find_descendants(tree, assertion_id_node, SAML_NS, "Audience", mut auds)
-    find_descendants(tree, assertion_id_node, SAML_NS, "NameID", mut name_ids)
-    if issuers.is_empty() || conds.is_empty() || scds.is_empty() || auds.is_empty() || name_ids.is_empty() {
+    if issuers.len() != 1 || subjects.len() != 1 || conds.len() != 1 {
+        fail auth.Error.BadRequest
+    }
+    let name_id_node = direct_assertion_nameid_node(tree, assertion_id_node)?
+    let confs = find_direct_children(tree, subjects[0], SAML_NS, "SubjectConfirmation")
+    if confs.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let scds = find_direct_children(tree, confs[0], SAML_NS, "SubjectConfirmationData")
+    let aud_restrs = find_direct_children(tree, conds[0], SAML_NS, "AudienceRestriction")
+    if scds.is_empty() || aud_restrs.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let auds = find_direct_children(tree, aud_restrs[0], SAML_NS, "Audience")
+    if auds.is_empty() {
         fail auth.Error.BadRequest
     }
     if elem_text(tree, issuers[0]).trim() != expect.issuer {
@@ -310,7 +362,7 @@ pub fn verify_saml_response_strict(
         fail auth.Error.Unauthorized
     }
 
-    let email_norm = auth.normalize_email(elem_text(tree, name_ids[0]))
+    let email_norm = auth.normalize_email(elem_text(tree, name_id_node))
     let parts = email_norm.split("@")
     if parts.len() != 2 || parts[1] != expect.domain {
         fail auth.Error.Forbidden
@@ -357,16 +409,13 @@ priv fn record_saml_sso_account(user_id: str, sso_provider_key: str, email_norm:
     }
 }
 
-/// Prevents self-verified rogue SSO tenants from hijacking existing accounts outside `prov.org_id`
-/// that have never linked `"sso:<provider_id>"`.
-priv fn ensure_existing_user_affiliated_with_sso(
+/// Prevents self-verified SSO providers (including co-tenant admins) from signing in as any
+/// pre-existing user account that has never explicitly linked `"sso:<provider_id>"`.
+pub fn ensure_existing_user_linked_to_sso(
     existing_user: auth.User,
-    org_id: str,
     sso_provider_key: str,
-) needs { OrgService, sql.Db } fails { auth.Error } {
-    let linked = has_sso_account_link(existing_user.id, sso_provider_key)?
-    let in_org = OrgService.member_roles(org_id, existing_user.id)?.is_some()
-    if !linked && !in_org {
+) needs { sql.Db } fails { auth.Error } {
+    if !has_sso_account_link(existing_user.id, sso_provider_key)? {
         fail auth.Error.Forbidden
     }
 }
@@ -586,7 +635,7 @@ priv fn complete_sso_oidc_with_state(
     }
     let sso_prov_key = "sso:${prov.id}"
     if find_user_by_email(norm_email)? is .Some(existing_u) {
-        ensure_existing_user_affiliated_with_sso(existing_u, prov.org_id, sso_prov_key)?
+        ensure_existing_user_linked_to_sso(existing_u, sso_prov_key)?
     }
 
     let user = upsert_oauth_account_and_user(
@@ -675,12 +724,8 @@ priv fn extract_saml_nameid_domain(xml_text: str) -> str fails { auth.Error } {
     if direct_assertions.len() != 1 {
         fail auth.Error.Forbidden
     }
-    let name_ids: Vec<u64> = []
-    find_descendants(tree, direct_assertions[0], SAML_NS, "NameID", mut name_ids)
-    if name_ids.is_empty() {
-        fail auth.Error.BadRequest
-    }
-    let email_norm = auth.normalize_email(elem_text(tree, name_ids[0]))
+    let name_id_node = direct_assertion_nameid_node(tree, direct_assertions[0])?
+    let email_norm = auth.normalize_email(elem_text(tree, name_id_node))
     let parts = email_norm.split("@")
     if parts.len() != 2 || parts[1].is_empty() {
         fail auth.Error.BadRequest
@@ -750,7 +795,7 @@ pub fn handle_sso_saml_acs(
     let sso_prov_key = "sso:${prov.id}"
     let existing_opt = find_user_by_email(email_norm)?
     if existing_opt is .Some(existing_u) {
-        ensure_existing_user_affiliated_with_sso(existing_u, prov.org_id, sso_prov_key)?
+        ensure_existing_user_linked_to_sso(existing_u, sso_prov_key)?
     }
 
     let exp_ms = auth.now_ms() + 3_600_000
