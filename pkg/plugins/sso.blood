@@ -199,22 +199,6 @@ pub struct SamlVerifyExpectations {
     pub domain: str,
 }
 
-priv fn ensure_unique_xml_ids(tree: XmlTree) fails { auth.Error } {
-    let seen: Vec<str> = []
-    for i in 0..tree.nodes.len() {
-        if elem_attr(tree.nodes[i].clone(), "ID") is .Some(id_val) {
-            if !id_val.is_empty() {
-                for j in 0..seen.len() {
-                    if seen[j] == id_val {
-                        fail auth.Error.Forbidden
-                    }
-                }
-                seen.push(id_val)
-            }
-        }
-    }
-}
-
 priv fn ensure_valid_ds_signature_children(tree: XmlTree, sig_node: u64) fails { auth.Error } {
     let ch = tree.nodes[sig_node].children.view_of()
     for i in 0..ch.len() {
@@ -249,7 +233,6 @@ pub fn verify_saml_response_strict(
     now_ts: std.time.Timestamp,
 ) -> (str, str, std.time.Timestamp) needs { auth.AsymmetricVerifier } fails { auth.Error } {
     let tree = parse_saml_xml(xml_text)?
-    ensure_unique_xml_ids(tree)?
     let root = tree.root
     let root_ns = lookup_ns_uri(tree, root, tree.nodes[root].prefix.clone())
     if root_ns != SAMLP_NS || tree.nodes[root].local != "Response" {
@@ -411,7 +394,7 @@ priv fn record_saml_sso_account(user_id: str, sso_provider_key: str, email_norm:
 
 /// Prevents self-verified SSO providers (including co-tenant admins) from signing in as any
 /// pre-existing user account that has never explicitly linked `"sso:<provider_id>"`.
-pub fn ensure_existing_user_linked_to_sso(
+priv fn ensure_existing_user_linked_to_sso(
     existing_user: auth.User,
     sso_provider_key: str,
 ) needs { sql.Db } fails { auth.Error } {

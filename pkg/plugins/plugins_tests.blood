@@ -284,13 +284,27 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         let new_same_step_code = totp_code_for_step(new_raw_sec.view_of(), (auth.now_ms() / 1000) / 30)
         assert http.call(.Post, "/api/auth/two-factor/enable", "Authorization: Bearer $stepup_mfa_tok\r\nContent-Type: application/json\r\n", "{\"code\":\"$new_same_step_code\"}").status == 200u16
 
-        // 2FA brute-force guard: 5 failed TOTP guesses burn the challenge token so even a valid code on the 6th try fails with 401
+        // 2FA brute-force guard: 5 failed TOTP guesses burn the challenge token so even a valid code on the 6th try fails with 401;
+        // furthermore, near-expiry challenges created 299s ago STILL count by attempt timestamp toward the 10-per-5m user limit (429)
         let bf_chal = auth.issue_verification("mfa@owner.test", "two_factor_challenge", .Some(mfa_owner.id.clone()), .None, 300_000)?
         for _g in 0..5 {
             assert http.call(.Post, "/api/auth/two-factor/verify-totp", json_hdrs, "{\"challenge_token\":\"$bf_chal\",\"code\":\"000000\"}").status == 401u16
         }
         let next_valid_code = totp_code_for_step(new_raw_sec.view_of(), ((auth.now_ms() / 1000) / 30) + 1)
         assert http.call(.Post, "/api/auth/two-factor/verify-totp", json_hdrs, "{\"challenge_token\":\"$bf_chal\",\"code\":\"$next_valid_code\"}").status == 401u16
+
+        let aged_chal = auth.issue_verification("mfa@owner.test", "two_factor_challenge", .Some(mfa_owner.id.clone()), .None, 300_000)?
+        let aged_hash = auth.sha256_str_hex(aged_chal)
+        let aged_created = auth.now_ms() - 299_000
+        let _ = sql"UPDATE auth_verifications SET created_at_ms = $aged_created WHERE token_hash = $aged_hash".exec()?
+        for _g2 in 0..5 {
+            assert http.call(.Post, "/api/auth/two-factor/verify-totp", json_hdrs, "{\"challenge_token\":\"$aged_chal\",\"code\":\"000000\"}").status == 401u16
+        }
+        // Even if the aged challenge's `created_at_ms` now falls older than 5 minutes (`ts - 301_000`), its recent attempts keep the user at 10 failures -> 429!
+        let older_created = auth.now_ms() - 305_000
+        let _ = sql"UPDATE auth_verifications SET created_at_ms = $older_created WHERE kind = 'two_factor_challenge' AND target_id = ${mfa_owner.id}".exec()?
+        let fresh_chal3 = auth.issue_verification("mfa@owner.test", "two_factor_challenge", .Some(mfa_owner.id.clone()), .None, 300_000)?
+        assert http.call(.Post, "/api/auth/two-factor/verify-totp", json_hdrs, "{\"challenge_token\":\"$fresh_chal3\",\"code\":\"000000\"}").status == 429u16
 
         // 4. Org `admin` cannot grant `owner`, grant an owner-defined `organization:delete` custom role (assign/invite/sso),
         //    assign undefined role names, or remove an `owner`; sole `owner` CAN leave a team while keeping org ownership
