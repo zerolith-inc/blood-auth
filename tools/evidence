@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Enforce AEL verifier bindings, non-weakening across PRs, and spec/product PR separation."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True)
+
+
+def bindings(text: str) -> set[tuple[str, str]]:
+    data = json.loads(text)
+    return {
+        (entity_id, path)
+        for entity_id, meta in data.get("entities", {}).items()
+        for path in meta.get("verifier_files", {})
+    }
+
+
+def main() -> None:
+    pins_path = Path(".ael/ael.pins")
+    if not pins_path.is_file():
+        sys.exit("Missing .ael/ael.pins (run `ael pin`)")
+    current = bindings(pins_path.read_text())
+    tracked = git(
+        "ls-files",
+        "formal",
+        "verification",
+        "tools",
+        "nix",
+        "flake.nix",
+        "flake.lock",
+        ".github/workflows/verify.yml",
+    ).splitlines()
+    unbound = {p for p in tracked if p and not p.endswith(".md")} - {p for _, p in current}
+    if unbound:
+        sys.exit(f"Unbound verification files (add to verified_by and run `ael pin`): {sorted(unbound)}")
+
+    if sys.argv[1:2] == ["--run"]:
+        suite = sys.argv[2]
+        report = json.loads(Path("target/evidence/report.json").read_text())
+        obligations = json.loads(Path("target/evidence/obligations.json").read_text())
+        required = {
+            "contracts",
+            "bindings",
+            "workflow",
+            "scripts",
+            "formal",
+            "crypto",
+            "schema",
+            "session",
+            "protocols",
+            "tenancy",
+            "sdk",
+            "obligations",
+        }
+        if Path("workspace.blood").is_file():
+            required.update(["blood_check", "blood_lint", "blood_test", "blood_test_release", "blood_build"])
+        passed = {s["name"] for s in report.get("steps", []) if s.get("status") == "passed"}
+        head = git("rev-parse", "HEAD").strip()
+        if report.get("suite") != suite or (required - passed) or report.get("commit") != head:
+            sys.exit(f"Incomplete or stale {suite} report; missing steps: {sorted(required - passed)}")
+        if obligations.get("commit") != head or obligations.get("suite") != suite:
+            sys.exit("Stale target/evidence/obligations.json")
+    elif len(sys.argv) > 1 and sys.argv[1] and not set(sys.argv[1]) <= {"0"}:
+        base = sys.argv[1]
+        has_base_pins = bool(git("ls-tree", "--name-only", base, ".ael/ael.pins").strip())
+        if has_base_pins:
+            previous = bindings(git("show", f"{base}:.ael/ael.pins"))
+            if removed := (previous - current):
+                sys.exit(f"Removed pinned verifier bindings relative to {base}: {sorted(removed)}")
+            if git("ls-tree", "--name-only", base, "verification/obligations.json").strip():
+                old_obs = json.loads(git("show", f"{base}:verification/obligations.json"))["obligations"]
+                new_obs = json.loads(Path("verification/obligations.json").read_text())["obligations"]
+                for key, old_meta in old_obs.items():
+                    if key not in new_obs:
+                        sys.exit(f"Removed obligation {key}")
+                    lost_muts = set(old_meta["required_mutations"]) - set(new_obs[key]["required_mutations"])
+                    if lost_muts:
+                        sys.exit(f"Weakened required mutations on {key}: {sorted(lost_muts)}")
+            changed = set(git("diff", "--name-only", "--no-renames", base, "HEAD").splitlines())
+            contract_files = {p for _, p in (previous | current)}
+            spec_or_verifier_touched = any(p in contract_files or p.startswith(".ael/") for p in changed)
+            product_touched = [
+                p for p in changed
+                if p not in contract_files and not p.startswith(".ael/") and not p.endswith(".md")
+            ]
+            if spec_or_verifier_touched and product_touched:
+                sys.exit(
+                    "Separate verification/AEL changes from product implementation PRs: "
+                    f"{sorted(product_touched)}"
+                )
+
+    print(f"Evidence inventory verified: {len(current)} pinned verifier bindings")
+
+
+if __name__ == "__main__":
+    main()
