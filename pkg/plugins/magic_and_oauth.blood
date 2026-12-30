@@ -28,18 +28,53 @@ pub fn handle_magic_link_send(
         fail auth.Error.BadRequest
     }
     let config = auth.Settings.get()
+    let valid_redir = validate_optional_callback_url(config, input.redirect_uri)?
     let ts = auth.now_ms()
-    auth.RateLimitHook.check("magic_link.send", norm.clone(), ts)?
+    auth.RateLimitHook.check("magic_link.send", norm, ts)?
     let ttl_ms = 900_000i64
-    let tok = auth.issue_verification(norm, "magic_link", .None, input.redirect_uri.clone(), ttl_ms)?
-    let base_target = input.redirect_uri ?? "${config.base_url}/magic-link/verify"
-    let url = build_action_mail_url(base_target, tok.clone())
+    let tok = auth.issue_verification(norm, "magic_link", .None, valid_redir, ttl_ms)?
+    let url = build_action_mail_url("${config.base_url}/api/auth/magic-link/verify", tok)
     auth.Mailer.send(auth.MailMessage {
-        to: trimmed.clone(),
+        to: trimmed,
         expires_at_ms: ts + ttl_ms,
         payload: .MagicLink { token: tok, url },
     })?
     http.Response.json(200, SentEnvelope { sent: true })
+}
+
+priv fn complete_magic_link_token(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+    token: str,
+    redirect_if_configured: bool,
+) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let ver = auth.consume_verification("magic_link", token)?
+    let email_norm = ver.identifier.clone()
+    let user = match find_user_by_email(email_norm)? {
+        .Some(existing) => reclaim_unverified_user_on_verified_login(snap, existing)?,
+        .None => create_user_record(email_norm, email_norm, true, "magic_link")?,
+    }
+    let config = auth.Settings.get()
+    let meta = auth.extract_request_meta(config, req)
+    if redirect_if_configured {
+        if ver.payload_json is .Some(redir) {
+            if !redir.is_empty() {
+                if auth.is_user_disabled(user.id)? {
+                    fail auth.Error.Forbidden
+                }
+                if snap.has_plugin("two-factor") && user_has_two_factor_enabled(user.id)? {
+                    let chal_tok = auth.issue_verification(user.email_normalized, "two_factor_challenge", .Some(user.id), .None, 300_000)?
+                    let sep = if redir.contains("?") { "&" } else { "?" }
+                    return http.Response.empty(302).with_header("Location", "$redir${sep}two_factor_required=1&challenge_token=${percent_encode_component(chal_tok)}")
+                }
+                let ts = auth.now_ms()
+                let (raw_tok, _rec, view) = auth.create_session(snap, user, .None, Map.new(), meta.ip_address, meta.user_agent)?
+                let r302 = http.Response.empty(302).with_header("Location", redir)
+                return auth.attach_session_cookies(move r302, config, raw_tok, user, view, ts)
+            }
+        }
+    }
+    issue_session_or_2fa_challenge(snap, 200, user, meta)?
 }
 
 pub fn handle_magic_link_verify(
@@ -47,14 +82,15 @@ pub fn handle_magic_link_verify(
     req: http.Request,
 ) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<MagicLinkVerifyInput>(req)?
-    let ver = auth.consume_verification("magic_link", input.token)?
-    let email_norm = ver.identifier.clone()
-    let user = match find_user_by_email(email_norm)? {
-        .Some(existing) => reclaim_unverified_user_on_verified_login(snap, existing)?,
-        .None => create_user_record(email_norm, email_norm, true, "magic_link")?,
-    }
-    let meta = auth.extract_request_meta(auth.Settings.get(), req)
-    issue_session_or_2fa_challenge(snap, 200, user, meta)?
+    complete_magic_link_token(snap, req, input.token, false)?
+}
+
+pub fn handle_magic_link_verify_get(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let .Some(token) = query_param(req, "token") else { fail auth.Error.BadRequest }
+    complete_magic_link_token(snap, req, token, true)?
 }
 
 pub fn magic_link_endpoints() -> Vec<auth.PluginEndpoint> {
@@ -105,11 +141,13 @@ pub layer MagicLinkPlugin: auth.Catalog needs {
         auth.Catalog.routes(mut b)?
         let specs = magic_link_endpoints()
         auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+        b.add(.Get, "/api/auth/magic-link/verify", auth.route_key(.Get, "/api/auth/magic-link/verify"))?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
         if route_id == auth.endpoint_id_key("magicLink.send") { return .Some(handle_magic_link_send(req)?) }
         if route_id == auth.endpoint_id_key("magicLink.verify") { return .Some(handle_magic_link_verify(snap, req)?) }
+        if route_id == auth.route_key(.Get, "/api/auth/magic-link/verify") { return .Some(handle_magic_link_verify_get(snap, req)?) }
         auth.Catalog.dispatch(snap, route_id, req)?
     }
 }
@@ -235,8 +273,9 @@ priv struct AccountUserRow {
 
 priv fn find_oauth_provider(config: auth.Config, provider_id: str) -> Option<auth.OAuthProviderConfig> fails { auth.Error } {
     for i in 0..config.oauth_providers.len() {
-        if config.oauth_providers[i].id == provider_id {
-            return .Some(normalize_oauth_provider(config.oauth_providers[i].clone())?)
+        let normalized = normalize_oauth_provider(config.oauth_providers[i].clone())?
+        if normalized.id == provider_id {
+            return .Some(normalized)
         }
     }
     .None
@@ -255,12 +294,14 @@ pub fn is_safe_idp_url(url: str, allow_http: bool) -> bool {
     u.starts_with("https://") || (allow_http && u.starts_with("http://"))
 }
 
-priv fn resolve_oidc_endpoints_for_provider(
-    issuer_cfg: str,
-    microsoft_tenant: str,
+/// Resolves OIDC endpoints via OpenID Connect Discovery 1.0 (`/.well-known/openid-configuration`),
+/// falling back to `{$issuer}/{authorize,token,jwks}` only when the IdP returns 404 on discovery.
+pub fn resolve_oidc_endpoints(
+    issuer: str,
     allow_http: bool,
+    microsoft_tenant: str = "",
 ) -> ResolvedOidcEndpoints needs { http.Client } fails { auth.Error } {
-    let exact_iss = issuer_cfg.trim()
+    let exact_iss = issuer.trim()
     let disc_iss = if exact_iss.contains("{tenantid}") {
         let ten = if microsoft_tenant.trim().is_empty() { "common" } else { microsoft_tenant.trim() }
         exact_iss.replace("{tenantid}", ten)
@@ -308,15 +349,6 @@ priv fn resolve_oidc_endpoints_for_provider(
     fail auth.Error.Unauthorized
 }
 
-/// Resolves OIDC endpoints via OpenID Connect Discovery 1.0 (`/.well-known/openid-configuration`),
-/// falling back to `{$issuer}/{authorize,token,jwks}` only when the IdP returns 404 on discovery.
-pub fn resolve_oidc_endpoints(
-    issuer: str,
-    allow_http: bool,
-) -> ResolvedOidcEndpoints needs { http.Client } fails { auth.Error } {
-    resolve_oidc_endpoints_for_provider(issuer, "", allow_http)?
-}
-
 pub fn require_json_post_csrf_safe(config: auth.Config, req: http.Request) fails { auth.Error } {
     if req.header("Origin") is .Some(orig) {
         auth.check_csrf_origin(config, .Some(orig))?
@@ -329,9 +361,10 @@ pub fn require_json_post_csrf_safe(config: auth.Config, req: http.Request) fails
     }
 }
 
-priv fn exchange_oauth_code_with_auth_method(
+/// Sends an RFC 6749 §4.1.3 `application/x-www-form-urlencoded` authorization-code token request.
+pub fn exchange_oauth_authorization_code(
     params: OAuthTokenFormParams,
-    token_auth_method: str,
+    token_auth_method: str = "client_secret_post",
 ) -> TokenExchangeResponse needs { http.Client } fails { auth.Error } {
     if params.token_url.is_empty() {
         fail auth.Error.Unauthorized
@@ -371,13 +404,6 @@ priv fn exchange_oauth_code_with_auth_method(
     }
 }
 
-/// Sends an RFC 6749 §4.1.3 `application/x-www-form-urlencoded` authorization-code token request.
-pub fn exchange_oauth_authorization_code(
-    params: OAuthTokenFormParams,
-) -> TokenExchangeResponse needs { http.Client } fails { auth.Error } {
-    exchange_oauth_code_with_auth_method(params, "client_secret_post")?
-}
-
 priv fn start_oauth_flow(
     config: auth.Config,
     input: OAuthAuthorizeInput,
@@ -411,7 +437,7 @@ priv fn start_oauth_flow(
             || prov.token_url.is_empty()
             || (prov.ed25519_public_key_hex.is_empty() && prov.jwks_url.is_empty())
         if need_disc && !prov.issuer.is_empty() {
-            .Some(resolve_oidc_endpoints_for_provider(prov.issuer, prov.microsoft_tenant, config.allow_loopback_http_idp)?)
+            .Some(resolve_oidc_endpoints(prov.issuer, config.allow_loopback_http_idp, prov.microsoft_tenant)?)
         } else {
             .None
         }
@@ -508,7 +534,7 @@ priv fn start_oauth_flow(
         authorization_url: url,
         state: raw_state,
     })
-    auth.attach_oauth_state_cookie_mode(move resp, config, binding_tok, is_form_post)
+    auth.attach_oauth_state_cookie(move resp, config, binding_tok, is_form_post)
 }
 
 pub fn handle_oauth_authorize(
@@ -1161,7 +1187,7 @@ priv fn maybe_redirect_oauth_idp_error(
         let sep = if st.error_return_to.contains("?") { "&" } else { "?" }
         let loc = "${st.error_return_to}${sep}error=${percent_encode_component(idp_error)}"
         let resp = http.Response.empty(302).with_header("Location", loc)
-        .Some(auth.clear_oauth_state_cookie_mode(move resp, config, st.is_form_post))
+        .Some(auth.clear_oauth_state_cookie(move resp, config, st.is_form_post))
     }
     res_opt ?? .None
 }
@@ -1227,7 +1253,7 @@ priv fn complete_oauth_callback(
         ""
     }
     let effective_token_url = if !prov.token_url.is_empty() { prov.token_url.clone() } else { st.token_url.clone() }
-    let tok_resp = exchange_oauth_code_with_auth_method(
+    let tok_resp = exchange_oauth_authorization_code(
         OAuthTokenFormParams {
             token_url: effective_token_url,
             code: input.code.clone(),
@@ -1236,7 +1262,7 @@ priv fn complete_oauth_callback(
             redirect_uri: st.redirect_uri.clone(),
             code_verifier: st.code_verifier.clone(),
         },
-        prov.token_auth_method.clone(),
+        prov.token_auth_method,
     )?
 
     let identity: ResolvedOAuthIdentity = if prov.mode == "oauth2_userinfo" {
@@ -1259,7 +1285,7 @@ priv fn complete_oauth_callback(
             } else if !st.jwks_url.is_empty() {
                 st.jwks_url.clone()
             } else if !prov.issuer.is_empty() {
-                resolve_oidc_endpoints_for_provider(prov.issuer, prov.microsoft_tenant, config.allow_loopback_http_idp)?.jwks_uri
+                resolve_oidc_endpoints(prov.issuer, config.allow_loopback_http_idp, prov.microsoft_tenant)?.jwks_uri
             } else {
                 ""
             }
@@ -1291,22 +1317,22 @@ priv fn complete_oauth_callback(
         if !st.return_to.is_empty() {
             let redir_resp = http.Response.empty(302).with_header("Location", st.return_to)
             if browser_flow {
-                return auth.clear_oauth_state_cookie_mode(move redir_resp, config, st.is_form_post)
+                return auth.clear_oauth_state_cookie(move redir_resp, config, st.is_form_post)
             }
             return redir_resp
         }
         let resp = issue_session_response_with_cookies(snap, 200, linked_user, .None, .None, browser_flow, meta)?
         if browser_flow {
-            return auth.clear_oauth_state_cookie_mode(move resp, config, st.is_form_post)
+            return auth.clear_oauth_state_cookie(move resp, config, st.is_form_post)
         }
         return resp
     }
 
     let user = upsert_resolved_oauth_identity(snap, config, prov.id, identity, tok_resp)?
-    if auth.is_user_disabled(user.id.clone())? {
+    if auth.is_user_disabled(user.id)? {
         fail auth.Error.Forbidden
     }
-    if snap.has_plugin("two-factor") && user_has_two_factor_enabled(user.id.clone())? {
+    if snap.has_plugin("two-factor") && user_has_two_factor_enabled(user.id)? {
         let chal_tok = auth.issue_verification(
             user.email_normalized,
             "two_factor_challenge",
@@ -1318,14 +1344,14 @@ priv fn complete_oauth_callback(
             let sep = if st.return_to.contains("?") { "&" } else { "?" }
             let loc = "${st.return_to}${sep}two_factor_required=1&challenge_token=${percent_encode_component(chal_tok)}"
             let r302 = http.Response.empty(302).with_header("Location", loc)
-            return auth.clear_oauth_state_cookie_mode(move r302, config, st.is_form_post)
+            return auth.clear_oauth_state_cookie(move r302, config, st.is_form_post)
         }
         let chal_resp = http.Response.json(200, TwoFactorChallengeEnvelope {
             two_factor_required: true,
             challenge_token: chal_tok,
         })
         if browser_flow {
-            return auth.clear_oauth_state_cookie_mode(move chal_resp, config, st.is_form_post)
+            return auth.clear_oauth_state_cookie(move chal_resp, config, st.is_form_post)
         }
         return chal_resp
     }
@@ -1342,12 +1368,12 @@ priv fn complete_oauth_callback(
         )?
         let r302 = http.Response.empty(302).with_header("Location", st.return_to)
         let with_sess = auth.attach_session_cookies(move r302, config, raw_tok, user, view, ts)
-        return auth.clear_oauth_state_cookie_mode(move with_sess, config, st.is_form_post)
+        return auth.clear_oauth_state_cookie(move with_sess, config, st.is_form_post)
     }
 
     let resp = issue_session_response_with_cookies(snap, 200, user, .None, .None, browser_flow, meta)?
     if browser_flow {
-        return auth.clear_oauth_state_cookie_mode(move resp, config, st.is_form_post)
+        return auth.clear_oauth_state_cookie(move resp, config, st.is_form_post)
     }
     resp
 }

@@ -41,16 +41,7 @@ priv fn append_hook_log(
     if path.is_empty() {
         return
     }
-    let line = std.json.encode(entry)
-    std.sync.Mutex.with(lock, { mut _cnt =>
-        let read_opt: Option<str> = try std.sys.Fs.read_text(path)
-        let out = read_opt ?? ""
-        out.push(line)
-        out.push("\n")
-        if (try std.sys.write_text(path, out)).is_err() {
-            fail Error.Internal
-        }
-    })
+    append_jsonl_line(lock, path, std.json.encode(entry))?
 }
 
 /// Config-driven `AuthHooks` layer enforcing `Config.signup_blocked_domains` and optional JSONL `hook_log_path`.

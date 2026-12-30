@@ -152,6 +152,29 @@ priv fn payload_to_json(payload: MailPayload) -> OutboxPayloadJson {
     }
 }
 
+/// Appends a single UTF-8 JSONL record with `O_APPEND` under `lock` (`pkg/auth` shared outbox/hook writer).
+pub fn append_jsonl_line(
+    lock: std.sync.Mutex<u64>,
+    path: str,
+    line: str,
+) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() {
+        return
+    }
+    let record = line.clone()
+    record.push("\n")
+    std.sync.Mutex.with(lock, { mut _cnt =>
+        let .Ok(fd) = (try std.sys.Fs.open(path, .Append)) else {
+            fail Error.Internal
+        }
+        let res = try std.sys.Fs.write_all(fd, std.bytes.of_str(record).view_of())
+        std.sys.Fs.close_quiet(move fd)
+        if res.is_err() {
+            fail Error.Internal
+        }
+    })
+}
+
 /// JSONL file outbox `Mailer` layer appending one structured JSON object per sent message.
 pub layer FileMailer(outbox_path: str): Mailer needs { std.sys.Fs } {
     let lock: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
@@ -168,15 +191,6 @@ pub layer FileMailer(outbox_path: str): Mailer needs { std.sys.Fs } {
             expires_at_ms: msg.expires_at_ms,
             payload: payload_to_json(msg.payload),
         })
-        std.sync.Mutex.with(lock, { mut _cnt =>
-            let read_opt: Option<str> = try std.sys.Fs.read_text(outbox_path)
-            let existing = read_opt ?? ""
-            let out = existing
-            out.push(line)
-            out.push("\n")
-            if (try std.sys.write_text(outbox_path, out)).is_err() {
-                fail Error.Internal
-            }
-        })
+        append_jsonl_line(lock, outbox_path, line)?
     }
 }

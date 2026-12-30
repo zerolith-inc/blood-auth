@@ -91,35 +91,23 @@ pub fn oauth_state_cookie_name(config: Config) -> str {
     if config.allow_insecure_http { "auth.oauth_state" } else { "__Host-auth.oauth_state" }
 }
 
-pub fn attach_oauth_state_cookie_mode(
-    move resp: http.Response,
-    config: Config,
-    binding_token: str,
-    cross_site_post: bool,
-) -> http.Response {
-    let cname = oauth_state_cookie_name(config)
-    resp.with_added_header("Set-Cookie", format_set_cookie_samesite(config, cname, binding_token, 600, cross_site_post))
-}
-
 pub fn attach_oauth_state_cookie(
     move resp: http.Response,
     config: Config,
     binding_token: str,
-) -> http.Response {
-    attach_oauth_state_cookie_mode(move resp, config, binding_token, false)
-}
-
-pub fn clear_oauth_state_cookie_mode(
-    move resp: http.Response,
-    config: Config,
-    cross_site_post: bool,
+    cross_site_post: bool = false,
 ) -> http.Response {
     let cname = oauth_state_cookie_name(config)
-    resp.with_added_header("Set-Cookie", format_set_cookie_samesite(config, cname, "", 0, cross_site_post))
+    resp.with_added_header("Set-Cookie", format_set_cookie(config, cname, binding_token, 600, cross_site_post))
 }
 
-pub fn clear_oauth_state_cookie(move resp: http.Response, config: Config) -> http.Response {
-    clear_oauth_state_cookie_mode(move resp, config, false)
+pub fn clear_oauth_state_cookie(
+    move resp: http.Response,
+    config: Config,
+    cross_site_post: bool = false,
+) -> http.Response {
+    let cname = oauth_state_cookie_name(config)
+    resp.with_added_header("Set-Cookie", format_set_cookie(config, cname, "", 0, cross_site_post))
 }
 
 /// Enforces RFC 6749 §10.12 browser binding on OAuth / SSO-OIDC redirect callbacks.
@@ -147,12 +135,12 @@ pub fn verify_oauth_state_cookie(
     }
 }
 
-pub fn format_set_cookie_samesite(
+pub fn format_set_cookie(
     config: Config,
     name: str,
     value: str,
     max_age_sec: i64,
-    cross_site_post: bool,
+    cross_site_post: bool = false,
 ) -> str {
     let attrs = if config.allow_insecure_http {
         "HttpOnly; SameSite=Lax; Path=/; Max-Age=${max_age_sec}"
@@ -162,10 +150,6 @@ pub fn format_set_cookie_samesite(
         "HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${max_age_sec}"
     }
     "$name=$value; $attrs"
-}
-
-pub fn format_set_cookie(config: Config, name: str, value: str, max_age_sec: i64) -> str {
-    format_set_cookie_samesite(config, name, value, max_age_sec, false)
 }
 
 pub fn attach_session_cookies(

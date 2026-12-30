@@ -210,6 +210,29 @@ pub fn is_safe_return_to_url(config: auth.Config, raw_target: str) -> bool {
     false
 }
 
+pub fn validate_optional_callback_url(
+    config: auth.Config,
+    custom_cb: Option<str>,
+) -> Option<str> fails { auth.Error } {
+    match custom_cb {
+        .Some(cb) => {
+            if !is_safe_return_to_url(config, cb) {
+                fail auth.Error.BadRequest
+            }
+            .Some(cb.clone())
+        },
+        .None => .None,
+    }
+}
+
+pub fn expand_callback_url(config: auth.Config, cb: str) -> str {
+    if cb.starts_with("/") {
+        "${config.base_url}$cb"
+    } else {
+        cb.clone()
+    }
+}
+
 priv fn insert_user_record(
     email: str,
     name: str,

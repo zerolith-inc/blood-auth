@@ -55,6 +55,22 @@ priv fn require_live_system_admin(
     }
 }
 
+priv fn escape_sql_like_pattern(raw: str) -> str {
+    let out = "%"
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' || b == '%' || b == '_' {
+            out.push("\\")
+        }
+        let one: [u8; 1] = [b]
+        if (try std.bytes.to_str(one)) is .Ok(ch) {
+            out.push(ch)
+        }
+    }
+    out.push("%")
+    out
+}
+
 priv fn eval_admin_list_users(
     snap: auth.CatalogSnapshot,
     req: http.Request,
@@ -75,41 +91,41 @@ priv fn eval_admin_list_users(
         },
         .None => 100i64,
     }
-    let rows_opt: Option<Vec<AdminUserView>> = try sql"SELECT id, email, email_verified, name, image, is_admin, disabled, banned_at_ms, ban_reason, created_at_ms, updated_at_ms FROM auth_users ORDER BY created_at_ms ASC LIMIT $lim".query_as<AdminUserView>()
+    let rows_opt: Option<Vec<AdminUserView>> = if q_filter.is_empty() {
+        try sql"SELECT id, email, email_verified, name, image, is_admin, disabled, banned_at_ms, ban_reason, created_at_ms, updated_at_ms FROM auth_users ORDER BY created_at_ms ASC LIMIT $lim".query_as<AdminUserView>()
+    } else {
+        let pat = escape_sql_like_pattern(q_filter)
+        try sql"SELECT id, email, email_verified, name, image, is_admin, disabled, banned_at_ms, ban_reason, created_at_ms, updated_at_ms FROM auth_users WHERE LOWER(email) LIKE $pat ESCAPE '\\' OR LOWER(name) LIKE $pat ESCAPE '\\' ORDER BY created_at_ms ASC LIMIT $lim".query_as<AdminUserView>()
+    }
     let .Some(rows) = rows_opt else { fail auth.Error.Internal }
     let config = auth.Settings.get()
     let out: Vec<AdminUserView> = []
     for i in 0..rows.len() {
         let r = rows[i].clone()
-        let matches_q = q_filter.is_empty()
-            || auth.normalize_email(r.email).contains(q_filter)
-            || auth.normalize_email(r.name).contains(q_filter)
-        if matches_q {
-            let u_obj = auth.User {
-                id: r.id.clone(),
-                email: r.email.clone(),
-                email_normalized: auth.normalize_email(r.email),
-                email_verified: r.email_verified,
-                name: r.name.clone(),
-                image: r.image.clone(),
-                created_at_ms: r.created_at_ms,
-                updated_at_ms: r.updated_at_ms,
-            }
-            let eff_admin = r.is_admin || user_is_system_admin(snap, config, u_obj)
-            out.push(AdminUserView {
-                id: r.id,
-                email: r.email,
-                email_verified: r.email_verified,
-                name: r.name,
-                image: r.image,
-                is_admin: eff_admin,
-                disabled: r.disabled,
-                banned_at_ms: r.banned_at_ms,
-                ban_reason: r.ban_reason,
-                created_at_ms: r.created_at_ms,
-                updated_at_ms: r.updated_at_ms,
-            })
+        let u_obj = auth.User {
+            id: r.id.clone(),
+            email: r.email.clone(),
+            email_normalized: auth.normalize_email(r.email),
+            email_verified: r.email_verified,
+            name: r.name.clone(),
+            image: r.image.clone(),
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
         }
+        let eff_admin = r.is_admin || user_is_system_admin(snap, config, u_obj)
+        out.push(AdminUserView {
+            id: r.id,
+            email: r.email,
+            email_verified: r.email_verified,
+            name: r.name,
+            image: r.image,
+            is_admin: eff_admin,
+            disabled: r.disabled,
+            banned_at_ms: r.banned_at_ms,
+            ban_reason: r.ban_reason,
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+        })
     }
     http.Response.json(200, AdminUsersOutput { users: out })
 }

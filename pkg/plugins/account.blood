@@ -65,6 +65,7 @@ priv struct VerifyEmailChangeInput {
 priv struct EmailChangePayload {
     pub display_email: str,
     pub initiating_session_id: str,
+    pub callback_url: str = "",
 }
 
 @derive(std.Json, sql.Row, Eq, Show)
@@ -227,21 +228,14 @@ priv fn eval_account_request_email_change(
             fail auth.Error.Conflict
         }
     }
-    let cb_base = match input.callback_url {
-        .Some(cb) => {
-            if !is_safe_return_to_url(config.clone(), cb.clone()) {
-                fail auth.Error.BadRequest
-            }
-            if cb.starts_with("/") { "${config.base_url}$cb" } else { cb }
-        },
-        .None => "${config.base_url}/api/auth/account/verify-email-change",
-    }
+    let valid_cb = validate_optional_callback_url(config, input.callback_url)?
     let payload_str = std.json.encode(EmailChangePayload {
         display_email: trimmed.clone(),
         initiating_session_id: proof.session().id,
+        callback_url: valid_cb ?? "",
     })
     let tok = auth.issue_verification(norm, "email_change", .Some(user.id.clone()), .Some(payload_str), 1_800_000)?
-    let url = build_action_mail_url(cb_base, tok.clone())
+    let url = build_action_mail_url("${config.base_url}/api/auth/account/verify-email-change", tok.clone())
     auth.Mailer.send(auth.MailMessage {
         to: trimmed.clone(),
         expires_at_ms: ts + 1_800_000,
@@ -256,25 +250,27 @@ priv fn eval_account_request_email_change(
     http.Response.json(200, SentEnvelope { sent: true })
 }
 
-pub fn handle_account_verify_email_change(
+priv fn complete_verify_email_change_token(
     snap: auth.CatalogSnapshot,
     req: http.Request,
+    token: str,
+    redirect_if_configured: bool,
 ) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let input = decode_body<VerifyEmailChangeInput>(req)?
-    let ver = auth.consume_verification("email_change", input.token)?
+    let ver = auth.consume_verification("email_change", token)?
     let .Some(uid) = ver.target_id else {
         fail auth.Error.Unauthorized
     }
     let norm_new = ver.identifier.clone()
-    let (display_email, init_sid): (str, Option<str>) = match ver.payload_json {
+    let (display_email, init_sid, stored_cb): (str, Option<str>, str) = match ver.payload_json {
         .Some(raw_p) => match try std.json.decode<EmailChangePayload>(raw_p) {
             .Ok(ep_obj) => (
                 if ep_obj.display_email.is_empty() { norm_new.clone() } else { ep_obj.display_email },
                 if ep_obj.initiating_session_id.is_empty() { .None } else { .Some(ep_obj.initiating_session_id) },
+                ep_obj.callback_url,
             ),
-            .Err(_) => (raw_p, .None),
+            .Err(_) => (raw_p, .None, ""),
         },
-        .None => (norm_new.clone(), .None),
+        .None => (norm_new.clone(), .None, ""),
     }
     let ts = auth.now_ms()
     match try sql"UPDATE auth_users SET email = $display_email, email_normalized = $norm_new, email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec() {
@@ -314,11 +310,15 @@ pub fn handle_account_verify_email_change(
         },
         .None => auth.revoke_all_user_sessions(uid)?,
     }
-    let resp = http.Response.json(200, UserEnvelope { user: updated_user.clone() })
+    let resp = if redirect_if_configured && !stored_cb.is_empty() {
+        http.Response.empty(302).with_header("Location", stored_cb)
+    } else {
+        http.Response.json(200, UserEnvelope { user: updated_user.clone() })
+    }
     if req.header("Cookie") is .Some(cookie_hdr) {
-        let tok_name = auth.session_token_cookie_name(config.clone())
+        let tok_name = auth.session_token_cookie_name(config)
         if auth.parse_cookie_value(cookie_hdr, tok_name) is .Some(cookie_tok) {
-            if auth.lookup_session_db(snap.clone(), cookie_tok.clone(), ts)? is .Some((fresh_u, fresh_s)) {
+            if auth.lookup_session_db(snap, cookie_tok, ts)? is .Some((fresh_u, fresh_s)) {
                 if fresh_u.id == uid {
                     let view = auth.session_to_view(fresh_s, snap.session_ext_columns.view_of())
                     return auth.attach_session_cookies(move resp, config, cookie_tok, updated_user, view, ts)
@@ -327,6 +327,22 @@ pub fn handle_account_verify_email_change(
         }
     }
     resp
+}
+
+pub fn handle_account_verify_email_change(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<VerifyEmailChangeInput>(req)?
+    complete_verify_email_change_token(snap, req, input.token, false)?
+}
+
+pub fn handle_account_verify_email_change_get(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let .Some(token) = query_param(req, "token") else { fail auth.Error.BadRequest }
+    complete_verify_email_change_token(snap, req, token, true)?
 }
 
 priv fn eval_account_list_linked() -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {
@@ -476,9 +492,13 @@ pub layer AccountPlugin: auth.Catalog needs {
         auth.Catalog.routes(mut b)?
         let specs = account_endpoints()
         auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+        b.add(.Get, "/api/auth/account/verify-email-change", auth.route_key(.Get, "/api/auth/account/verify-email-change"))?
     }
 
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.route_key(.Get, "/api/auth/account/verify-email-change") {
+            return .Some(handle_account_verify_email_change_get(snap, req)?)
+        }
         if route_id == auth.endpoint_id_key("account.listSessions") {
             let proof = auth.require_signed_in_db(snap, req)?
             let resp = provide { auth.ProvidedSignedIn(proof) } { eval_account_list_sessions()? }

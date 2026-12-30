@@ -193,6 +193,19 @@ priv layer SelectedCatalog(selected: Vec<str>): auth.Catalog needs { auth.Catalo
         let sel = selected.view_of()
         let active_eps = filter_selected_endpoints(all_eps.view_of(), sel)
         auth.register_plugin_endpoints(mut b, "/api/auth", active_eps.view_of())?
+        if list_contains(sel, "email-password") {
+            b.add(.Get, "/api/auth/email-password/verify-email", auth.route_key(.Get, "/api/auth/email-password/verify-email"))?
+            b.add(.Get, "/api/auth/email-password/reset-password", auth.route_key(.Get, "/api/auth/email-password/reset-password"))?
+        }
+        if list_contains(sel, "magic-link") {
+            b.add(.Get, "/api/auth/magic-link/verify", auth.route_key(.Get, "/api/auth/magic-link/verify"))?
+        }
+        if list_contains(sel, "account") {
+            b.add(.Get, "/api/auth/account/verify-email-change", auth.route_key(.Get, "/api/auth/account/verify-email-change"))?
+        }
+        if list_contains(sel, "organization") {
+            b.add(.Get, "/api/auth/organization/accept-invite", auth.route_key(.Get, "/api/auth/organization/accept-invite"))?
+        }
         if list_contains(sel, "oauth") {
             b.add(.Get, "/api/auth/oauth/callback/{provider}", auth.route_key(.Get, "/api/auth/oauth/callback/{provider}"))?
             b.add(.Post, "/api/auth/oauth/callback/{provider}", auth.route_key(.Post, "/api/auth/oauth/callback/{provider}"))?
