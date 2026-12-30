@@ -348,6 +348,9 @@ pub layer TwoFactorPlugin: auth.Catalog needs {
     fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
         if route_id == auth.endpoint_id_key("twoFactor.setup") {
             let proof = auth.require_signed_in_db(snap, req)?
+            if user_has_two_factor_enabled(proof.user().id)? {
+                let _step_up = auth.require_step_up_db(snap, req)?
+            }
             let resp = provide { auth.ProvidedSignedIn(proof) } {
                 eval_two_factor_setup()?
             }
@@ -355,6 +358,9 @@ pub layer TwoFactorPlugin: auth.Catalog needs {
         }
         if route_id == auth.endpoint_id_key("twoFactor.enable") {
             let proof = auth.require_signed_in_db(snap, req)?
+            if user_has_two_factor_enabled(proof.user().id)? {
+                let _step_up = auth.require_step_up_db(snap, req)?
+            }
             let resp = provide { auth.ProvidedSignedIn(proof) } {
                 eval_two_factor_enable(snap, req)?
             }

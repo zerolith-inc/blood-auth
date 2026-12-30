@@ -327,7 +327,7 @@ pub fn handle_passkey_authenticate_verify(
     if !verify_cose_signature(pk_row.public_key_cose.view_of(), pk_row.alg, signed_msg.view_of(), sig_bytes.view_of()) {
         fail auth.Error.Unauthorized
     }
-    if incoming_count <= pk_row.sign_count {
+    if !check_webauthn_sign_count(pk_row.sign_count, incoming_count) {
         fail auth.Error.Forbidden
     }
     let ts = auth.now_ms()
@@ -339,6 +339,18 @@ pub fn handle_passkey_authenticate_verify(
     }
     let mfa_ts: Option<i64> = if uv { .Some(ts) } else { .None }
     issue_session_response(snap, 200, user, mfa_ts, .None)?
+}
+
+/// WebAuthn Level 2/3 §7.2 step 21: synced non-counting authenticators report `0 -> 0`;
+/// whenever either stored or incoming counter is non-zero, incoming MUST strictly increase.
+pub fn check_webauthn_sign_count(stored_count: i64, incoming_count: i64) -> bool {
+    if stored_count < 0 || incoming_count < 0 {
+        return false
+    }
+    if stored_count == 0 && incoming_count == 0 {
+        return true
+    }
+    incoming_count > stored_count
 }
 
 priv fn eval_passkey_list() -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {

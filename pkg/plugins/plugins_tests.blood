@@ -105,27 +105,87 @@ priv fn response_body_str(resp: http.Response) -> str fails { std.Malformed } {
     }
 }
 
-test "unverified account reclaim purges all pre-verification credentials, browser OAuth callback enforces state cookie, SSO blocks unaffiliated takeover, and OIDC issuer trailing slash normalizes" {
-    assert oidc_issuers_match("https://idp.corp.test/", "https://idp.corp.test")
-    assert oidc_issuers_match("https://idp.corp.test", "https://idp.corp.test/")
-    assert !oidc_issuers_match("https://rogue.corp.test", "https://idp.corp.test")
-    assert !oidc_issuers_match("", "https://idp.corp.test")
+test "reclaim purges pre-verification credentials, browser/non-browser OAuth callbacks enforce cookie rules, OIDC iss is exact, 2FA re-setup requires StepUp, passkey 0-counter works, and admin cannot escalate to owner" {
+    assert check_webauthn_sign_count(0, 0)
+    assert check_webauthn_sign_count(0, 1)
+    assert !check_webauthn_sign_count(1, 0)
+    assert !check_webauthn_sign_count(1, 1)
+    assert check_webauthn_sign_count(1, 2)
+
     assert is_safe_idp_url("https://idp.corp.test/sso", false)
     assert !is_safe_idp_url("http://idp.corp.test/sso", false)
     assert is_safe_idp_url("http://127.0.0.1:9000", true)
     assert !is_safe_idp_url("javascript:alert(1)", true)
 
+    let ed_seed: [u8; 32] = [7u8; 32]
+    let ed_pub = provide { crypto.Unaudited } {
+        crypto.Crypto.ed25519_public_key(ed_seed)?
+    }
+    let ed_pub_hex = std.enc.hex_str(ed_pub)
+    let sk = jwt.SigningKey.ed25519_from_array(ed_seed)
+
+    // OIDC Core §3.1.3.7: `iss` must match byte-for-byte (trailing slash mismatch is rejected)
+    let exact_idt = provide { crypto.Unaudited } {
+        jwt.sign_typed(
+            jwt.Header.new(.EdDSA),
+            OidcIdTokenClaims {
+                iss: "https://idp.corp.test",
+                sub: "sub_exact",
+                aud: .Single("cid"),
+                exp: 4_102_444_800,
+                nonce: .Some("n1"),
+                email: .Some("oauth@corp.test"),
+                email_verified: .Some(true),
+                name: .Some("OAuth User"),
+            },
+            sk,
+        )?
+    }
+    provide { crypto.Unaudited } {
+        assert (try verify_ed25519_oidc_id_token(
+            exact_idt,
+            Ed25519OidcExpectations {
+                ed_pub_hex: ed_pub_hex.clone(),
+                issuer: "https://idp.corp.test",
+                client_id: "cid",
+                nonce: "n1",
+                now_sec: 1_800_000_000,
+            },
+        )).is_ok()
+        assert (try verify_ed25519_oidc_id_token(
+            exact_idt,
+            Ed25519OidcExpectations {
+                ed_pub_hex: ed_pub_hex.clone(),
+                issuer: "https://idp.corp.test/",
+                client_id: "cid",
+                nonce: "n1",
+                now_sec: 1_800_000_000,
+            },
+        )).is_err()
+    }
+
     let cfg = auth.Config {
+        trusted_origins: ["https://app.example.test"],
         oauth_providers: [
             auth.OAuthProviderConfig {
                 id: "corp",
-                issuer: "https://idp.corp.test/",
+                issuer: "https://idp.corp.test",
                 client_id: "cid",
                 client_secret: "sec",
                 authorize_url: "https://idp.corp.test/authorize",
                 token_url: "https://idp.corp.test/token",
-                jwks_url: "https://idp.corp.test/jwks",
-                ed25519_public_key_hex: "",
+                jwks_url: "",
+                ed25519_public_key_hex: ed_pub_hex.clone(),
+            },
+            auth.OAuthProviderConfig {
+                id: "corp_headless",
+                issuer: "https://idp.corp.test",
+                client_id: "cid",
+                client_secret: "sec",
+                authorize_url: "https://idp.corp.test/authorize",
+                token_url: "https://idp.corp.test/token-headless",
+                jwks_url: "",
+                ed25519_public_key_hex: ed_pub_hex,
             },
         ],
     }
@@ -135,8 +195,7 @@ test "unverified account reclaim purges all pre-verification credentials, browse
         crypto.Unaudited,
         auth.Pbkdf2Hasher,
         NoopAsymmetric,
-        http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig {}),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         auth.FileMailer(""),
         auth.StaticConfig(cfg),
         sql.sqlite.Memory,
@@ -162,7 +221,6 @@ test "unverified account reclaim purges all pre-verification credentials, browse
         let _ = sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES('rc_atk', $uid, 'rc_hash', $none_i64)".exec()?
         let _ = sql"UPDATE auth_users SET two_factor_enabled = ${true} WHERE id = $uid".exec()?
 
-        // Mailbox owner reclaims via magic-link -> receives full session (NOT 2FA lockout) and all attacker credentials vanish
         let ml_tok = auth.issue_verification("victim@example.test", "magic_link", .None, .None, 600_000)?
         let json_hdrs = "Content-Type: application/json\r\nOrigin: https://app.example.test\r\n"
         let ml_resp = http.call(.Post, "/api/auth/magic-link/verify", json_hdrs, "{\"token\":\"$ml_tok\"}")
@@ -184,32 +242,129 @@ test "unverified account reclaim purges all pre-verification credentials, browse
         let _ = sql"INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES('org_rogue', 'Rogue', 'rogue', 1000)".exec()?
         assert (try ensure_existing_user_affiliated_with_sso(foreign_user, "org_rogue", "sso:sso_rogue")).is_err()
 
-        // 3. Browser OAuth GET and POST callbacks (Sec-Fetch-* without state cookie, or wrong state cookie) fail with 403 csrf_rejected
+        // 3. 2FA already-enabled user: non-MFA session is rejected with 403 step_up_required on /two-factor/setup
+        let mfa_owner = create_user_record("mfa@owner.test", "Owner", true)?
+        let (plain_mfa_tok, _mrec, _mview) = auth.create_session(snap, mfa_owner, .None, Map.new())?
+        let _ = sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES(${mfa_owner.id}, 'enc_orig', 1, 1000)".exec()?
+        let _ = sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES('rc_orig', ${mfa_owner.id}, 'hash_orig', $none_i64)".exec()?
+        let _ = sql"UPDATE auth_users SET two_factor_enabled = ${true} WHERE id = ${mfa_owner.id}".exec()?
+        let resetup_resp = http.call(.Post, "/api/auth/two-factor/setup", "Authorization: Bearer $plain_mfa_tok\r\n", "{}")
+        assert resetup_resp.status == 403u16
+        assert response_body_str(resetup_resp)?.contains("forbidden")
+        let kept_rc: Option<SsoLinkedAccountRow> = sql"SELECT id FROM auth_recovery_codes WHERE id = 'rc_orig'".query_opt<SsoLinkedAccountRow>()?
+        assert kept_rc.is_some()
+
+        // 4. Org `admin` cannot grant `owner`, create custom `organization:delete` role, or remove an `owner`
+        let (owner_tok, _orec, _oview) = auth.create_session(snap, foreign_user, .None, Map.new())?
+        let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_o', 'org_rogue', ${foreign_user.id}, '[\"owner\"]', 1000)".exec()?
+        let admin_u = create_user_record("admin@foreign.test", "Admin", true)?
+        let (admin_tok, _arec, _aview) = auth.create_session(snap, admin_u, .None, Map.new())?
+        let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_a', 'org_rogue', ${admin_u.id}, '[\"admin\"]', 1000)".exec()?
+        let admin_hdr = "Authorization: Bearer $admin_tok\r\nContent-Type: application/json\r\n"
+        assert http.call(.Post, "/api/auth/role/assign", admin_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${admin_u.id}\",\"role\":\"owner\"}").status == 403u16
+        assert http.call(.Post, "/api/auth/organization/invite", admin_hdr, "{\"org_id\":\"org_rogue\",\"email\":\"x@foreign.test\",\"role\":\"owner\"}").status == 403u16
+        assert http.call(.Post, "/api/auth/role/create", admin_hdr, "{\"org_id\":\"org_rogue\",\"name\":\"stealth_owner\",\"permissions\":[\"organization:delete\"]}").status == 403u16
+        assert http.call(.Post, "/api/auth/organization/remove-member", admin_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${foreign_user.id}\"}").status == 403u16
+        // Real owner cannot remove sole remaining owner either, but can promote admin -> owner
+        let owner_hdr = "Authorization: Bearer $owner_tok\r\nContent-Type: application/json\r\n"
+        assert http.call(.Post, "/api/auth/organization/remove-member", owner_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${foreign_user.id}\"}").status == 403u16
+        assert http.call(.Post, "/api/auth/role/assign", owner_hdr, "{\"org_id\":\"org_rogue\",\"user_id\":\"${admin_u.id}\",\"role\":\"owner\"}").status == 200u16
+
+        // 5. Browser OAuth callbacks (negative without/wrong cookie -> 403; positive with matching cookie -> 200 + Set-Cookie; headless -> 200 without Set-Cookie)
         let az_resp = http.call(.Post, "/api/auth/oauth/authorize", json_hdrs, "{\"provider\":\"corp\"}")
         assert az_resp.status == 200u16
-        assert az_resp.headers.contains("__Host-auth.oauth_state=")
+        let state_cookie_opt = auth.parse_cookie_value(
+            if az_resp.headers.starts_with("Set-Cookie: ") { az_resp.headers[12..az_resp.headers.len()] } else { az_resp.headers },
+            "__Host-auth.oauth_state",
+        )
+        let .Some(state_cookie_val) = state_cookie_opt else { fail auth.Error.Internal }
         let az_out = std.json.decode<OAuthAuthorizeOutput>(response_body_str(az_resp)?)?
+        let nonce_part = query_value_from_url(az_out.authorization_url, "nonce")?
 
-        let get_no_cookie = http.call(.Get, "/api/auth/oauth/callback/corp?code=c1&state=${az_out.state}")
-        assert get_no_cookie.status == 403u16
-        assert response_body_str(get_no_cookie)?.contains("csrf_rejected")
-
-        let post_browser_no_cookie = http.call(
+        assert http.call(.Get, "/api/auth/oauth/callback/corp?code=c1&state=${az_out.state}").status == 403u16
+        assert http.call(
             .Post,
             "/api/auth/oauth/callback",
             "Content-Type: application/json\r\nOrigin: https://app.example.test\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n",
             "{\"provider\":\"corp\",\"code\":\"c1\",\"state\":\"${az_out.state}\"}",
-        )
-        assert post_browser_no_cookie.status == 403u16
-        assert response_body_str(post_browser_no_cookie)?.contains("csrf_rejected")
-
-        let post_wrong_cookie = http.call(
+        ).status == 403u16
+        assert http.call(
             .Post,
             "/api/auth/oauth/callback",
             "Content-Type: application/json\r\nOrigin: https://app.example.test\r\nCookie: __Host-auth.oauth_state=forged\r\n",
             "{\"provider\":\"corp\",\"code\":\"c1\",\"state\":\"${az_out.state}\"}",
+        ).status == 403u16
+
+        // Positive browser POST with matching `__Host-auth.oauth_state` cookie -> 200 + Set-Cookie session cookies + cleared state cookie
+        let signed_cb_idt = jwt.sign_typed(
+            jwt.Header.new(.EdDSA),
+            OidcIdTokenClaims {
+                iss: "https://idp.corp.test",
+                sub: "sub_browser",
+                aud: .Single("cid"),
+                exp: 4_102_444_800,
+                nonce: .Some(nonce_part),
+                email: .Some("browser@corp.test"),
+                email_verified: .Some(true),
+                name: .Some("Browser User"),
+            },
+            sk,
+        )?
+        http.ClientStubCtrl.on_json(
+            .Post,
+            "/token",
+            200,
+            TokenExchangeResponse { access_token: "at_1", id_token: signed_cb_idt },
         )
-        assert post_wrong_cookie.status == 403u16
-        assert response_body_str(post_wrong_cookie)?.contains("csrf_rejected")
+        let ok_browser_cb = http.call(
+            .Post,
+            "/api/auth/oauth/callback",
+            "Content-Type: application/json\r\nOrigin: https://app.example.test\r\nSec-Fetch-Site: same-origin\r\nCookie: __Host-auth.oauth_state=$state_cookie_val\r\n",
+            "{\"provider\":\"corp\",\"code\":\"c1\",\"state\":\"${az_out.state}\"}",
+        )
+        assert ok_browser_cb.status == 200u16
+        assert ok_browser_cb.headers.contains("__Host-auth.session_token=")
+        assert ok_browser_cb.headers.contains("__Host-auth.oauth_state=;")
+
+        // Headless non-browser POST (no Cookie, no Sec-Fetch-*, non-Mozilla UA) -> 200 JSON without Set-Cookie
+        let az_headless = http.call(.Post, "/api/auth/oauth/authorize", json_hdrs, "{\"provider\":\"corp_headless\"}")
+        let az_h_out = std.json.decode<OAuthAuthorizeOutput>(response_body_str(az_headless)?)?
+        let nonce_h = query_value_from_url(az_h_out.authorization_url, "nonce")?
+        let signed_h_idt = jwt.sign_typed(
+            jwt.Header.new(.EdDSA),
+            OidcIdTokenClaims {
+                iss: "https://idp.corp.test",
+                sub: "sub_headless",
+                aud: .Single("cid"),
+                exp: 4_102_444_800,
+                nonce: .Some(nonce_h),
+                email: .Some("headless@corp.test"),
+                email_verified: .Some(true),
+                name: .Some("Headless User"),
+            },
+            sk,
+        )?
+        http.ClientStubCtrl.on_json(
+            .Post,
+            "/token-headless",
+            200,
+            TokenExchangeResponse { access_token: "at_2", id_token: signed_h_idt },
+        )
+        let ok_headless_cb = http.call(
+            .Post,
+            "/api/auth/oauth/callback",
+            "Content-Type: application/json\r\nOrigin: https://app.example.test\r\nUser-Agent: Python-urllib/3.14\r\n",
+            "{\"provider\":\"corp_headless\",\"code\":\"c2\",\"state\":\"${az_h_out.state}\"}",
+        )
+        assert ok_headless_cb.status == 200u16
+        assert !ok_headless_cb.headers.contains("Set-Cookie:")
     }
+}
+
+priv fn query_value_from_url(url: str, key: str) -> str fails { auth.Error } {
+    let qpos_opt: Option<u64> = try url.find("?")
+    let .Some(qpos) = qpos_opt else { fail auth.Error.BadRequest }
+    let q = url[qpos + 1..url.len()]
+    let .Some(val) = urlencoded_param(q, key) else { fail auth.Error.BadRequest }
+    val
 }

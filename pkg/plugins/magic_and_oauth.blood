@@ -227,12 +227,6 @@ priv fn trim_optional_trailing_slash(s: str) -> str {
     t
 }
 
-pub fn oidc_issuers_match(actual: str, expected: str) -> bool {
-    let a = trim_optional_trailing_slash(actual)
-    let e = trim_optional_trailing_slash(expected)
-    !a.is_empty() && a == e
-}
-
 pub fn is_safe_idp_url(url: str, allow_http: bool) -> bool {
     let u = url.trim()
     u.starts_with("https://") || (allow_http && u.starts_with("http://"))
@@ -244,7 +238,8 @@ pub fn resolve_oidc_endpoints(
     issuer: str,
     allow_http: bool,
 ) -> ResolvedOidcEndpoints needs { http.Client } fails { auth.Error } {
-    let base_iss = trim_optional_trailing_slash(issuer)
+    let exact_iss = issuer.trim()
+    let base_iss = trim_optional_trailing_slash(exact_iss)
     if !is_safe_idp_url(base_iss, allow_http) {
         fail auth.Error.BadRequest
     }
@@ -258,7 +253,7 @@ pub fn resolve_oidc_endpoints(
         let doc_opt: Option<OidcDiscoveryDoc> = try resp.json<OidcDiscoveryDoc>()
         let .Some(doc) = doc_opt else { fail auth.Error.Unauthorized }
         if doc.issuer is .Some(disc_iss) {
-            if !oidc_issuers_match(disc_iss, base_iss) {
+            if disc_iss.trim() != exact_iss {
                 fail auth.Error.Unauthorized
             }
         }
@@ -429,7 +424,7 @@ pub fn verify_ed25519_oidc_id_token(
     let policy = jwt.Validation {
         allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
         now: expect.now_sec,
-        issuer: .None,
+        issuer: .Some(expect.issuer.clone()),
         audience: .Some(expect.client_id.clone()),
     }
     let verified_opt: Option<jwt.TypedToken<OidcIdTokenClaims>> = try jwt.verify_typed<OidcIdTokenClaims>(id_token, vk, policy)
@@ -437,7 +432,7 @@ pub fn verify_ed25519_oidc_id_token(
         fail auth.Error.Unauthorized
     }
     let claims = verified.payload
-    if !oidc_issuers_match(claims.iss, expect.issuer) || claims.nonce != .Some(expect.nonce.clone()) {
+    if claims.nonce != .Some(expect.nonce.clone()) {
         fail auth.Error.Unauthorized
     }
     claims
@@ -452,7 +447,7 @@ pub fn verify_oidc_id_token_with_jwks(
     let base_policy = jwt.Validation {
         allowed_algorithms: jwt.AlgorithmSet.empty(),
         now: expect.now_sec,
-        issuer: .None,
+        issuer: .Some(expect.issuer.clone()),
         audience: .Some(expect.client_id.clone()),
     }
     for i in 0..jwks.keys.len() {
@@ -500,7 +495,7 @@ pub fn verify_oidc_id_token_with_jwks(
                             )
                             if raw_opt is .Some(raw_tok) {
                                 if (try std.json.decode<OidcIdTokenClaims>(raw_tok.payload_json)) is .Ok(claims) {
-                                    if oidc_issuers_match(claims.iss, expect.issuer) && claims.nonce == .Some(expect.nonce.clone()) {
+                                    if claims.nonce == .Some(expect.nonce.clone()) {
                                         return claims
                                     }
                                 }
@@ -535,7 +530,7 @@ pub fn verify_oidc_id_token_with_jwks(
                                 )
                                 if raw_opt is .Some(raw_tok) {
                                     if (try std.json.decode<OidcIdTokenClaims>(raw_tok.payload_json)) is .Ok(claims) {
-                                        if oidc_issuers_match(claims.iss, expect.issuer) && claims.nonce == .Some(expect.nonce.clone()) {
+                                        if claims.nonce == .Some(expect.nonce.clone()) {
                                             return claims
                                         }
                                     }

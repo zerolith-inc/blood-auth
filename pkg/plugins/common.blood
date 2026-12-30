@@ -194,8 +194,9 @@ pub fn create_user_record(
 
 /// Reclaims a pre-registered unverified local account upon trusted email ownership proof
 /// (`magic-link`, `email_verified=true` OAuth/SSO, or `password_reset`), purging all pre-verification
-/// credentials (passwords, sessions, pending challenges, 2FA/recovery codes, Passkeys, and API keys)
-/// so a pre-registering attacker retains zero access and cannot lock out the mailbox owner via 2FA.
+/// DB credentials (passwords, sessions, pending challenges, 2FA/recovery codes, Passkeys, and API keys)
+/// so pre-verification DB credentials are invalidated (subject to the bounded short-lived cookie cache TTL
+/// in `DESIGN.md` §3.2) and a pre-registering attacker cannot lock out the mailbox owner via 2FA.
 pub fn reclaim_unverified_user_on_verified_login(
     snap: auth.CatalogSnapshot,
     existing: auth.User,
@@ -308,6 +309,15 @@ pub fn issue_session_response(
     issue_session_response_with_cookies(snap, status, user, mfa_verified_at_ms, active_org_id, true)?
 }
 
+pub fn user_has_two_factor_enabled(user_id: str) -> bool needs { sql.Db } fails { auth.Error } {
+    let tf_res: Option<Option<TwoFactorFlagRow>> = try sql"SELECT two_factor_enabled FROM auth_users WHERE id = $user_id".query_opt<TwoFactorFlagRow>()
+    match tf_res {
+        .Some(.Some(tf)) => tf.two_factor_enabled,
+        .Some(.None) => false,
+        .None => fail auth.Error.Internal,
+    }
+}
+
 /// Checks `two_factor_enabled` when `two-factor` is composed into `Catalog`, issuing a `pending_2fa`
 /// challenge instead of a full session (`DESIGN.md` §§5.1, 5.3).
 pub fn issue_session_or_2fa_challenge(
@@ -317,21 +327,18 @@ pub fn issue_session_or_2fa_challenge(
 ) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     if snap.has_plugin("two-factor") {
         let uid = user.id.clone()
-        let tf_res: Option<Option<TwoFactorFlagRow>> = try sql"SELECT two_factor_enabled FROM auth_users WHERE id = $uid".query_opt<TwoFactorFlagRow>()
-        if tf_res is .Some(.Some(tf)) {
-            if tf.two_factor_enabled {
-                let chal_tok = auth.issue_verification(
-                    user.email_normalized,
-                    "two_factor_challenge",
-                    .Some(uid),
-                    .None,
-                    300_000,
-                )?
-                return http.Response.json(200, TwoFactorChallengeEnvelope {
-                    two_factor_required: true,
-                    challenge_token: chal_tok,
-                })
-            }
+        if user_has_two_factor_enabled(uid)? {
+            let chal_tok = auth.issue_verification(
+                user.email_normalized,
+                "two_factor_challenge",
+                .Some(uid),
+                .None,
+                300_000,
+            )?
+            return http.Response.json(200, TwoFactorChallengeEnvelope {
+                two_factor_required: true,
+                challenge_token: chal_tok,
+            })
         }
     }
     issue_session_response(snap, status, user, .None, .None)?

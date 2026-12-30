@@ -397,6 +397,9 @@ priv fn eval_sso_register(
     let dom_tok_hash = auth.sha256_str_hex(dom_tok)
     let ts = auth.now_ms()
     let def_role = input.default_role ?? "member"
+    if def_role == "owner" {
+        OrgService.require_owner(proof.user().id, input.org_id)?
+    }
     let secret_enc: Option<str> = match input.oidc_client_secret {
         .Some(sec) => if sec.is_empty() { .None } else { .Some(auth.seal_field(config, "blood-auth.sso-oidc.v1|$pid", std.bytes.of_str(sec).view_of())?) },
         .None => .None,
