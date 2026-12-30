@@ -65,7 +65,9 @@ def build_signed_saml_assertion(
     email: str,
     not_before: int,
     not_on_or_after: int,
+    destination: str | None = None,
 ) -> tuple[str, str]:
+    resp_dest = destination if destination is not None else recipient
     issue_ts = iso_utc(not_before)
     nb_ts = iso_utc(not_before)
     noa_ts = iso_utc(not_on_or_after)
@@ -94,7 +96,7 @@ def build_signed_saml_assertion(
     signed_assertion_xml = etree.tostring(signed_el, encoding="unicode")
     response_xml = (
         f'<samlp:Response xmlns:samlp="{SAMLP_NS}" xmlns:saml="{SAML_NS}" '
-        f'ID="_resp_{assertion_id}" Version="2.0" Destination="{recipient}">'
+        f'ID="_resp_{assertion_id}" Version="2.0" Destination="{resp_dest}">'
         f"<saml:Issuer>{issuer}</saml:Issuer>"
         f'<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>'
         f"{signed_assertion_xml}"
@@ -343,6 +345,12 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
 
         code, _, inv = http_json("POST", f"{base}/api/auth/organization/invite", {"org_id": org_id, "email": "bob@acme.test", "role": "member"}, headers=h_alice)
         assert code in (200, 201), inv
+        # Verify unconsumed invitation token SHA-256 is stored BEFORE accept-invite (compatible with UPDATE or DELETE...RETURNING)!
+        audit_db_no_plaintext_secrets(
+            db_url,
+            [inv["token"]],
+            required_hashes=[("auth_invitations", "token_hash", inv["token"])],
+        )
         # Mallory (wrong recipient email!) MUST NOT be able to accept Bob's invitation token!
         assert http_json("POST", f"{base}/api/auth/organization/accept-invite", {"token": inv["token"]}, headers=h_mallory)[0] == 403, (
             "Invitation bound to bob@acme.test was accepted by mallory@other.test!"
@@ -351,13 +359,6 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         assert code == 200
         code, _, _ = http_json("POST", f"{base}/api/auth/team/add-member", {"org_id": org_id, "team_id": team_id, "user_id": bob["user"]["id"]}, headers=h_alice)
         assert code == 200
-
-        # Non-admin member Bob AND outsider Mallory MUST receive 403 on all org admin endpoints (invite, team/create, role/create, sso/register)!
-        for unpriv_hdr in (h_bob, h_mallory):
-            assert http_json("POST", f"{base}/api/auth/organization/invite", {"org_id": org_id, "email": "escalate@acme.test", "role": "owner"}, headers=unpriv_hdr)[0] == 403, "Unprivileged user invited owner!"
-            assert http_json("POST", f"{base}/api/auth/team/create", {"org_id": org_id, "name": "Rogue", "slug": "rogue"}, headers=unpriv_hdr)[0] == 403, "Unprivileged user created team!"
-            assert http_json("POST", f"{base}/api/auth/role/create", {"org_id": org_id, "name": "rogue_role", "permissions": ["projects:delete"]}, headers=unpriv_hdr)[0] == 403, "Unprivileged user created role!"
-            assert http_json("POST", f"{base}/api/auth/sso/register", {"org_id": org_id, "kind": "saml", "domain": "rogue.test", "default_role": "owner"}, headers=unpriv_hdr)[0] == 403, "Unprivileged user registered SSO!"
 
         assert http_json("GET", f"{base}/api/app/orgs/{org_id}/projects", headers=h_bob)[0] == 200
         assert http_json("DELETE", f"{base}/api/app/orgs/{org_id}/projects", headers=h_bob)[0] == 403
@@ -442,6 +443,24 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         provider_id = sso_reg["provider"]["id"]
         domain_verify_token = sso_reg["domain_verification_token"]
 
+        # Table-driven RBAC guard check across ALL 10 admin endpoints for BOTH plain member Charlie AND outsider Mallory!
+        admin_endpoints_table = [
+            ("/api/auth/organization/invite", {"org_id": org_id, "email": "escalate@acme.test", "role": "owner"}),
+            ("/api/auth/organization/remove-member", {"org_id": org_id, "user_id": alice["user"]["id"]}),
+            ("/api/auth/team/create", {"org_id": org_id, "name": "Rogue", "slug": "rogue"}),
+            ("/api/auth/team/add-member", {"org_id": org_id, "team_id": team_id, "user_id": charlie["user"]["id"]}),
+            ("/api/auth/team/remove-member", {"org_id": org_id, "team_id": team_id, "user_id": bob["user"]["id"]}),
+            ("/api/auth/role/create", {"org_id": org_id, "name": "rogue_role", "permissions": ["projects:delete"]}),
+            ("/api/auth/role/update", {"org_id": org_id, "name": "project_ops", "permissions": ["projects:delete"]}),
+            ("/api/auth/role/assign", {"org_id": org_id, "user_id": charlie["user"]["id"], "role": "owner"}),
+            ("/api/auth/sso/register", {"org_id": org_id, "kind": "saml", "domain": "rogue.test", "default_role": "owner"}),
+            ("/api/auth/sso/verify-domain", {"provider_id": provider_id, "token": domain_verify_token}),
+        ]
+        for actor_label, unpriv_hdr in (("member", h_charlie), ("outsider", h_mallory)):
+            for ep_path, ep_payload in admin_endpoints_table:
+                st_admin, _, _ = http_json("POST", f"{base}{ep_path}", ep_payload, headers=unpriv_hdr)
+                assert st_admin == 403, f"Unprivileged {actor_label} succeeded on admin endpoint {ep_path}: {st_admin}"
+
         now_sec = int(time.time())
         good_xml, xsw_attacks = build_xsw_attacks(rsa_sk, cert_pem, now_sec)
         good_b64 = base64.b64encode(good_xml.encode("utf-8")).decode("ascii")
@@ -507,6 +526,7 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
             rsa_sk, cert_pem, "_assert_rcp_1", "https://idp.acme.test",
             "https://other-sp.example.test/api/auth/sso/saml/acs", "https://app.example.test",
             "employee@acme.test", now_sec - 60, now_sec + 300,
+            destination="https://app.example.test/api/auth/sso/saml/acs",
         )
         bad_dest_xml = good_xml.replace(
             'Destination="https://app.example.test/api/auth/sso/saml/acs"',
@@ -547,17 +567,18 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         assert code_saml_replay in (400, 401, 403, 409), f"SAML AssertionID replay accepted: {code_saml_replay}"
 
         # Full-database plaintext audit across all B2B / API-key / invitation / SSO tables!
+        raw_key_secret = raw_key.rsplit("_", 1)[-1]
+        charlie_key_secret = ak_charlie["key"].rsplit("_", 1)[-1]
         audit_db_no_plaintext_secrets(
             db_url,
             [
                 alice["token"], bob["token"], mallory["token"], charlie["token"],
                 inv["token"], inv_c["token"],
-                raw_key, ak_charlie["key"],
+                raw_key, raw_key_secret, ak_charlie["key"], charlie_key_secret,
                 domain_verify_token, saml_login["token"],
             ],
             required_hashes=[
-                ("auth_api_keys", "key_hash", raw_key),
-                ("auth_invitations", "token_hash", inv["token"]),
+                ("auth_api_keys", "key_hash", (raw_key_secret, raw_key)),
             ],
         )
 

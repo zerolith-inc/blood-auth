@@ -57,7 +57,7 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
    - `verify_ps256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool`（RSASSA-PSS + SHA-256）
    - Ed25519 は `crypto.Crypto.ed25519_verify` を利用する。
 3. **トークン保存と暗号化**
-   - セッショントークン（32B CSPRNG base64url, `ses_tok_...`）、API キー秘密部、Magic Link、パスワードリセット、OAuth `state`、2FA リカバリーコードは **平文で DB に一切保存せず、SHA-256 ダイジェスト（64文字小文字 hex）のみを保存** する。
+   - セッショントークン（32B CSPRNG base64url, `ses_tok_...`）、API キー秘密部（`<prefix><id>_<secret>` の `<secret>` 部）、Magic Link、メールアドレス検証トークン、パスワードリセットトークン、OAuth `state`、2FA チャレンジトークン、2FA リカバリーコード、WebAuthn 登録・認証チャレンジ、組織招待トークン、SSO ドメイン検証トークンは **平文で DB に一切保存せず、SHA-256 ダイジェスト（64文字小文字 hex）のみを保存** する。
    - OAuth `access_token` / `refresh_token` および 2FA TOTP シークレットは AES-256-GCM（12B CSPRNG nonce、`enc:v1:<key_id>:<b64url(nonce || ciphertext || tag)>`）で暗号化し、AAD に用途・テーブル・レコード所有者 ID（例: `blood-auth.totp.v1|<user_id>`）を束縛してレコード間差し替えを防止する。
 
 ### 3.2 セッションと短命暗号化 Cookie キャッシュ
@@ -159,7 +159,7 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
 
 9. **`api-key`**
    - テーブル: `auth_api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, key_prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, owner_user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, org_id TEXT, scopes_json TEXT NOT NULL, rate_limit_max BIGINT, rate_limit_window_ms BIGINT, expires_at_ms BIGINT, revoked_at_ms BIGINT, last_used_at_ms BIGINT, created_at_ms BIGINT NOT NULL)`
-   - エンドポイント: `POST /api-key/create`（平文キー `<prefix><id>_<secret>` を一度だけ返却、DB は SHA-256 のみ）、`GET /api-key/list`（秘密部非含有）、`POST /api-key/revoke`、`POST /api-key/verify`
+   - エンドポイント: `POST /api-key/create`（平文キー `<prefix><id>_<secret>` を一度だけ返却、DB の `key_hash` には秘密部の SHA-256 ダイジェストのみ保存）、`GET /api-key/list`（秘密部非含有）、`POST /api-key/revoke`、`POST /api-key/verify`
    - レート制限設定があるキーは時間窓あたりのリクエスト上限超過時に `429 rate_limited` を返す。
 
 10. **`sso`**（Enterprise OIDC & SAML 2.0、`organization` 依存）

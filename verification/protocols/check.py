@@ -56,10 +56,18 @@ def build_cose_es256_key(sk: ec.EllipticCurvePrivateKey) -> bytes:
     return cbor2.dumps({1: 2, 3: -7, -1: 1, -2: nums.x.to_bytes(32, "big"), -3: nums.y.to_bytes(32, "big")})
 
 
-def build_webauthn_registration(rp_id: str, origin: str, challenge: str, cred_id: bytes, sk: ec.EllipticCurvePrivateKey) -> dict:
-    client_data = json.dumps({"type": "webauthn.create", "challenge": challenge, "origin": origin}, separators=(",", ":")).encode()
+def build_webauthn_registration(
+    rp_id: str,
+    origin: str,
+    challenge: str,
+    cred_id: bytes,
+    sk: ec.EllipticCurvePrivateKey,
+    up: bool = True,
+    ceremony_type: str = "webauthn.create",
+) -> dict:
+    client_data = json.dumps({"type": ceremony_type, "challenge": challenge, "origin": origin}, separators=(",", ":")).encode()
     rp_hash = hashlib.sha256(rp_id.encode()).digest()
-    flags = 0x45  # UP (0x01) | UV (0x04) | AT (0x40)
+    flags = (0x01 if up else 0x00) | 0x04 | 0x40  # UP (0x01) | UV (0x04) | AT (0x40)
     sign_count = struct.pack(">I", 1)
     aaguid = b"\x00" * 16
     cose_pk = build_cose_es256_key(sk)
@@ -381,7 +389,7 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
 
             code, _, tf_setup = http_json("POST", f"{base}/api/auth/two-factor/setup", {}, headers={"Authorization": f"Bearer {active_tok}"})
             assert code == 200, tf_setup
-            totp_secret = tf_setup.get("secret") or urllib.parse.parse_qs(urllib.parse.urlparse(tf_setup["otpauth_uri"]).query)["secret"][0]
+            totp_secret = tf_setup["secret"]
             recovery_codes = tf_setup["recovery_codes"]
             assert len(recovery_codes) >= 8
             base_step_sec = (int(time.time()) // 30) * 30
@@ -457,16 +465,40 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
             code_su, _, _ = http_json("GET", f"{base}/api/app/step-up", headers={"Authorization": f"Bearer {mfa_tok}"})
             assert code_su == 200, f"MFA session rejected by StepUp guard: {code_su}"
 
-            # 4. Passkey (WebAuthn ES256) registration, negative signature/origin/rpId/UP checks, authentication & cloned signCount rejection
+            # 4. Passkey (WebAuthn ES256): table-driven negative matrix across BOTH registration AND authentication + single-use challenge + cloned signCount!
             pk_sk = ec.generate_private_key(ec.SECP256R1())
             cred_id = b"passkey_cred_01"
-            code, _, reg_opts = http_json("POST", f"{base}/api/auth/passkey/register/options", {"name": "Laptop"}, headers={"Authorization": f"Bearer {mfa_tok}"})
+            h_mfa = {"Authorization": f"Bearer {mfa_tok}"}
+
+            # Registration negative table (wrong origin, wrong rpIdHash, unissued challenge, missing UP, wrong ceremony type):
+            for reg_neg_label, reg_kwargs in (
+                ("wrong_origin", {"rp_id": "app.example.test", "origin": "https://evil.example.test", "up": True, "ceremony_type": "webauthn.create"}),
+                ("wrong_rpid", {"rp_id": "evil.example.test", "origin": "https://app.example.test", "up": True, "ceremony_type": "webauthn.create"}),
+                ("missing_up", {"rp_id": "app.example.test", "origin": "https://app.example.test", "up": False, "ceremony_type": "webauthn.create"}),
+                ("wrong_type", {"rp_id": "app.example.test", "origin": "https://app.example.test", "up": True, "ceremony_type": "webauthn.get"}),
+            ):
+                _, _, r_opt = http_json("POST", f"{base}/api/auth/passkey/register/options", {"name": "NegKey"}, headers=h_mfa)
+                bad_reg = build_webauthn_registration(challenge=r_opt["challenge"], cred_id=b"neg_cred_" + reg_neg_label.encode(), sk=pk_sk, **reg_kwargs)
+                st_r, _, _ = http_json("POST", f"{base}/api/auth/passkey/register/verify", {"name": "NegKey", **bad_reg}, headers=h_mfa)
+                assert st_r in (400, 401, 403), f"Passkey registration accepted {reg_neg_label}: {st_r}"
+
+            unissued_reg = build_webauthn_registration("app.example.test", "https://app.example.test", "unissued_reg_challenge", b"neg_cred_chal", pk_sk)
+            assert http_json("POST", f"{base}/api/auth/passkey/register/verify", {"name": "NegKey", **unissued_reg}, headers=h_mfa)[0] in (400, 401, 403), (
+                "Passkey registration accepted unissued challenge"
+            )
+
+            code, _, reg_opts = http_json("POST", f"{base}/api/auth/passkey/register/options", {"name": "Laptop"}, headers=h_mfa)
             assert code == 200, reg_opts
             reg_payload = build_webauthn_registration("app.example.test", "https://app.example.test", reg_opts["challenge"], cred_id, pk_sk)
-            code, _, reg_done = http_json("POST", f"{base}/api/auth/passkey/register/verify", {"name": "Laptop", **reg_payload}, headers={"Authorization": f"Bearer {mfa_tok}"})
+            code, _, reg_done = http_json("POST", f"{base}/api/auth/passkey/register/verify", {"name": "Laptop", **reg_payload}, headers=h_mfa)
             assert code in (200, 201), reg_done
+            # Replaying the consumed registration challenge for a second credential MUST fail!
+            replay_reg = build_webauthn_registration("app.example.test", "https://app.example.test", reg_opts["challenge"], b"passkey_cred_replay", pk_sk)
+            assert http_json("POST", f"{base}/api/auth/passkey/register/verify", {"name": "Replay", **replay_reg}, headers=h_mfa)[0] in (400, 401, 403), (
+                "Passkey registration challenge was reusable!"
+            )
 
-            # Negative WebAuthn checks BEFORE valid assertion advances sign_count:
+            # Authentication negative table BEFORE valid assertion advances sign_count:
             _, _, neg_opts1 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
             bad_sig_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", neg_opts1["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
             raw_s = bytearray(b64u_dec(bad_sig_assert["signature_b64"]))
@@ -474,24 +506,19 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
             bad_sig_assert["signature_b64"] = b64u(bytes(raw_s))
             assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_sig_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted corrupted signature"
 
-            _, _, neg_opts2 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
-            bad_origin_assert = build_webauthn_assertion("app.example.test", "https://evil.example.test", neg_opts2["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
-            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_origin_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted wrong origin"
-
-            _, _, neg_opts3 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
-            bad_rp_assert = build_webauthn_assertion("evil.example.test", "https://app.example.test", neg_opts3["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
-            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_rp_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted wrong rpIdHash"
+            for auth_neg_label, auth_kwargs in (
+                ("wrong_origin", {"rp_id": "app.example.test", "origin": "https://evil.example.test", "up": True, "ceremony_type": "webauthn.get"}),
+                ("wrong_rpid", {"rp_id": "evil.example.test", "origin": "https://app.example.test", "up": True, "ceremony_type": "webauthn.get"}),
+                ("missing_up", {"rp_id": "app.example.test", "origin": "https://app.example.test", "up": False, "ceremony_type": "webauthn.get"}),
+                ("wrong_type", {"rp_id": "app.example.test", "origin": "https://app.example.test", "up": True, "ceremony_type": "webauthn.create"}),
+            ):
+                _, _, a_opt = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
+                bad_a = build_webauthn_assertion(challenge=a_opt["challenge"], cred_id=cred_id, sk=pk_sk, sign_count=2, uv=True, **auth_kwargs)
+                st_a, _, _ = http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_a, headers=origin)
+                assert st_a in (400, 401, 403), f"Passkey authentication accepted {auth_neg_label}: {st_a}"
 
             bad_chal_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", "unissued_forged_challenge", cred_id, pk_sk, sign_count=2, uv=True)
             assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_chal_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted unissued challenge"
-
-            _, _, neg_opts4 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
-            no_up_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", neg_opts4["challenge"], cred_id, pk_sk, sign_count=2, uv=True, up=False)
-            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", no_up_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted missing UP flag"
-
-            _, _, neg_opts5 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
-            bad_type_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", neg_opts5["challenge"], cred_id, pk_sk, sign_count=2, uv=True, ceremony_type="webauthn.create")
-            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_type_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted webauthn.create type during authentication"
 
             # Authenticate with sign_count = 2 -> succeeds and grants StepUp
             code, _, auth_opts = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
@@ -501,6 +528,11 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
             assert code == 200 and "token" in pk_login, pk_login
             code_pk_su, _, _ = http_json("GET", f"{base}/api/app/step-up", headers={"Authorization": f"Bearer {pk_login['token']}"})
             assert code_pk_su == 200
+            # Replaying the consumed authentication challenge (even with higher sign_count = 3!) MUST fail!
+            replay_auth = build_webauthn_assertion("app.example.test", "https://app.example.test", auth_opts["challenge"], cred_id, pk_sk, sign_count=3, uv=True)
+            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", replay_auth, headers=origin)[0] in (400, 401, 403), (
+                "Passkey authentication challenge was reusable!"
+            )
 
             # Cloned authenticator presenting sign_count = 2 (not > 2) MUST be rejected!
             code, _, auth_opts2 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)

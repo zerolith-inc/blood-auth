@@ -6,7 +6,7 @@
           "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
         },
         "verification/protocols/check.py": {
-          "content_hash": "747b673352fe47873b2e495aacdc963d2c63051f721db558f53b80cac20e67b9"
+          "content_hash": "45c21c2306718d8e879a0949541e48dd2dfb936b1aec9ef994e26b67ffcc55b6"
         }
       }
     },
@@ -38,7 +38,7 @@
           "content_hash": "f0aa684f2de1a3c8bd632c0260f3753287905ec86fb297a7514ce1d38cc80a7a"
         },
         "tools/evidence": {
-          "content_hash": "fbd440f1b8d17a61ec144a624c64b6c0d1f995fe28c3b99ace98b98177327096"
+          "content_hash": "9408203aad8795f34b464589af56ef6126ccf0ab128ae387bc6f159ea5d80dbd"
         },
         "tools/verify": {
           "content_hash": "e0cf5f00de1960c77884e968e6454acdbe480ed555a42c8e967026fd4597b3c0"
@@ -47,7 +47,7 @@
           "content_hash": "9cbf29afa82cb2c4d6dcdb89ee2c6b381c5ac9fd73bbec6ba4a9d867802d9590"
         },
         "verification/common/db_harness.py": {
-          "content_hash": "780130eaec6021bb0d086158c4306d9350bf000573a55fe7b763e83a027fdf52"
+          "content_hash": "2dbebdf83ba25dfb0d8cf7baf47eaa7d6fb201f8ba8cfa2ac9da3f6453230e77"
         },
         "verification/common/server_harness.py": {
           "content_hash": "d6c7888d886e435e8dd027cc0a42402657c0f61d3784d02d49f89f8268d59530"
@@ -66,7 +66,7 @@
           "content_hash": "8627b75c93ce7fac246a2c0a0badd3b9c7c891939eb68852c9ea81d4414c249a"
         },
         "verification/tenancy/check.py": {
-          "content_hash": "4f038a605c12e0f28d38b36daf5f67933c3451c6dc1623626b6a266b11856504"
+          "content_hash": "571d82d6b1d9c356c8ef390a1ff028767a9332eb839fb753814465dcdcc4db7c"
         }
       }
     },
@@ -83,7 +83,7 @@
     "invariant.sdk_and_codegen": {
       "verifier_files": {
         "verification/sdk/check.py": {
-          "content_hash": "e851bf7408ac389163771f5305010c6acb9e113c6408f73061b75e517eafcc72"
+          "content_hash": "f676096b5176dc0c35a3912f9ce712b9cffe8383cc4873c88de5b7ea848081b8"
         }
       }
     },
@@ -96,7 +96,7 @@
           "content_hash": "055d190610c0371b265521481a922f59b0e1b2f79d615cda1f64da68341d8125"
         },
         "verification/session/check.py": {
-          "content_hash": "e1a8f72e108d27833ff42af11d9d69673c56a8c529fabec22840e3503d057ee7"
+          "content_hash": "992a00f0e74c94b8ddc9c5c57980a75d0bd38c1a1ef2d9226b05ac0713f8f46f"
         }
       }
     }

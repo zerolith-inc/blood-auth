@@ -29,81 +29,98 @@ PLUGIN_TO_NAMESPACE = {
     "sso": "sso",
 }
 
-REQUIRED_PLUGIN_ENDPOINTS: dict[str, dict[tuple[str, str], set[str]]] = {
+# Per-plugin normative endpoint contract: (method, path) -> (required_fields_type_map, optional_fields_type_map)
+REQUIRED_PLUGIN_ENDPOINTS: dict[str, dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]]] = {
     "email-password": {
-        ("POST", "/email-password/sign-up"): {"email", "password", "name"},
-        ("POST", "/email-password/sign-in"): {"email", "password"},
-        ("POST", "/email-password/send-verification"): {"email"},
-        ("POST", "/email-password/verify-email"): {"token"},
-        ("POST", "/email-password/forgot-password"): {"email"},
-        ("POST", "/email-password/reset-password"): {"token", "new_password"},
-        ("POST", "/email-password/change-password"): {"current_password", "new_password"},
+        ("POST", "/email-password/sign-up"): ({"email": "string", "password": "string", "name": "string"}, {}),
+        ("POST", "/email-password/sign-in"): ({"email": "string", "password": "string"}, {}),
+        ("POST", "/email-password/send-verification"): ({"email": "string"}, {}),
+        ("POST", "/email-password/verify-email"): ({"token": "string"}, {}),
+        ("POST", "/email-password/forgot-password"): ({"email": "string"}, {}),
+        ("POST", "/email-password/reset-password"): ({"token": "string", "new_password": "string"}, {}),
+        ("POST", "/email-password/change-password"): ({"current_password": "string", "new_password": "string"}, {}),
     },
     "oauth": {
-        ("POST", "/oauth/authorize"): {"provider"},
-        ("POST", "/oauth/callback"): {"provider", "code", "state"},
+        ("POST", "/oauth/authorize"): ({"provider": "string"}, {"redirect_uri": "string", "scopes": "string[]"}),
+        ("POST", "/oauth/callback"): ({"provider": "string", "code": "string", "state": "string"}, {}),
     },
     "magic-link": {
-        ("POST", "/magic-link/send"): {"email"},
-        ("POST", "/magic-link/verify"): {"token"},
+        ("POST", "/magic-link/send"): ({"email": "string"}, {"redirect_uri": "string"}),
+        ("POST", "/magic-link/verify"): ({"token": "string"}, {}),
     },
     "two-factor": {
-        ("POST", "/two-factor/setup"): set(),
-        ("POST", "/two-factor/enable"): {"code"},
-        ("POST", "/two-factor/verify-totp"): {"challenge_token", "code"},
-        ("POST", "/two-factor/verify-recovery"): {"challenge_token", "recovery_code"},
-        ("POST", "/two-factor/disable"): set(),
+        ("POST", "/two-factor/setup"): ({}, {}),
+        ("POST", "/two-factor/enable"): ({"code": "string"}, {}),
+        ("POST", "/two-factor/verify-totp"): ({"challenge_token": "string", "code": "string"}, {}),
+        ("POST", "/two-factor/verify-recovery"): ({"challenge_token": "string", "recovery_code": "string"}, {}),
+        ("POST", "/two-factor/disable"): ({}, {}),
     },
     "passkey": {
-        ("POST", "/passkey/register/options"): set(),
-        ("POST", "/passkey/register/verify"): {"credential_id", "client_data_json_b64", "attestation_object_b64"},
-        ("POST", "/passkey/authenticate/options"): set(),
-        ("POST", "/passkey/authenticate/verify"): {"credential_id", "client_data_json_b64", "authenticator_data_b64", "signature_b64"},
-        ("GET", "/passkey/list"): set(),
-        ("POST", "/passkey/delete"): {"id"},
+        ("POST", "/passkey/register/options"): ({}, {"name": "string"}),
+        ("POST", "/passkey/register/verify"): (
+            {"credential_id": "string", "client_data_json_b64": "string", "attestation_object_b64": "string"},
+            {"name": "string", "transports": "string[]"},
+        ),
+        ("POST", "/passkey/authenticate/options"): ({}, {}),
+        ("POST", "/passkey/authenticate/verify"): (
+            {"credential_id": "string", "client_data_json_b64": "string", "authenticator_data_b64": "string", "signature_b64": "string"},
+            {},
+        ),
+        ("GET", "/passkey/list"): ({}, {}),
+        ("POST", "/passkey/delete"): ({"id": "string"}, {}),
     },
     "organization": {
-        ("POST", "/organization/create"): {"name", "slug"},
-        ("GET", "/organization/list"): set(),
-        ("POST", "/organization/set-active"): {"org_id"},
-        ("POST", "/organization/invite"): {"org_id", "email", "role"},
-        ("POST", "/organization/accept-invite"): {"token"},
-        ("GET", "/organization/members"): {"org_id"},
-        ("POST", "/organization/remove-member"): {"org_id", "user_id"},
+        ("POST", "/organization/create"): ({"name": "string", "slug": "string"}, {}),
+        ("GET", "/organization/list"): ({}, {}),
+        ("POST", "/organization/set-active"): ({"org_id": "string"}, {}),
+        ("POST", "/organization/invite"): ({"org_id": "string", "email": "string", "role": "string"}, {}),
+        ("POST", "/organization/accept-invite"): ({"token": "string"}, {}),
+        ("GET", "/organization/members"): ({"org_id": "string"}, {}),
+        ("POST", "/organization/remove-member"): ({"org_id": "string", "user_id": "string"}, {}),
     },
     "team": {
-        ("POST", "/team/create"): {"org_id", "name", "slug"},
-        ("GET", "/team/list"): {"org_id"},
-        ("POST", "/team/add-member"): {"org_id", "team_id", "user_id"},
-        ("POST", "/team/remove-member"): {"org_id", "team_id", "user_id"},
-        ("POST", "/team/set-active"): {"team_id"},
+        ("POST", "/team/create"): ({"org_id": "string", "name": "string", "slug": "string"}, {}),
+        ("GET", "/team/list"): ({"org_id": "string"}, {}),
+        ("POST", "/team/add-member"): ({"org_id": "string", "team_id": "string", "user_id": "string"}, {}),
+        ("POST", "/team/remove-member"): ({"org_id": "string", "team_id": "string", "user_id": "string"}, {}),
+        ("POST", "/team/set-active"): ({"team_id": "string"}, {"org_id": "string"}),
     },
     "role": {
-        ("POST", "/role/create"): {"org_id", "name", "permissions"},
-        ("POST", "/role/update"): {"org_id", "name", "permissions"},
-        ("POST", "/role/assign"): {"org_id", "user_id", "role"},
-        ("POST", "/role/check"): {"org_id", "permission"},
+        ("POST", "/role/create"): ({"org_id": "string", "name": "string", "permissions": "string[]"}, {}),
+        ("POST", "/role/update"): ({"org_id": "string", "name": "string", "permissions": "string[]"}, {}),
+        ("POST", "/role/assign"): ({"org_id": "string", "user_id": "string", "role": "string"}, {}),
+        ("POST", "/role/check"): ({"org_id": "string", "permission": "string"}, {}),
     },
     "api-key": {
-        ("POST", "/api-key/create"): {"name", "scopes"},
-        ("GET", "/api-key/list"): set(),
-        ("POST", "/api-key/revoke"): {"id"},
-        ("POST", "/api-key/verify"): {"key"},
+        ("POST", "/api-key/create"): (
+            {"name": "string", "scopes": "string[]"},
+            {"org_id": "string", "rate_limit_max": "number", "rate_limit_window_ms": "number", "expires_at_ms": "number"},
+        ),
+        ("GET", "/api-key/list"): ({}, {}),
+        ("POST", "/api-key/revoke"): ({"id": "string"}, {}),
+        ("POST", "/api-key/verify"): ({"key": "string"}, {}),
     },
     "sso": {
-        ("POST", "/sso/register"): {"org_id", "kind", "domain"},
-        ("POST", "/sso/verify-domain"): {"provider_id", "token"},
-        ("POST", "/sso/authorize"): set(),
-        ("POST", "/sso/oidc/callback"): {"provider_id", "code", "state"},
-        ("POST", "/sso/saml/acs"): {"provider_id", "saml_response_b64"},
+        ("POST", "/sso/register"): (
+            {"org_id": "string", "kind": "string", "domain": "string"},
+            {
+                "default_role": "string", "saml_entity_id": "string", "saml_sso_url": "string",
+                "saml_sp_acs_url": "string", "saml_idp_cert_pem": "string", "saml_idp_rsa_n_hex": "string",
+                "saml_idp_rsa_e_hex": "string", "oidc_issuer": "string", "oidc_client_id": "string", "oidc_client_secret": "string",
+            },
+        ),
+        ("POST", "/sso/verify-domain"): ({"provider_id": "string", "token": "string"}, {}),
+        ("POST", "/sso/authorize"): ({}, {"email": "string", "domain": "string"}),
+        ("POST", "/sso/oidc/callback"): ({"provider_id": "string", "code": "string", "state": "string"}, {}),
+        ("POST", "/sso/saml/acs"): ({"provider_id": "string", "saml_response_b64": "string"}, {}),
     },
 }
 
 ZERO_INPUT_PATHS = {
     path
     for routes in REQUIRED_PLUGIN_ENDPOINTS.values()
-    for (_method, path), req_names in routes.items()
-    if not req_names
+    for (_method, path), (req_map, _opt_map) in routes.items()
+    if not req_map
 }
 
 SAMPLE_LITERAL_FOR_TYPE = {
@@ -153,7 +170,7 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("empty_endpoints")
     seen_ids: set[str] = set()
     observed_namespaces: set[str] = set()
-    observed_routes: dict[tuple[str, str], set[str]] = {}
+    observed_routes: dict[tuple[str, str], dict[str, tuple[str, bool]]] = {}
     for ep in endpoints:
         eid = ep["id"]
         if eid in seen_ids:
@@ -171,7 +188,15 @@ def validate_manifest(manifest: dict) -> None:
             raise ValueError(f"missing_request_fields:{eid}")
         if not isinstance(resp_f, list) or not resp_f:
             raise ValueError(f"missing_response_fields:{eid}")
-        observed_routes[(ep["method"], ep["path"])] = {f["name"] for f in req_f}
+        field_specs: dict[str, tuple[str, bool]] = {}
+        for f in req_f:
+            fname = f.get("name")
+            ftype = f.get("type")
+            freq = f.get("required", True)
+            if not isinstance(fname, str) or ftype not in SAMPLE_LITERAL_FOR_TYPE or not isinstance(freq, bool):
+                raise ValueError(f"invalid_request_field_spec:{eid}:{f}")
+            field_specs[fname] = (ftype, freq)
+        observed_routes[(ep["method"], ep["path"])] = field_specs
     missing_ns = allowed_namespaces - observed_namespaces
     if missing_ns:
         raise ValueError(f"enabled_plugins_missing_endpoints:{sorted(missing_ns)}")
@@ -180,10 +205,18 @@ def validate_manifest(manifest: dict) -> None:
         missing_routes = set(req_map.keys()) - set(observed_routes.keys())
         if missing_routes:
             raise ValueError(f"incomplete_plugin_routes:{pid}:{sorted(missing_routes)}")
-        for route_key, required_field_names in req_map.items():
-            missing_f = required_field_names - observed_routes[route_key]
-            if missing_f:
-                raise ValueError(f"missing_design_request_fields:{route_key}:{sorted(missing_f)}")
+        for route_key, (must_req, allowed_opt) in req_map.items():
+            actual_specs = observed_routes[route_key]
+            allowed_all = {**must_req, **allowed_opt}
+            for req_name, req_type in must_req.items():
+                if actual_specs.get(req_name) != (req_type, True):
+                    raise ValueError(f"invalid_required_field:{route_key}:{req_name}:got={actual_specs.get(req_name)}")
+            for fname, (ftype, freq) in actual_specs.items():
+                if fname not in allowed_all:
+                    if freq:
+                        raise ValueError(f"unexpected_required_field:{route_key}:{fname}")
+                elif ftype != allowed_all[fname]:
+                    raise ValueError(f"mismatched_field_type:{route_key}:{fname}:{ftype}!={allowed_all[fname]}")
 
 
 def run_tsc_check(workdir: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -499,21 +532,25 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
 def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
     ts_dir = Path("ts/client").resolve()
     ts_src_dir = ts_dir / "src"
-    pkg_json_path = ts_dir / "package.json"
-    if not pkg_json_path.is_file():
+    if not (ts_dir / "package.json").is_file():
         raise AssertionError("Missing ts/client/package.json")
-    pkg_json = json.loads(pkg_json_path.read_text())
-    check_script = pkg_json.get("scripts", {}).get("check", "")
-    for required_gate in ("tsc", "oxlint", "oxfmt", "fallow", "vitest"):
-        if required_gate not in check_script:
-            raise AssertionError(f"ts/client/package.json scripts.check missing required gate `{required_gate}`: {check_script}")
     for required_src in ("index.ts", "solid.ts", "react.ts"):
         if not (ts_src_dir / required_src).is_file():
             raise AssertionError(f"Missing ts/client/src/{required_src}")
-    if not list(ts_dir.rglob("*.test.ts")):
-        raise AssertionError("Missing Vitest unit test files (*.test.ts) under ts/client")
 
-    subprocess.run(["pnpm", "--dir", str(ts_dir), "run", "check"], check=True, timeout=120)
+    if not (ts_dir / "node_modules").is_dir() and (ts_dir / "pnpm-lock.yaml").is_file():
+        subprocess.run(["pnpm", "--dir", str(ts_dir), "install", "--frozen-lockfile"], check=True, timeout=120)
+
+    # Execute both `pnpm run check` and each required quality/test tool directly (behavioral check, no script-text or filename lock!)
+    for tool_cmd in (
+        ["pnpm", "--dir", str(ts_dir), "run", "check"],
+        ["pnpm", "--dir", str(ts_dir), "exec", "tsc", "--noEmit"],
+        ["pnpm", "--dir", str(ts_dir), "exec", "oxlint", "--deny-warnings"],
+        ["pnpm", "--dir", str(ts_dir), "exec", "oxfmt", "--check"],
+        ["pnpm", "--dir", str(ts_dir), "exec", "fallow", "dead-code", "--no-cache"],
+        ["pnpm", "--dir", str(ts_dir), "exec", "vitest", "run"],
+    ):
+        subprocess.run(tool_cmd, check=True, timeout=120)
 
     with tempfile.TemporaryDirectory(prefix="blood-auth-sdk-e2e-") as tmp:
         root = Path(tmp)

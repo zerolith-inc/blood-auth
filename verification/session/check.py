@@ -202,7 +202,7 @@ def run_hypothesis_and_mutations(stress: bool) -> tuple[int, dict[str, str]]:
 
 
 def verify_live_server(adapter: Path, db_url: str) -> None:
-    with running_blood_auth_server(adapter, db_url) as srv:
+    with running_blood_auth_server(adapter, db_url, extra_config={"session_cookie_cache_ttl_ms": 120_000}) as srv:
         base = srv["base_url"]
         origin = {"Origin": "https://app.example.test"}
 
@@ -234,8 +234,8 @@ def verify_live_server(adapter: Path, db_url: str) -> None:
             f"__Host-auth.session_data failed independent AES-256-GCM AAD decryption: {jar_a['__Host-auth.session_data']}"
         )
         cache_span_ms = decrypted_cache["cache_expires_at_ms"] - decrypted_cache["cached_at_ms"]
-        assert 0 < cache_span_ms <= 300_000 and decrypted_cache["cache_expires_at_ms"] < decrypted_cache["session"]["expires_at_ms"], (
-            f"Cookie cache TTL ignored 300_000ms session_cookie_cache_ttl_ms bound: {decrypted_cache}"
+        assert 60_000 < cache_span_ms <= 120_000 and decrypted_cache["cache_expires_at_ms"] < decrypted_cache["session"]["expires_at_ms"], (
+            f"Cookie cache TTL did not honor configured 120_000ms session_cookie_cache_ttl_ms: {decrypted_cache}"
         )
 
         code, hdrs_b, body_b = http_json(
@@ -310,6 +310,10 @@ def verify_live_server(adapter: Path, db_url: str) -> None:
         )
         assert code_chg_ok == 200 and "token" in chg_ok, (code_chg_ok, chg_ok)
         tok_b_rotated = chg_ok["token"]
+        assert tok_b_rotated != tok_b, "change-password failed to rotate current session token!"
+        assert http_json("GET", f"{base}/api/app/me", headers={"Authorization": f"Bearer {tok_b}"})[0] == 401, (
+            "change-password left pre-change session token valid!"
+        )
         assert http_json("GET", f"{base}/api/app/me", headers={"Authorization": f"Bearer {tok_b_other}"})[0] == 401, (
             "change-password failed to revoke concurrent session!"
         )
