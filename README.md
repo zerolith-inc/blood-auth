@@ -142,7 +142,7 @@ blood build --release pkg/cli -o ./target/blood-auth
 ./target/blood-auth generate-sql --plugins email-password,two-factor,passkey --dialect postgres > schema.sql
 
 # Apply topological per-plugin migrations directly to PostgreSQL or SQLite
-./target/blood-auth migrate --plugins email-password,two-factor,passkey --db postgres://localhost:5432/app
+./target/blood-auth migrate --plugins email-password,two-factor,passkey --db postgres://postgres@localhost:5432/app
 
 # Generate a plugin-exact TypeScript client (creates parent directories if needed)
 ./target/blood-auth generate-client --plugins email-password,two-factor,passkey --out ./src/auth-client.ts
