@@ -64,8 +64,8 @@ priv fn complete_magic_link_token(
                 }
                 if snap.has_plugin("two-factor") && user_has_two_factor_enabled(user.id)? {
                     let chal_tok = auth.issue_verification(user.email_normalized, "two_factor_challenge", .Some(user.id), .None, 300_000)?
-                    let sep = if redir.contains("?") { "&" } else { "?" }
-                    return http.Response.empty(302).with_header("Location", "$redir${sep}two_factor_required=1&challenge_token=${percent_encode_component(chal_tok)}")
+                    let loc = append_url_query_param(append_url_query_param(redir, "two_factor_required", "1"), "challenge_token", chal_tok)
+                    return http.Response.empty(302).with_header("Location", loc)
                 }
                 let ts = auth.now_ms()
                 let (raw_tok, _rec, view) = auth.create_session(snap, user, .None, Map.new(), meta.ip_address, meta.user_agent)?
@@ -1184,8 +1184,7 @@ priv fn maybe_redirect_oauth_idp_error(
         }
         auth.verify_oauth_state_cookie(config, req, st.binding_hash)?
         let _ = auth.consume_verification("oauth_state", raw_state)?
-        let sep = if st.error_return_to.contains("?") { "&" } else { "?" }
-        let loc = "${st.error_return_to}${sep}error=${percent_encode_component(idp_error)}"
+        let loc = append_url_query_param(st.error_return_to, "error", idp_error)
         let resp = http.Response.empty(302).with_header("Location", loc)
         .Some(auth.clear_oauth_state_cookie(move resp, config, st.is_form_post))
     }
@@ -1341,8 +1340,7 @@ priv fn complete_oauth_callback(
             300_000,
         )?
         if !st.return_to.is_empty() && browser_flow {
-            let sep = if st.return_to.contains("?") { "&" } else { "?" }
-            let loc = "${st.return_to}${sep}two_factor_required=1&challenge_token=${percent_encode_component(chal_tok)}"
+            let loc = append_url_query_param(append_url_query_param(st.return_to, "two_factor_required", "1"), "challenge_token", chal_tok)
             let r302 = http.Response.empty(302).with_header("Location", loc)
             return auth.clear_oauth_state_cookie(move r302, config, st.is_form_post)
         }

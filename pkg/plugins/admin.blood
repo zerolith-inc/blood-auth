@@ -56,19 +56,8 @@ priv fn require_live_system_admin(
 }
 
 priv fn escape_sql_like_pattern(raw: str) -> str {
-    let out = "%"
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        if b == '\\' || b == '%' || b == '_' {
-            out.push("\\")
-        }
-        let one: [u8; 1] = [b]
-        if (try std.bytes.to_str(one)) is .Ok(ch) {
-            out.push(ch)
-        }
-    }
-    out.push("%")
-    out
+    let escaped = raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%$escaped%"
 }
 
 priv fn eval_admin_list_users(

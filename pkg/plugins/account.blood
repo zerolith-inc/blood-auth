@@ -261,17 +261,15 @@ priv fn complete_verify_email_change_token(
         fail auth.Error.Unauthorized
     }
     let norm_new = ver.identifier.clone()
-    let (display_email, init_sid, stored_cb): (str, Option<str>, str) = match ver.payload_json {
-        .Some(raw_p) => match try std.json.decode<EmailChangePayload>(raw_p) {
-            .Ok(ep_obj) => (
-                if ep_obj.display_email.is_empty() { norm_new.clone() } else { ep_obj.display_email },
-                if ep_obj.initiating_session_id.is_empty() { .None } else { .Some(ep_obj.initiating_session_id) },
-                ep_obj.callback_url,
-            ),
-            .Err(_) => (raw_p, .None, ""),
-        },
-        .None => (norm_new.clone(), .None, ""),
+    let .Some(raw_p) = ver.payload_json else {
+        fail auth.Error.Unauthorized
     }
+    let .Ok(ep_obj) = (try std.json.decode<EmailChangePayload>(raw_p)) else {
+        fail auth.Error.Unauthorized
+    }
+    let display_email = if ep_obj.display_email.is_empty() { norm_new.clone() } else { ep_obj.display_email }
+    let init_sid: Option<str> = if ep_obj.initiating_session_id.is_empty() { .None } else { .Some(ep_obj.initiating_session_id) }
+    let stored_cb = ep_obj.callback_url
     let ts = auth.now_ms()
     match try sql"UPDATE auth_users SET email = $display_email, email_normalized = $norm_new, email_verified = ${true}, updated_at_ms = $ts WHERE id = $uid".exec() {
         .Ok(n) => if n == 0 { fail auth.Error.NotFound },

@@ -559,6 +559,15 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         let ml_get_resp = http.call(.Get, "/api/auth/magic-link/verify?token=$ml_get_tok")
         assert ml_get_resp.status == 302u16
         assert ml_get_resp.headers.contains("Location: /ml-home")
+
+        // UTF-8 non-ASCII user search & RFC 3986 fragment-preserving mail URL builder
+        assert build_action_mail_url("/reset?lang=ja#form", "tok_1") == "/reset?lang=ja&token=tok_1#form"
+        assert build_action_mail_url("https://app.example.test/accept#invite", "tok_2") == "https://app.example.test/accept?token=tok_2#invite"
+        let _ = create_user_record("hana@example.test", "山田花子", true)?
+        let jp_hit = response_body_str(http.call(.Get, "/api/auth/admin/users?query=%E5%B1%B1%E7%94%B0&limit=1", "Authorization: Bearer $owner_tok\r\n"))?
+        assert jp_hit.contains("\"email\":\"hana@example.test\"")
+        let jp_miss = response_body_str(http.call(.Get, "/api/auth/admin/users?query=%E9%88%B4%E6%9C%A8&limit=1", "Authorization: Bearer $owner_tok\r\n"))?
+        assert jp_miss == "{\"users\":[]}"
     }
 }
 

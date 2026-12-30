@@ -177,9 +177,17 @@ pub fn percent_encode_component(val: str) -> str {
     out
 }
 
+pub fn append_url_query_param(base_or_target: str, key: str, value: str) -> str {
+    let (without_frag, frag_suffix): (str, str) = match try base_or_target.find("#") {
+        .Ok(hpos) => (base_or_target[0..hpos].clone(), base_or_target[hpos..base_or_target.len()].clone()),
+        .Err(_) => (base_or_target.clone(), ""),
+    }
+    let sep = if without_frag.contains("?") { "&" } else { "?" }
+    "$without_frag$sep${percent_encode_component(key)}=${percent_encode_component(value)}$frag_suffix"
+}
+
 pub fn build_action_mail_url(base_or_target: str, token: str) -> str {
-    let sep = if base_or_target.contains("?") { "&" } else { "?" }
-    "$base_or_target${sep}token=${percent_encode_component(token)}"
+    append_url_query_param(base_or_target, "token", token)
 }
 
 pub fn is_safe_return_to_url(config: auth.Config, raw_target: str) -> bool {
