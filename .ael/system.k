@@ -183,8 +183,8 @@ security.Label(ref.component("auth_core").operation("authenticate_request")) {
 }
 
 ael.Component("auth_plugins") {
-    title = "Ten official authentication plugins"
-    statement = "Implement email-password, OAuth, magic-link, 2FA, passkey, organization, team, role, API-key, and SSO plugins via public core APIs."
+    title = "Fourteen official authentication plugins"
+    statement = "Implement email-password, OAuth, magic-link, email-OTP, 2FA, passkey, account, organization, team, role, API-key, SSO, admin, and anonymous plugins via public core APIs."
     uses = [
         ael.Use(ref.component("auth_core")) {
             via = [ref.interface("plugin_catalog_api")]
@@ -285,6 +285,7 @@ impl.Bind(ref.invariant("evidence_integrity")) {
         impl.file("tools/evidence", purpose = "Pin inventory, non-weakening, and PR separation gate."),
         impl.file("tools/verify", purpose = "Unified quick, all, and stress verification driver."),
         impl.file("verification/check_obligations.py", purpose = "Obligation and mutation audit aggregator."),
+        impl.file("verification/common/contracts.py", purpose = "Immutable release contract generation and preset/schema/SDK contract specs."),
         impl.file("verification/common/db_harness.py", purpose = "Ephemeral PostgreSQL 18 and SQLite test harness."),
         impl.file("verification/common/server_harness.py", purpose = "Live Blood HTTP server harness."),
         impl.file("verification/obligations.json", purpose = "Canonical V0..V6 obligation and mutation ledger.")
@@ -293,31 +294,33 @@ impl.Bind(ref.invariant("evidence_integrity")) {
 
 impl.Bind(ref.invariant("crypto_and_secrets")) {
     verified_by = [
-        impl.file("formal/smt/TokenSecurity.smt2", purpose = "Z3 bit-vector proofs for cookie prefixes, precedence, TOTP, and WebAuthn."),
-        impl.file("verification/crypto/check.py", purpose = "Independent Argon2id, PBKDF2, AES-GCM AAD, Ed25519, ES256, RS256, PS256, and FFI boundary verifier.")
+        impl.file("formal/smt/TokenSecurity.smt2", purpose = "Z3 bit-vector proofs for cookie prefixes, precedence, TOTP, WebAuthn, redirect, and OTP rules."),
+        impl.file("verification/crypto/check.py", purpose = "Independent Argon2id, PBKDF2, AES-GCM AAD, Ed25519, ES256 verify/sign, RS256, PS256, and FFI boundary verifier.")
     ]
 }
 
 impl.Bind(ref.invariant("session_cache_and_csrf")) {
     verified_by = [
-        impl.file("formal/smt/TokenSecurity.smt2", purpose = "Z3 proof of CSRF and confused-deputy header precedence."),
+        impl.file("formal/smt/TokenSecurity.smt2", purpose = "Z3 proof of CSRF, header precedence, and SameSite=None form_post cookie security."),
         impl.file("formal/tla/SessionLifecycle.tla", purpose = "TLA+ model of token-bound cookie cache, revocation, and atomic single-use tokens."),
-        impl.file("verification/session/check.py", purpose = "Hypothesis property tests, cookie-cache swap, CSRF, revocation, and 12-way race verifier.")
+        impl.file("verification/session/check.py", purpose = "Hypothesis property tests, cookie-cache swap, CSRF, revocation, rate-limit, hooks, and 12-way race verifier.")
     ]
 }
 
 impl.Bind(ref.invariant("authn_protocols")) {
     verified_by = [
-        impl.file("formal/smt/TokenSecurity.smt2", purpose = "Z3 proof of TOTP replay watermark and WebAuthn flags/counter clone detection."),
-        impl.file("verification/protocols/check.py", purpose = "Email-password, OAuth PKCE S256, magic-link, 2FA TOTP, and WebAuthn COSE verifier.")
+        impl.file("formal/smt/TokenSecurity.smt2", purpose = "Z3 proof of TOTP watermark, WebAuthn clone counter, Open Redirect guard, and Email OTP attempt ceiling."),
+        impl.file("verification/protocols/check.py", purpose = "Email-password, OAuth PKCE S256, magic-link, 2FA TOTP, and WebAuthn COSE verifier."),
+        impl.file("verification/protocols/v02_ceremonies.py", purpose = "Seven OAuth presets, UserInfo, Apple form_post/ES256, structured Mailer, Email OTP, Account self-service, and Anonymous upgrade verifier.")
     ]
 }
 
 impl.Bind(ref.invariant("multitenant_rbac_and_enterprise")) {
     verified_by = [
-        impl.file("formal/alloy/MultiTenantRbac.als", purpose = "Alloy relational check of cross-tenant RBAC, team org containment, API key scopes, and SSO domain verification."),
-        impl.file("formal/lean/Capabilities.lean", purpose = "Lean 4 proofs of capability non-interference, StepUp, and API-key least privilege."),
-        impl.file("verification/tenancy/check.py", purpose = "Organization, team, role, API-key rate-limit/scope, and SAML 2.0 XSW verifier.")
+        impl.file("formal/alloy/MultiTenantRbac.als", purpose = "Alloy relational check of cross-tenant RBAC, team org containment, API key scopes, SSO domain, sole-owner protection, and ban cutoff."),
+        impl.file("formal/lean/Capabilities.lean", purpose = "Lean 4 proofs of capability non-interference, StepUp, API-key least privilege, disabled-user cutoff, impersonation limits, and last-credential safety."),
+        impl.file("verification/tenancy/check.py", purpose = "Organization, team, role, API-key rate-limit/scope, and SAML 2.0 XSW verifier."),
+        impl.file("verification/tenancy/v02_org_admin.py", purpose = "Organization operational lifecycle and Admin ban/impersonation verifier.")
     ]
 }
 

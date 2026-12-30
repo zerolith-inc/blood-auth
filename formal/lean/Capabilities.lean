@@ -101,4 +101,59 @@ theorem authorizeOrg_tenant_isolated
   | some act =>
     cases act <;> simp [authorizeOrg, memberPerms_tenant_isolated ms m targetOrg _ hOther]
 
+/-- Account status & impersonation envelope evaluated before minting or honoring capabilities. -/
+structure SessionEnvelope where
+  actor : Actor
+  userDisabled : Bool
+  impersonatedBy : Option UserId
+  deriving DecidableEq, Repr
+
+def activeSignedIn (env : Option SessionEnvelope) : Bool :=
+  match env with
+  | some e => !e.userDisabled && hasSignedIn (some e.actor)
+  | none   => false
+
+/-- Impersonated sessions and disabled users never satisfy StepUp. -/
+def activeStepUp (env : Option SessionEnvelope) : Bool :=
+  match env with
+  | some e => !e.userDisabled && e.impersonatedBy.isNone && hasStepUp (some e.actor)
+  | none   => false
+
+def activeAuthorizeOrg (ms : List Membership) (env : Option SessionEnvelope) (targetOrg : OrgId) (perm : Perm) : Bool :=
+  match env with
+  | some e => !e.userDisabled && authorizeOrg ms (some e.actor) targetOrg perm
+  | none   => false
+
+def canImpersonate (callerIsAdmin : Bool) (callerDisabled : Bool) (callerImpersonatedBy : Option UserId)
+    (targetIsAdmin : Bool) (targetDisabled : Bool) : Bool :=
+  callerIsAdmin && !callerDisabled && callerImpersonatedBy.isNone && !targetIsAdmin && !targetDisabled
+
+def canRemoveCredential (totalInteractiveCredentials : Nat) : Bool :=
+  decide (totalInteractiveCredentials > 1)
+
+/-- Law 5: Disabled / banned users never obtain SignedIn, StepUp, or Org authorization (including API keys). -/
+theorem disabled_user_denied (ms : List Membership) (act : Actor) (imp : Option UserId) (org : OrgId) (p : Perm) :
+    activeSignedIn (some ⟨act, true, imp⟩) = false ∧
+    activeStepUp (some ⟨act, true, imp⟩) = false ∧
+    activeAuthorizeOrg ms (some ⟨act, true, imp⟩) org p = false := by
+  simp [activeSignedIn, activeStepUp, activeAuthorizeOrg]
+
+/-- Law 6: Impersonated sessions never inherit StepUp and can never initiate nested or admin-targeted impersonation. -/
+theorem impersonated_never_stepUp (act : Actor) (dis : Bool) (adminUid : UserId) :
+    activeStepUp (some ⟨act, dis, some adminUid⟩) = false := by
+  simp [activeStepUp]
+
+theorem impersonation_blocks_nested_and_admin_target
+    (callerAdmin callerDis targetDis : Bool) (adminUid : UserId) :
+    canImpersonate callerAdmin callerDis (some adminUid) false targetDis = false ∧
+    canImpersonate callerAdmin callerDis none true targetDis = false := by
+  simp [canImpersonate]
+
+/-- Law 7: Removing one interactive credential when `canRemoveCredential total = true` leaves at least one login method. -/
+theorem last_credential_removal_preserves_login (total : Nat)
+    (hAllowed : canRemoveCredential total = true) :
+    total - 1 ≥ 1 := by
+  simp [canRemoveCredential] at hAllowed
+  omega
+
 end BloodAuth

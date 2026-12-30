@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hypothesis import given, settings, strategies as st
 import psycopg
 
+from verification.common.contracts import active_contract_generation
 from verification.common.db_harness import audit_db_no_plaintext_secrets, ephemeral_postgres18, sqlite_conn
 from verification.common.server_harness import (
     extract_cookies,
@@ -189,11 +190,38 @@ def run_hypothesis_and_mutations(stress: bool) -> tuple[int, dict[str, str]]:
             wins = sum(pool.map(atomic_worker, range(12)))
         assert wins == 1, f"Expected strictly 1 atomic winner, got {wins}"
 
+    # Rate-limiter & before_user_create hook reference + mutation checks
+    def ref_rate_limit_check(counters: dict[str, int], key: str, max_req: int, bypass_bug: bool = False) -> bool:
+        if bypass_bug or max_req <= 0:
+            return True
+        cur = counters.get(key, 0)
+        if cur >= max_req:
+            return False
+        counters[key] = cur + 1
+        return True
+
+    rl_state: dict[str, int] = {}
+    assert ref_rate_limit_check(rl_state, "magic_link:bob@example.test", 2) is True
+    assert ref_rate_limit_check(rl_state, "magic_link:bob@example.test", 2) is True
+    assert ref_rate_limit_check(rl_state, "magic_link:bob@example.test", 2) is False
+    rl_bypass_allowed = ref_rate_limit_check(rl_state, "magic_link:bob@example.test", 2, bypass_bug=True)
+
+    def ref_signup_with_before_hook(email: str, blocked_domains: set[str], ignore_hook_bug: bool = False) -> bool:
+        dom = email.rsplit("@", 1)[-1].lower()
+        if not ignore_hook_bug and dom in blocked_domains:
+            return False
+        return True
+
+    assert ref_signup_with_before_hook("user@blocked.example.test", {"blocked.example.test"}) is False
+    hook_bypass_allowed = ref_signup_with_before_hook("user@blocked.example.test", {"blocked.example.test"}, ignore_hook_bug=True)
+
     mutations = {
         "mut_unbound_cache_aad_allows_swap_detected": unbound_swapped is not None,
         "mut_bearer_fallback_to_cookie_detected": fb_code == 200,
         "mut_missing_csrf_origin_check_detected": csrf_code == 200,
         "mut_atomic_single_use_race_exact_one": wins == 1,
+        "mut_rate_limit_bypass_detected": rl_bypass_allowed is True,
+        "mut_before_user_create_abort_bypassed": hook_bypass_allowed is True,
     }
     uncaught = [k for k, v in mutations.items() if not v]
     if uncaught:
@@ -372,16 +400,72 @@ def verify_live_server(adapter: Path, db_url: str) -> None:
         )
 
 
-def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:
+def verify_v02_hooks_ratelimit_and_metadata(adapter: Path, db_url: str) -> None:
+    origin = {"Origin": "https://app.example.test"}
+    with tempfile.TemporaryDirectory(prefix="blood-auth-hooks-") as tmp:
+        hook_log = Path(tmp) / "hooks.jsonl"
+        extra = {
+            "trusted_ip_header": "X-Real-IP",
+            "signup_blocked_domains": ["blocked.example.test"],
+            "hook_log_path": str(hook_log),
+            "rate_limit_auth_max": 2,
+            "rate_limit_auth_window_ms": 60_000,
+        }
+        with running_blood_auth_server(adapter, db_url, extra_config=extra) as srv:
+            base = srv["base_url"]
+            # 1. before_user_create blocks disallowed domain without persisting user
+            code_blk, _, _ = http_json(
+                "POST", f"{base}/api/auth/email-password/sign-up",
+                {"email": "blocked@blocked.example.test", "password": "Password123!Strong", "name": "Blocked"},
+                headers=origin,
+            )
+            assert code_blk == 403, f"before_user_create failed to reject blocked domain: {code_blk}"
+
+            # 2. Allowed sign-up fires after_user_create & after_session_create and records User-Agent & trusted IP
+            code_ok, _, u_ok = http_json(
+                "POST", f"{base}/api/auth/email-password/sign-up",
+                {"email": "hooked@example.test", "password": "Password123!Strong", "name": "Hooked"},
+                headers={**origin, "User-Agent": "BloodAuthVerifier/0.2", "X-Real-IP": "203.0.113.42"},
+            )
+            assert code_ok in (200, 201), u_ok
+            tok_ok = u_ok["token"]
+            events = [json.loads(line) for line in hook_log.read_text().splitlines() if line.strip()]
+            ev_names = [e.get("event") for e in events]
+            assert "after_user_create" in ev_names and "after_session_create" in ev_names, f"Missing lifecycle hook events: {events}"
+
+            code_sl, _, sess_list = http_json(
+                "GET", f"{base}/api/auth/account/sessions",
+                headers={"Authorization": f"Bearer {tok_ok}"},
+            )
+            assert code_sl == 200, sess_list
+            cur_sessions = [s for s in sess_list.get("sessions", []) if s.get("current")]
+            assert len(cur_sessions) == 1, sess_list
+            assert cur_sessions[0].get("user_agent") == "BloodAuthVerifier/0.2", cur_sessions
+            assert cur_sessions[0].get("ip_address") == "203.0.113.42", cur_sessions
+
+            # 3. RateLimitHook enforces 429 rate_limited on 3rd magic-link dispatch to same subject
+            assert http_json("POST", f"{base}/api/auth/magic-link/send", {"email": "rl-target@example.test"}, headers=origin)[0] == 200
+            assert http_json("POST", f"{base}/api/auth/magic-link/send", {"email": "rl-target@example.test"}, headers=origin)[0] == 200
+            code_rl, _, body_rl = http_json("POST", f"{base}/api/auth/magic-link/send", {"email": "rl-target@example.test"}, headers=origin)
+            assert code_rl == 429, f"Expected 429 rate_limited on 3rd magic-link send, got {code_rl}: {body_rl}"
+
+
+def run_product_checks(adapter: Path, run_pg: bool, contract_gen: str) -> dict[str, bool]:
     engines = {"sqlite": False, "postgres": False}
     with tempfile.TemporaryDirectory(prefix="blood-auth-sess-sq-") as tmp:
         sq_path = Path(tmp) / "sess.sqlite"
         verify_live_server(adapter, f"sqlite://{sq_path}")
+        if contract_gen != "0.1":
+            verify_v02_hooks_ratelimit_and_metadata(adapter, f"sqlite://{Path(tmp) / 'sess_v02.sqlite'}")
         engines["sqlite"] = True
 
     if run_pg:
         with ephemeral_postgres18() as dsn:
             verify_live_server(adapter, dsn)
+            if contract_gen != "0.1":
+                with psycopg.connect(dsn, autocommit=True) as adm:
+                    adm.execute("CREATE DATABASE sess_v02")
+                verify_v02_hooks_ratelimit_and_metadata(adapter, dsn.rsplit("/", 1)[0] + "/sess_v02")
             engines["postgres"] = True
     return engines
 
@@ -394,20 +478,22 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/session.json"))
     args = ap.parse_args()
 
+    contract_gen = active_contract_generation()
     prop_runs, mutations = run_hypothesis_and_mutations(args.stress)
     engines = {"sqlite": False, "postgres": False}
     if args.adapter:
-        engines = run_product_checks(args.adapter, run_pg=not args.quick)
+        engines = run_product_checks(args.adapter, run_pg=not args.quick, contract_gen=contract_gen)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
         "suite": "session",
+        "contract_generation": contract_gen,
         "property_examples": prop_runs,
         "mutations": mutations,
         "product_engines": engines,
         "product_status": "verified" if args.adapter else "unassessed",
     }, indent=2) + "\n")
-    print(f"V2 session: {prop_runs} property examples, {len(mutations)} mutations caught, product={engines}")
+    print(f"V2 session (gen={contract_gen}): {prop_runs} property examples, {len(mutations)} mutations caught, product={engines}")
 
 
 if __name__ == "__main__":

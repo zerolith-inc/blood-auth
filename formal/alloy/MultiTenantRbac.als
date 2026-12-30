@@ -3,13 +3,15 @@ module MultiTenantRbac
 sig Perm {}
 sig Domain {}
 sig User {
-    emailDomain: one Domain
+    emailDomain: one Domain,
+    banned: lone Org // non-empty denotes banned/disabled user flag
 }
 sig Org {}
 
 sig OrgRole {
     org: one Org,
-    perms: set Perm
+    perms: set Perm,
+    isOwnerRole: lone Org // non-empty denotes owner role
 }
 
 sig Member {
@@ -57,11 +59,13 @@ fun effectiveMemberPerms[u: User, o: Org]: set Perm {
 }
 
 pred userCan[u: User, o: Org, p: Perm] {
+    no u.banned
     p in effectiveMemberPerms[u, o]
 }
 
 pred apiKeyCan[k: ApiKey, o: Org, p: Perm] {
     no k.revoked
+    no k.owner.banned
     (some k.boundOrg implies k.boundOrg = o)
     p in k.scopes
     p in effectiveMemberPerms[k.owner, o]
@@ -129,4 +133,42 @@ run WitnessApiKeyScopeEscalation {
     WellFormed
     some k: ApiKey, o: Org, p: Perm |
         no k.revoked and userCan[k.owner, o, p] and not (p in k.scopes)
+} for 3
+
+fun orgOwners[o: Org]: set Member {
+    { m: Member | m.org = o and some r: m.roles | some r.isOwnerRole }
+}
+
+fun orgMembers[o: Org]: set Member {
+    { m: Member | m.org = o }
+}
+
+pred memberLeaveAllowed[m: Member] {
+    #(orgMembers[m.org]) > 1 implies #(orgOwners[m.org] - m) >= 1
+}
+
+// Check 5: A banned/disabled user cannot exercise org permissions directly or via any unrevoked API key.
+check BannedUserAndApiKeyDenied {
+    WellFormed implies (
+        all u: User, k: ApiKey, o: Org, p: Perm |
+            some u.banned implies (
+                not userCan[u, o, p] and (k.owner = u implies not apiKeyCan[k, o, p])
+            )
+    )
+} for 4
+
+// Check 6: Whenever `memberLeaveAllowed[m]` holds on an organization with >1 members, removing `m` leaves >=1 owner.
+check SoleOwnerLeavePreservesOwner {
+    WellFormed implies (
+        all m: Member |
+            (#(orgMembers[m.org]) > 1 and some orgOwners[m.org] and memberLeaveAllowed[m]) implies
+                some (orgOwners[m.org] - m)
+    )
+} for 4
+
+// Negative Witness 4: Omitting `memberLeaveAllowed` permits a multi-member organization's sole owner to leave it ownerless.
+run WitnessSoleOwnerOrphanBug {
+    WellFormed
+    some o: Org, m: Member |
+        m in orgOwners[o] and #(orgMembers[o]) > 1 and no (orgOwners[o] - m)
 } for 3
