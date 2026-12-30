@@ -1,0 +1,104 @@
+{
+  "entities": {
+    "invariant.authn_protocols": {
+      "verifier_files": {
+        "formal/smt/TokenSecurity.smt2": {
+          "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
+        },
+        "verification/protocols/check.py": {
+          "content_hash": "45c21c2306718d8e879a0949541e48dd2dfb936b1aec9ef994e26b67ffcc55b6"
+        }
+      }
+    },
+    "invariant.crypto_and_secrets": {
+      "verifier_files": {
+        "formal/smt/TokenSecurity.smt2": {
+          "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
+        },
+        "verification/crypto/check.py": {
+          "content_hash": "7fc725d9fbf34ab0a8dc0181dd70b96ebf9029c562320ebe586ac09a3b1991a0"
+        }
+      }
+    },
+    "invariant.evidence_integrity": {
+      "verifier_files": {
+        ".github/workflows/verify.yml": {
+          "content_hash": "032c31a56aa03d1008acb37388145a6586a8f4ba147ebacf41b6c50f8f5f30f0"
+        },
+        "flake.lock": {
+          "content_hash": "b3b0b39489d348fe62fce66189bfb10da728721e3dfffe1d3a752bd32d879d4d"
+        },
+        "flake.nix": {
+          "content_hash": "b3eaec4350c14b5eb57dd6ab00d7e8ec4879e50824dd830c41d40c3e343acdd6"
+        },
+        "formal/laws.sh": {
+          "content_hash": "cb8f5bd8be8a651e9a5214fb2eacddc8d5669a85d7ef99600a8b4215bc972ce1"
+        },
+        "nix/blood.nix": {
+          "content_hash": "f0aa684f2de1a3c8bd632c0260f3753287905ec86fb297a7514ce1d38cc80a7a"
+        },
+        "tools/evidence": {
+          "content_hash": "454a81f0b765d79744e0eb5266674bceb28fcf4e75cefda60f86ef43a9abf9fb"
+        },
+        "tools/verify": {
+          "content_hash": "e0cf5f00de1960c77884e968e6454acdbe480ed555a42c8e967026fd4597b3c0"
+        },
+        "verification/check_obligations.py": {
+          "content_hash": "9cbf29afa82cb2c4d6dcdb89ee2c6b381c5ac9fd73bbec6ba4a9d867802d9590"
+        },
+        "verification/common/db_harness.py": {
+          "content_hash": "3b685c568660600763c3a19e5699bfad48efacabb6f284b238907b23d0397a32"
+        },
+        "verification/common/server_harness.py": {
+          "content_hash": "d6c7888d886e435e8dd027cc0a42402657c0f61d3784d02d49f89f8268d59530"
+        },
+        "verification/obligations.json": {
+          "content_hash": "90b9645dd25cb4bafcb02456ffb97ee8b8a325bba459b1e3a586c9287af29331"
+        }
+      }
+    },
+    "invariant.multitenant_rbac_and_enterprise": {
+      "verifier_files": {
+        "formal/alloy/MultiTenantRbac.als": {
+          "content_hash": "022e62ec3e71dad9700569d3bd4571ac352e7355324d499900b68b1905c267bd"
+        },
+        "formal/lean/Capabilities.lean": {
+          "content_hash": "8627b75c93ce7fac246a2c0a0badd3b9c7c891939eb68852c9ea81d4414c249a"
+        },
+        "verification/tenancy/check.py": {
+          "content_hash": "ec96fc0b38f9696a8091049913fdd8538ddf8a957543c49ee96980ce7dd2b2f6"
+        }
+      }
+    },
+    "invariant.schema_and_migrations": {
+      "verifier_files": {
+        "formal/lean/MigrationOrder.lean": {
+          "content_hash": "d72bf13c23932772c773c045895a33f1d4029864fa1861248e94c6d16e8e4112"
+        },
+        "verification/schema/check.py": {
+          "content_hash": "454bb0f6ee85c82413bb66eaaeb3250cb182096502b91fd62a568aa18860bdbd"
+        }
+      }
+    },
+    "invariant.sdk_and_codegen": {
+      "verifier_files": {
+        "verification/sdk/check.py": {
+          "content_hash": "bd62160784a0622113811f5216b600c0d23caa4722ddbda51e1da023a9927b2b"
+        }
+      }
+    },
+    "invariant.session_cache_and_csrf": {
+      "verifier_files": {
+        "formal/smt/TokenSecurity.smt2": {
+          "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
+        },
+        "formal/tla/SessionLifecycle.tla": {
+          "content_hash": "055d190610c0371b265521481a922f59b0e1b2f79d615cda1f64da68341d8125"
+        },
+        "verification/session/check.py": {
+          "content_hash": "992a00f0e74c94b8ddc9c5c57980a75d0bd38c1a1ef2d9226b05ac0713f8f46f"
+        }
+      }
+    }
+  }
+}

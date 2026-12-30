@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "obligations": {
+    "V0.pins_and_pr_separation": {
+      "invariant": "evidence_integrity",
+      "formal": [],
+      "suite": "evidence",
+      "required_mutations": []
+    },
+    "V1.phc_argon2id_and_rehash": {
+      "invariant": "crypto_and_secrets",
+      "formal": ["formal/smt/TokenSecurity.smt2"],
+      "suite": "crypto",
+      "required_mutations": ["mut_weak_argon2_flagged_rehash", "mut_overlong_password_rejected"]
+    },
+    "V1.token_sha256_and_aead_aad": {
+      "invariant": "crypto_and_secrets",
+      "formal": ["formal/smt/TokenSecurity.smt2"],
+      "suite": "crypto",
+      "required_mutations": ["mut_plaintext_token_in_db", "mut_aad_user_swap_rejected", "mut_asymmetric_sig_tamper_rejected"]
+    },
+    "V2.cookie_cache_aad_and_revocation": {
+      "invariant": "session_cache_and_csrf",
+      "formal": ["formal/tla/SessionLifecycle.tla", "formal/smt/TokenSecurity.smt2"],
+      "suite": "session",
+      "required_mutations": ["mut_unbound_cache_aad_allows_swap_detected", "mut_atomic_single_use_race_exact_one"]
+    },
+    "V2.csrf_and_header_precedence": {
+      "invariant": "session_cache_and_csrf",
+      "formal": ["formal/smt/TokenSecurity.smt2"],
+      "suite": "session",
+      "required_mutations": ["mut_bearer_fallback_to_cookie_detected", "mut_missing_csrf_origin_check_detected"]
+    },
+    "V3.oauth_pkce_and_verified_email_link": {
+      "invariant": "authn_protocols",
+      "formal": [],
+      "suite": "protocols",
+      "required_mutations": ["mut_oauth_unverified_email_link_blocked", "mut_pkce_wrong_verifier_blocked"]
+    },
+    "V3.totp_watermark_and_webauthn_clone": {
+      "invariant": "authn_protocols",
+      "formal": ["formal/smt/TokenSecurity.smt2"],
+      "suite": "protocols",
+      "required_mutations": ["mut_totp_same_window_replay_blocked", "mut_webauthn_cloned_sign_count_blocked"]
+    },
+    "V4.multitenant_rbac_and_apikey_scope": {
+      "invariant": "multitenant_rbac_and_enterprise",
+      "formal": ["formal/lean/Capabilities.lean", "formal/alloy/MultiTenantRbac.als"],
+      "suite": "tenancy",
+      "required_mutations": ["mut_apikey_scope_intersection_enforced"]
+    },
+    "V4.enterprise_sso_domain_and_saml_xsw": {
+      "invariant": "multitenant_rbac_and_enterprise",
+      "formal": ["formal/alloy/MultiTenantRbac.als"],
+      "suite": "tenancy",
+      "required_mutations": ["mut_saml_xsw_hijack_detected", "mut_saml_assertion_replay_blocked"]
+    },
+    "V5.per_plugin_migrations_sqlite_pg18": {
+      "invariant": "schema_and_migrations",
+      "formal": ["formal/lean/MigrationOrder.lean"],
+      "suite": "schema",
+      "required_mutations": ["mut_missing_plugin_dep_rejected", "mut_cyclic_plugin_dep_rejected", "mut_checksum_tamper_rejected"]
+    },
+    "V6.manifest_and_ts7_typed_codegen": {
+      "invariant": "sdk_and_codegen",
+      "formal": [],
+      "suite": "sdk",
+      "required_mutations": ["mut_disabled_plugin_rejected_by_tsc", "mut_missing_required_field_rejected_by_tsc", "mut_duplicate_manifest_endpoint_rejected", "mut_disabled_session_ext_rejected"]
+    }
+  }
+}

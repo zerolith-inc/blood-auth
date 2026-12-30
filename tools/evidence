@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Enforce AEL verifier coverage floors, obligation non-weakening, and spec/product PR separation."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True)
+
+
+def try_git(*args: str) -> str | None:
+    proc = subprocess.run(["git", *args], capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def entity_verifiers(text: str) -> dict[str, set[str]]:
+    data = json.loads(text)
+    return {
+        entity_id: set(meta.get("verifier_files", {}).keys())
+        for entity_id, meta in data.get("entities", {}).items()
+    }
+
+
+def is_product_path(path: str) -> bool:
+    if path.startswith((".ael/", "formal/", "verification/", "tools/", "nix/", ".github/")):
+        return False
+    return (
+        path.startswith(("pkg/", "ts/"))
+        or Path(path).name in {"workspace.blood", "package.blood", "package.lock", "package.json", "pnpm-lock.yaml"}
+        or path.endswith((".blood", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"))
+    )
+
+
+def check_against_base(base: str, by_entity: dict[str, set[str]], all_pinned_files: set[str]) -> None:
+    if not base or set(base) <= {"0"}:
+        return
+    if try_git("cat-file", "-e", f"{base}^{{commit}}") is None:
+        return
+
+    prev_files: set[str] = set()
+    if git("ls-tree", "--name-only", base, ".ael/ael.pins").strip():
+        prev_entities = entity_verifiers(git("show", f"{base}:.ael/ael.pins"))
+        prev_files = {p for files in prev_entities.values() for p in files}
+        removed_invariants = sorted(set(prev_entities.keys()) - set(by_entity.keys()))
+        if removed_invariants:
+            sys.exit(f"Removed verified invariant entities relative to {base}: {removed_invariants}")
+        if git("ls-tree", "--name-only", base, "verification/obligations.json").strip():
+            old_obs = json.loads(git("show", f"{base}:verification/obligations.json"))["obligations"]
+            new_obs = json.loads(Path("verification/obligations.json").read_text())["obligations"]
+            for key, old_meta in old_obs.items():
+                if key not in new_obs:
+                    sys.exit(f"Removed obligation {key}")
+                lost_muts = set(old_meta["required_mutations"]) - set(new_obs[key]["required_mutations"])
+                if lost_muts:
+                    sys.exit(f"Weakened required mutations on {key}: {sorted(lost_muts)}")
+
+    changed = (
+        set(git("diff", "--name-only", "--no-renames", base).splitlines())
+        | set(git("ls-files", "--others", "--exclude-standard").splitlines())
+    )
+    contract_files = prev_files | all_pinned_files
+    spec_or_verifier_touched = any(p in contract_files or p.startswith(".ael/") for p in changed)
+    product_touched = sorted(p for p in changed if is_product_path(p))
+    if spec_or_verifier_touched and product_touched:
+        sys.exit(
+            "Separate verification/AEL changes from product implementation PRs: "
+            f"{product_touched}"
+        )
+
+
+def auto_base() -> str | None:
+    if try_git("rev-parse", "--verify", "HEAD") is None:
+        return None
+    if try_git("rev-parse", "--verify", "origin/main") is not None:
+        return try_git("merge-base", "HEAD", "origin/main")
+    if try_git("rev-parse", "--verify", "main") is not None:
+        return try_git("merge-base", "HEAD", "main")
+    return try_git("rev-parse", "--verify", "HEAD~1")
+
+
+def main() -> None:
+    pins_path = Path(".ael/ael.pins")
+    if not pins_path.is_file():
+        sys.exit("Missing .ael/ael.pins (run `ael pin`)")
+    by_entity = entity_verifiers(pins_path.read_text())
+    all_pinned_files = {p for files in by_entity.values() for p in files}
+
+    tracked = git(
+        "ls-files",
+        "formal",
+        "verification",
+        "tools",
+        "nix",
+        "flake.nix",
+        "flake.lock",
+        ".github/workflows/verify.yml",
+    ).splitlines()
+    unbound = {p for p in tracked if p and not p.endswith(".md")} - all_pinned_files
+    if unbound:
+        sys.exit(f"Unbound verification files (add to verified_by and run `ael pin`): {sorted(unbound)}")
+
+    empty_entities = sorted(eid for eid, files in by_entity.items() if not files)
+    if empty_entities:
+        sys.exit(f"Entities in .ael/ael.pins with zero verifier files: {empty_entities}")
+
+    if sys.argv[1:2] == ["--run"]:
+        suite = sys.argv[2]
+        report = json.loads(Path("target/evidence/report.json").read_text())
+        obligations = json.loads(Path("target/evidence/obligations.json").read_text())
+        required = {
+            "contracts",
+            "bindings",
+            "workflow",
+            "scripts",
+            "formal",
+            "crypto",
+            "schema",
+            "session",
+            "protocols",
+            "tenancy",
+            "sdk",
+            "obligations",
+        }
+        if Path("workspace.blood").is_file():
+            required.update(["blood_check", "blood_lint", "blood_test", "blood_test_release", "blood_build"])
+        passed = {s["name"] for s in report.get("steps", []) if s.get("status") == "passed"}
+        head = git("rev-parse", "HEAD").strip()
+        if report.get("suite") != suite or (required - passed) or report.get("commit") != head:
+            sys.exit(f"Incomplete or stale {suite} report; missing steps: {sorted(required - passed)}")
+        if obligations.get("commit") != head or obligations.get("suite") != suite:
+            sys.exit("Stale target/evidence/obligations.json")
+    elif len(sys.argv) > 1:
+        check_against_base(sys.argv[1], by_entity, all_pinned_files)
+    elif candidate_base := auto_base():
+        check_against_base(candidate_base, by_entity, all_pinned_files)
+
+    print(f"Evidence inventory verified: {len(all_pinned_files)} pinned verifier files across {len(by_entity)} invariants")
+
+
+if __name__ == "__main__":
+    main()
