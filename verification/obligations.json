@@ -17,7 +17,7 @@
       "invariant": "crypto_and_secrets",
       "formal": ["formal/smt/TokenSecurity.smt2"],
       "suite": "crypto",
-      "required_mutations": ["mut_plaintext_token_in_db", "mut_aad_user_swap_rejected"]
+      "required_mutations": ["mut_plaintext_token_in_db", "mut_aad_user_swap_rejected", "mut_asymmetric_sig_tamper_rejected"]
     },
     "V2.cookie_cache_aad_and_revocation": {
       "invariant": "session_cache_and_csrf",

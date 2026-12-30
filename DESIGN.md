@@ -70,7 +70,7 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
   - `Authorization: Bearer <token>` が存在する場合は Bearer セッション（または OAuth / API トークン）のみを試行し、失敗時は Cookie へフォールバックせず `401` を返す。
 - **短命暗号化 Cookie キャッシュ（Core 標準仕様、`session_cookie_cache_ttl_ms` > 0 で有効、推奨既定 300,000ms = 5分）**:
   - Cookie 名: `__Host-auth.session_data`（開発 HTTP 時は `auth.session_data`）
-  - 暗号形式: AES-256-GCM、`key = HKDF/HMAC-SHA256(master_secret[key_epoch], "session-cache")`。
+  - 暗号形式: AES-256-GCM、`key = HMAC-SHA256(master_secret, "blood-auth.session-cache.key.v1|epoch:<key_epoch>")`。
   - **AAD**: `"blood-auth.session-cache.v1|<cookie_name>|<key_epoch>|<session_token_sha256>"`。これにより **`session_token` と対にならない `session_data` 単体奪取や別セッションとの組み合わせは必ず復号失敗する**。
   - ペイロード JSON: `{ "session": {...}, "user": {...}, "plugins": {...}, "cached_at_ms": i64, "cache_expires_at_ms": i64 }`（ただし `cache_expires_at_ms <= session.expires_at_ms`）。
   - **厳格失効境界**: `GET /session` 等の通常読み取りのみ有効期限内のキャッシュヒットで DB クエリを省略できる（`?fresh=1` 指定時は DB 強制参照）。一方、サインアウト、パスワード変更・リセット、セッション失効、2FA 設定・検証、Passkey 追加・削除、組織メンバー・ロール変更、API キー発行・失効、および `StepUp` 要求操作は **必ずキャッシュをバイパスして DB の最新行を検証** し、状態更新後にキャッシュ Cookie を再発行または破棄する。
@@ -165,7 +165,7 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
       - `POST /sso/verify-domain`（ドメイン検証トークン照合後に `domain_verified = true` 化。**未検証ドメインでは自動 SSO ルーティングおよび JIT 組織参加を一切許可しない**）
       - `POST /sso/authorize`（メールアドレスまたは `domain` から検証済み SSO プロバイダを解決し OIDC / SAML AuthnRequest URL を生成）
       - `POST /sso/oidc/callback`（OIDC `state` + PKCE + `id_token` 署名・クレーム検証 ＋ メールドメイン一致検証 ＋ JIT `auth_members` 登録）
-      - `POST /sso/saml/acs`（SAMLResponse Base64 検証: **XML Signature Wrapping (XSW) 防御**として単一 `<Assertion>`・署名 `<Reference URI="#<AssertionID>">` 完全一致・重複 ID 拒否・RSA-SHA256 署名検証・`Destination` / `Recipient` / `Audience` / `NotBefore` / `NotOnOrAfter` / `auth_sso_replay` 単一消費検証 ＋ メールドメイン一致検証 ＋ JIT `auth_members` 登録）
+      - `POST /sso/saml/acs`（SAMLResponse Base64 検証: Exclusive XML Canonicalization `xml-exc-c14n#` 上での RSA-SHA256 Enveloped 署名検証 ＋ **XML Signature Wrapping (XSW) 防御**として単一 `<Assertion>`・署名 `<Reference URI="#<AssertionID>">` 完全一致・重複 ID 拒否・`Destination` / `Recipient` / `Audience` / `NotBefore` / `NotOnOrAfter` / `auth_sso_replay` 単一消費検証 ＋ メールドメイン一致検証 ＋ JIT `auth_members` 登録）
 
 ---
 

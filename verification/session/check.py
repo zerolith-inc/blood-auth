@@ -6,6 +6,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ from verification.common.server_harness import (
 
 
 def derive_cache_key(master_secret: bytes, epoch: int) -> bytes:
-    return hashlib.sha256(master_secret + f"|session-cache|epoch:{epoch}".encode()).digest()
+    return hmac.new(master_secret, f"blood-auth.session-cache.key.v1|epoch:{epoch}".encode(), hashlib.sha256).digest()
 
 
 def issue_cookie_cache(

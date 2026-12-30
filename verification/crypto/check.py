@@ -24,19 +24,26 @@ def b64u_nopad(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def b64u_decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * ((4 - (len(text) % 4)) % 4))
+
+
 def b64_std_nopad(data: bytes) -> str:
     return base64.b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def b64_std_decode(text: str) -> bytes:
-    pad = "=" * ((4 - (len(text) % 4)) % 4)
-    return base64.b64decode(text + pad)
+    return base64.b64decode(text + "=" * ((4 - (len(text) % 4)) % 4))
 
 
 def ref_phc_argon2id(password: bytes, salt: bytes, m_kib: int = 65536, t: int = 3, p: int = 4) -> str:
-    kdf = Argon2id(salt=salt, length=32, iterations=t, lanes=p, memory_cost=m_kib)
-    tag = kdf.derive(password)
+    tag = Argon2id(salt=salt, length=32, iterations=t, lanes=p, memory_cost=m_kib).derive(password)
     return f"$argon2id$v=19$m={m_kib},t={t},p={p}${b64_std_nopad(salt)}${b64_std_nopad(tag)}"
+
+
+def ref_phc_pbkdf2(password: bytes, salt: bytes, iterations: int = 600000) -> str:
+    tag = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=iterations).derive(password)
+    return f"$pbkdf2-sha256$i={iterations}${b64_std_nopad(salt)}${b64_std_nopad(tag)}"
 
 
 def ref_phc_verify(password: bytes, phc: str, min_m: int = 65536, min_t: int = 3, min_pbkdf2: int = 600000) -> str:
@@ -75,16 +82,56 @@ def ref_aead_open(key: bytes, aad: bytes, blob: bytes) -> bytes:
     return AESGCM(key).decrypt(blob[:12], blob[12:], aad)
 
 
+def ref_verify_asymmetric(vec: dict) -> bool:
+    op = vec["op"]
+    msg = b64u_decode(vec["msg_b64"])
+    try:
+        sig = bytes.fromhex(vec["sig_hex"])
+    except ValueError:
+        return False
+    if not sig:
+        return False
+    try:
+        if op == "ed25519_verify":
+            pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(vec["pub_hex"]))
+            pub.verify(sig, msg)
+            return True
+        if op == "es256_verify":
+            pub_bytes = bytes.fromhex(vec["pub_hex"])
+            ec_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub_bytes)
+            der = utils.encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")) if len(sig) == 64 else sig
+            ec_pub.verify(der, msg, ec.ECDSA(hashes.SHA256()))
+            return True
+        if op in ("rs256_verify", "ps256_verify"):
+            n_int = int.from_bytes(bytes.fromhex(vec["n_hex"]), "big")
+            e_int = int.from_bytes(bytes.fromhex(vec["e_hex"]), "big")
+            rsa_pub = rsa.RSAPublicNumbers(e_int, n_int).public_key()
+            pad = padding.PKCS1v15() if op == "rs256_verify" else padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
+            rsa_pub.verify(sig, msg, pad, hashes.SHA256())
+            return True
+    except (InvalidSignature, ValueError):
+        return False
+    raise ValueError(f"Unknown asymmetric op: {op}")
+
+
 def build_vectors(stress: bool) -> list[dict]:
     vectors: list[dict] = []
     salt = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
     pw = b"correct-horse-battery-staple"
     phc_strong = ref_phc_argon2id(pw, salt, m_kib=65536, t=3, p=4)
     phc_weak = ref_phc_argon2id(pw, salt, m_kib=16384, t=2, p=1)
+    pbkdf2_strong = ref_phc_pbkdf2(pw, salt, iterations=600000)
+    pbkdf2_weak = ref_phc_pbkdf2(pw, salt, iterations=100000)
+    fresh_pw = os.urandom(24)
+
     vectors.extend([
         {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": phc_strong, "expect": "Valid"},
         {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": phc_weak, "expect": "NeedsRehash"},
         {"op": "phc_verify", "password_b64": b64u_nopad(b"wrong-password"), "phc": phc_strong, "expect": "Invalid"},
+        {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": pbkdf2_strong, "expect": "Valid"},
+        {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": pbkdf2_weak, "expect": "NeedsRehash"},
+        {"op": "phc_verify", "password_b64": b64u_nopad(b"wrong-pbkdf2"), "phc": pbkdf2_strong, "expect": "Invalid"},
+        {"op": "phc_hash", "password_b64": b64u_nopad(fresh_pw), "expect": "Valid"},
     ])
 
     key = hashlib.sha256(b"blood-auth-master-secret-epoch-1").digest()
@@ -111,7 +158,6 @@ def build_vectors(stress: bool) -> list[dict]:
     ])
 
     msg = b"authenticatorData||sha256(clientDataJSON)"
-    # Ed25519
     ed_sk = ed25519.Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
     ed_pk = ed_sk.public_key().public_bytes_raw()
     ed_sig = ed_sk.sign(msg)
@@ -120,7 +166,6 @@ def build_vectors(stress: bool) -> list[dict]:
         {"op": "ed25519_verify", "pub_hex": ed_pk.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": (bytes([ed_sig[0] ^ 1]) + ed_sig[1:]).hex(), "expect": False},
     ])
 
-    # ES256 (NIST P-256, both DER and raw P1363 R||S 64-byte signatures)
     ec_sk = ec.derive_private_key(0x123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF, ec.SECP256R1())
     nums = ec_sk.public_key().public_numbers()
     sec1_uncompressed = b"\x04" + nums.x.to_bytes(32, "big") + nums.y.to_bytes(32, "big")
@@ -133,7 +178,6 @@ def build_vectors(stress: bool) -> list[dict]:
         {"op": "es256_verify", "pub_hex": sec1_uncompressed.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": (bytes([p1363_sig[0] ^ 0x80]) + p1363_sig[1:]).hex(), "expect": False},
     ])
 
-    # RS256 and PS256 (2048-bit RSA)
     rsa_sk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pub_nums = rsa_sk.public_key().public_numbers()
     n_bytes = pub_nums.n.to_bytes(256, "big")
@@ -142,7 +186,7 @@ def build_vectors(stress: bool) -> list[dict]:
     ps256_sig = rsa_sk.sign(msg, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
     vectors.extend([
         {"op": "rs256_verify", "n_hex": n_bytes.hex(), "e_hex": e_bytes.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": rs256_sig.hex(), "expect": True},
-        {"op": "rs256_verify", "n_hex": n_bytes.hex(), "e_hex": e_bytes.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": (bytes([rs256_sig[10] ^ 1]) + rs256_sig[11:] if False else rs256_sig[:-1] + bytes([rs256_sig[-1] ^ 1])).hex(), "expect": False},
+        {"op": "rs256_verify", "n_hex": n_bytes.hex(), "e_hex": e_bytes.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": (rs256_sig[:-1] + bytes([rs256_sig[-1] ^ 1])).hex(), "expect": False},
         {"op": "ps256_verify", "n_hex": n_bytes.hex(), "e_hex": e_bytes.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": ps256_sig.hex(), "expect": True},
         {"op": "ps256_verify", "n_hex": n_bytes.hex(), "e_hex": e_bytes.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": (ps256_sig[:-1] + bytes([ps256_sig[-1] ^ 1])).hex(), "expect": False},
     ])
@@ -165,30 +209,47 @@ def audit_stored_token_hashes(raw_tokens: list[str], db_values: list[str]) -> bo
 
 
 def verify_reference_and_mutations(vectors: list[dict]) -> dict[str, str]:
-    # 1. Verify positive & negative vectors on independent reference oracle.
+    aad_swap_rejected = False
+    asym_checked = 0
+    asym_empty_rejected = True
     for vec in vectors:
         op = vec["op"]
         if op == "phc_verify":
-            pw = base64.urlsafe_b64decode(vec["password_b64"] + "===")
+            pw = b64u_decode(vec["password_b64"])
             assert ref_phc_verify(pw, vec["phc"]) == vec["expect"], vec
+        elif op == "phc_hash":
+            pw = b64u_decode(vec["password_b64"])
+            generated = ref_phc_argon2id(pw, os.urandom(16))
+            assert ref_phc_verify(pw, generated) == "Valid"
         elif op == "aead_open":
             key = bytes.fromhex(vec["key_hex"])
-            blob = base64.urlsafe_b64decode(vec["sealed_b64"] + "===")
+            blob = b64u_decode(vec["sealed_b64"])
             try:
                 pt = ref_aead_open(key, vec["aad"].encode(), blob)
                 assert vec["expect_ok"] and b64u_nopad(pt) == vec["expect_plain_b64"]
             except InvalidTag:
                 assert not vec["expect_ok"]
+                aad_swap_rejected = True
+        else:
+            asym_checked += 1
+            actual_sig_ok = ref_verify_asymmetric(vec)
+            if actual_sig_ok != vec["expect"]:
+                raise AssertionError(f"Reference signature verification mismatch on {op}: expected {vec['expect']}, got {actual_sig_ok}")
+            if ref_verify_asymmetric({**vec, "sig_hex": ""}) is not False:
+                asym_empty_rejected = False
 
-    # 2. Verify every negative mutation control is caught.
+    if asym_checked < 8 or not asym_empty_rejected:
+        raise AssertionError("Asymmetric signature oracle failed sanity check")
+
     raw_tok = "ses_tok_secretValue1234567890"
     hashed_tok = hashlib.sha256(raw_tok.encode()).hexdigest()
     assert audit_stored_token_hashes([raw_tok], [hashed_tok]) is True
     mutations = {
         "mut_plaintext_token_in_db": not audit_stored_token_hashes([raw_tok], [raw_tok]),
-        "mut_aad_user_swap_rejected": not vectors[4]["expect_ok"],
-        "mut_weak_argon2_flagged_rehash": vectors[1]["expect"] == "NeedsRehash",
+        "mut_aad_user_swap_rejected": aad_swap_rejected,
+        "mut_weak_argon2_flagged_rehash": vectors[1]["expect"] == "NeedsRehash" and vectors[4]["expect"] == "NeedsRehash",
         "mut_overlong_password_rejected": False,
+        "mut_asymmetric_sig_tamper_rejected": asym_empty_rejected,
     }
     try:
         ref_phc_verify(b"A" * 129, vectors[0]["phc"])
@@ -223,9 +284,16 @@ def check_ffi_boundaries() -> None:
                 raise AssertionError(f"std.Unsafe forbidden even in {f}")
 
 
+def strip_expectations(vec: dict) -> dict:
+    return {k: v for k, v in vec.items() if not k.startswith("expect")}
+
+
 def run_product_adapter(adapter: Path, vectors: list[dict]) -> int:
     check_ffi_boundaries()
-    payload = "\n".join(json.dumps(v, separators=(",", ":")) for v in vectors) + "\n"
+    blind_inputs = [strip_expectations(v) for v in vectors]
+    for item in blind_inputs:
+        assert not any(k.startswith("expect") for k in item)
+    payload = "\n".join(json.dumps(v, separators=(",", ":")) for v in blind_inputs) + "\n"
     proc = subprocess.run(
         [str(adapter), "crypto-probe"],
         input=payload,
@@ -242,6 +310,11 @@ def run_product_adapter(adapter: Path, vectors: list[dict]) -> int:
         if op == "phc_verify":
             if got.get("result") != vec["expect"]:
                 raise AssertionError(f"Vector {idx} ({op}): expected {vec['expect']}, got {got}")
+        elif op == "phc_hash":
+            phc_out = got.get("phc", "")
+            pw = b64u_decode(vec["password_b64"])
+            if ref_phc_verify(pw, phc_out) != "Valid":
+                raise AssertionError(f"Vector {idx} ({op}): product PHC failed independent Argon2id verification: {got}")
         elif op == "aead_open":
             if bool(got.get("ok")) != vec["expect_ok"]:
                 raise AssertionError(f"Vector {idx} ({op}): expected ok={vec['expect_ok']}, got {got}")

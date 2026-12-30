@@ -1,8 +1,6 @@
 name: Verification
+# Enable push/pull_request triggers once a dedicated per-repo self-hosted disk runner is registered on agent-server.
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: '23 3 * * 0'
@@ -12,63 +10,26 @@ permissions:
 
 concurrency:
   group: verification-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
-  scope:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      run_full: ${{ steps.classify.outputs.run_full }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" != "pull_request" || -z "$BASE_SHA" ]]; then
-            echo "run_full=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            echo "run_full=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          non_doc=$(git diff --name-only --no-renames "$BASE_SHA" HEAD | grep -Ev '\.md$' || true)
-          if [[ -n "$non_doc" ]]; then
-            echo "run_full=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_full=false" >> "$GITHUB_OUTPUT"
-          fi
-
   verify:
-    needs: [scope]
-    if: needs.scope.outputs.run_full == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
       - name: Check frozen obligations and run verification
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.before }}
           SUITE: ${{ github.event_name == 'schedule' && 'stress' || 'all' }}
         run: |
           set -euo pipefail
           mkdir -p target/evidence
           # shellcheck disable=SC2016
-          nix develop --no-update-lock-file -c bash -euo pipefail -c '
+          nix --extra-experimental-features 'nix-command flakes' develop --no-update-lock-file -c bash -euo pipefail -c '
             if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE:tools/evidence"; then
               git show "$BASE:tools/evidence" > "$RUNNER_TEMP/evidence"
               python3 -I -B "$RUNNER_TEMP/evidence" "$BASE"

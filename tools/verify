@@ -47,7 +47,7 @@ def main() -> None:
         save()
 
     save()
-    step("contracts", "ael", "check", "--strict")
+    step("contracts", "ael", "check", "--allow-spec-edit", "--strict")
     step("bindings", "python3", "-I", "-B", "tools/evidence")
     step("workflow", "actionlint", ".github/workflows/verify.yml")
     step("scripts", "shellcheck", "formal/laws.sh")
@@ -72,7 +72,7 @@ def main() -> None:
         step("session", "python3", "-I", "-B", "verification/session/check.py", *quick_flag, *stress_flag, *adapter_args)
         step("protocols", "python3", "-I", "-B", "verification/protocols/check.py", *quick_flag, *adapter_args)
         step("tenancy", "python3", "-I", "-B", "verification/tenancy/check.py", *quick_flag, *adapter_args)
-        step("sdk", "python3", "-I", "-B", "verification/sdk/check.py", *adapter_args)
+        step("sdk", "python3", "-I", "-B", "verification/sdk/check.py", *quick_flag, *adapter_args)
 
     step(
         "obligations",

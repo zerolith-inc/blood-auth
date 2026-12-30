@@ -43,6 +43,10 @@ def main() -> None:
             engines = rep.get("product_engines", {})
             if not (engines.get("sqlite") and engines.get("postgres")):
                 raise AssertionError(f"Obligation {oid} did not verify both SQLite and PostgreSQL 18: {engines}")
+        if args.has_product and args.suite != "quick" and sname == "sdk":
+            pchecks = rep.get("product_checks", {})
+            if not (pchecks.get("live_sqlite_e2e") and pchecks.get("live_postgres18_e2e")):
+                raise AssertionError(f"Obligation {oid} SDK E2E did not verify both SQLite and PostgreSQL 18: {pchecks}")
         results[oid] = {"oracle": "observed", "product": p_status}
 
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()

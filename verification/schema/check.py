@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 from pathlib import Path
@@ -22,29 +22,41 @@ TYPE_MAP = {
     "sqlite": {"Id": "TEXT", "Text": "TEXT", "Int64": "INTEGER", "Bool": "INTEGER", "Bytes": "BLOB"},
 }
 
+REQUIRED_FULL_TABLES = {
+    "auth_migrations",
+    "auth_users",
+    "auth_sessions",
+    "auth_accounts",
+    "auth_verifications",
+    "auth_two_factors",
+    "auth_recovery_codes",
+    "auth_passkeys",
+    "auth_organizations",
+    "auth_members",
+    "auth_invitations",
+    "auth_teams",
+    "auth_team_members",
+    "auth_org_roles",
+    "auth_api_keys",
+    "auth_sso_providers",
+    "auth_sso_replay",
+}
+
 
 def topo_sort_plugins(specs: list[dict]) -> list[dict]:
     by_id = {s["id"]: s for s in specs}
-    indeg: dict[str, int] = {s["id"]: 0 for s in specs}
-    edges: dict[str, list[str]] = {s["id"]: [] for s in specs}
-    for s in specs:
-        for dep in s.get("depends_on", []):
+    sorter: TopologicalSorter[str] = TopologicalSorter()
+    for s in sorted(specs, key=lambda item: item["id"]):
+        deps = sorted(s.get("depends_on", []))
+        for dep in deps:
             if dep not in by_id:
                 raise ValueError(f"missing_plugin_dependency:{s['id']}->{dep}")
-            edges[dep].append(s["id"])
-            indeg[s["id"]] += 1
-    q = deque(sorted(k for k, v in indeg.items() if v == 0))
-    order: list[dict] = []
-    while q:
-        cur = q.popleft()
-        order.append(by_id[cur])
-        for nxt in sorted(edges[cur]):
-            indeg[nxt] -= 1
-            if indeg[nxt] == 0:
-                q.append(nxt)
-    if len(order) != len(specs):
-        raise ValueError("cyclic_plugin_dependency")
-    return order
+        sorter.add(s["id"], *deps)
+    try:
+        ordered_ids = list(sorter.static_order())
+    except CycleError as exc:
+        raise ValueError("cyclic_plugin_dependency") from exc
+    return [by_id[pid] for pid in ordered_ids]
 
 
 def compile_ddl(plugin: dict, dialect: str) -> list[tuple[int, str, str, str]]:
@@ -205,7 +217,6 @@ def apply_reference_migrations(exec_fn, query_fn, specs: list[dict], dialect: st
 
 
 def exercise_engine_parity(exec_fn, query_fn, dialect: str) -> None:
-    # Stage 1: core only
     assert apply_reference_migrations(exec_fn, query_fn, REFERENCE_SPECS[:1], dialect) == 1
     exec_fn(
         "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
@@ -215,12 +226,10 @@ def exercise_engine_parity(exec_fn, query_fn, dialect: str) -> None:
         "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms) VALUES (%s, %s, %s, %s)",
         ("ses_1", "usr_1", "a" * 64, 999999),
     )
-    # Stage 2: add team + organization out-of-order -> topo-sorted cleanly, existing rows preserved!
     assert apply_reference_migrations(exec_fn, query_fn, [REFERENCE_SPECS[0], REFERENCE_SPECS[2], REFERENCE_SPECS[1]], dialect) == 2
     assert apply_reference_migrations(exec_fn, query_fn, REFERENCE_SPECS, dialect) == 0
     rows = query_fn("SELECT user_id, org_active_id FROM auth_sessions WHERE id = %s", ("ses_1",))
     assert rows == [("usr_1", None)]
-    # Cascade delete parity across SQLite and PostgreSQL 18
     exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_1",))
     assert query_fn("SELECT id FROM auth_sessions WHERE id = %s", ("ses_1",)) == []
 
@@ -278,49 +287,161 @@ def verify_mutations_and_reference(run_postgres: bool) -> dict[str, str]:
     return {k: "caught" for k in mutations}
 
 
+def assert_real_migrated_behavior(exec_fn, query_fn, list_tables_fn, bool_true, integrity_exc) -> None:
+    # Verify physical schema, unique constraints, row survival, extension columns, and FK cascades
+    tables_after_full = set(list_tables_fn())
+    missing = REQUIRED_FULL_TABLES - tables_after_full
+    if missing:
+        raise AssertionError(f"Missing physical tables after full_10 migration: {sorted(missing)}")
+
+    surviving = query_fn("SELECT email_normalized FROM auth_users WHERE id = %s", ("usr_stage1",))
+    if surviving != [("stage1@example.test",)]:
+        raise AssertionError(f"Stage-1 user row did not survive incremental plugin migration: {surviving}")
+    sess_rows = query_fn("SELECT user_id, org_active_id FROM auth_sessions WHERE id = %s", ("ses_stage1",))
+    if sess_rows != [("usr_stage1", None)]:
+        raise AssertionError(f"Stage-1 session row or org_active_id column missing: {sess_rows}")
+
+    # Unique constraint on email_normalized must reject duplicate
+    dup_caught = False
+    try:
+        exec_fn(
+            "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            ("usr_dup", "STAGE1@example.test", "stage1@example.test", bool_true, "Dup", 2000, 2000),
+        )
+    except integrity_exc:
+        dup_caught = True
+    if not dup_caught:
+        raise AssertionError("UNIQUE(email_normalized) constraint was not enforced")
+
+    # Foreign key constraint on auth_teams.org_id must reject unknown org_id
+    fk_caught = False
+    try:
+        exec_fn(
+            "INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+            ("tm_bad", "org_missing", "Ghost", "ghost", 2000),
+        )
+    except integrity_exc:
+        fk_caught = True
+    if not fk_caught:
+        raise AssertionError("FOREIGN KEY (org_id) on auth_teams was not enforced")
+
+    # Valid org + member + cascade delete from auth_users
+    exec_fn(
+        "INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)",
+        ("org_1", "Acme", "acme", 2000),
+    )
+    exec_fn(
+        "INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("mem_1", "org_1", "usr_stage1", '["owner"]', 2000),
+    )
+    exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_stage1",))
+    if query_fn("SELECT id FROM auth_sessions WHERE id = %s", ("ses_stage1",)) != []:
+        raise AssertionError("ON DELETE CASCADE failed for auth_sessions")
+    if query_fn("SELECT id FROM auth_members WHERE id = %s", ("mem_1",)) != []:
+        raise AssertionError("ON DELETE CASCADE failed for auth_members")
+
+
 def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]:
     checked = {"sqlite": False, "postgres": False}
-    for dialect in ("sqlite", "postgres"):
-        out = subprocess.check_output(
-            [str(adapter), "generate-sql", "--preset", "full_10", "--dialect", dialect],
-            text=True,
-            timeout=30,
-        )
-        for required_tbl in (
-            "auth_migrations", "auth_users", "auth_sessions", "auth_accounts", "auth_verifications",
-            "auth_two_factors", "auth_recovery_codes", "auth_passkeys", "auth_organizations",
-            "auth_members", "auth_invitations", "auth_teams", "auth_team_members",
-            "auth_org_roles", "auth_api_keys", "auth_sso_providers", "auth_sso_replay",
-        ):
-            if required_tbl not in out:
-                raise AssertionError(f"Missing table {required_tbl} in {dialect} DDL output")
 
+    # 1. Execute `generate-sql` output directly on an in-memory SQLite DB to prove real DDL (not comments)
+    sq_ddl = subprocess.check_output(
+        [str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "sqlite"],
+        text=True,
+        timeout=30,
+    )
+    with sqlite3.connect(":memory:") as mem:
+        mem.executescript(sq_ddl)
+        ddl_tables = {r[0] for r in mem.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        if missing_ddl := (REQUIRED_FULL_TABLES - ddl_tables):
+            raise AssertionError(f"SQLite generate-sql did not create physical tables: {sorted(missing_ddl)}")
+
+    # 2. Staged SQLite migration: core_ep -> insert live rows -> full_10 -> constraints + cascade + tamper refusal
     with tempfile.TemporaryDirectory(prefix="blood-auth-prod-mig-") as tmp:
         sq_file = Path(tmp) / "prod.sqlite"
         sq_url = f"sqlite://{sq_file}"
         subprocess.run([str(adapter), "migrate", "--preset", "core_ep", "--db", sq_url], check=True, timeout=30)
+        with sqlite_conn(sq_file) as conn:
+            conn.execute(
+                "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
+                "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', 1, 'Stage1', 1000, 1000)"
+            )
+            conn.execute(
+                "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) "
+                "VALUES ('ses_stage1', 'usr_stage1', ?, 999999, 1000, 1000)",
+                ("b" * 64,),
+            )
+
         subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
-        # Idempotent re-run
         subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
-        # Checksum tamper must fail closed
-        with sqlite3.connect(sq_file) as conn:
+
+        with sqlite_conn(sq_file) as conn:
+            assert_real_migrated_behavior(
+                lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params),
+                lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params).fetchall(),
+                lambda: [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()],
+                1,
+                sqlite3.IntegrityError,
+            )
             conn.execute("UPDATE auth_migrations SET checksum = 'corrupted_hash' WHERE plugin_id = 'core'")
-            conn.commit()
+
         tampered = subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], capture_output=True, text=True)
         if tampered.returncode == 0:
             raise AssertionError("blood-auth migrate failed to reject tampered checksum on SQLite")
         checked["sqlite"] = True
 
     if run_postgres:
+        pg_ddl = subprocess.check_output(
+            [str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "postgres"],
+            text=True,
+            timeout=30,
+        )
         with ephemeral_postgres18() as pg:
             dsn = str(pg["dsn"])
+            with psycopg.connect(dsn, autocommit=True) as admin:
+                admin.execute("CREATE DATABASE ddl_probe")
+            ddl_dsn = dsn.rsplit("/", 1)[0] + "/ddl_probe"
+            with psycopg.connect(ddl_dsn, autocommit=True) as ddl_conn:
+                ddl_conn.execute(pg_ddl)
+                pg_ddl_tables = {
+                    r[0] for r in ddl_conn.execute(
+                        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                    ).fetchall()
+                }
+                if missing_pg_ddl := (REQUIRED_FULL_TABLES - pg_ddl_tables):
+                    raise AssertionError(f"Postgres generate-sql did not create physical tables: {sorted(missing_pg_ddl)}")
+
             subprocess.run([str(adapter), "migrate", "--preset", "core_ep", "--db", dsn], check=True, timeout=30)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
+                    "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', TRUE, 'Stage1', 1000, 1000)"
+                )
+                conn.execute(
+                    "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) "
+                    "VALUES ('ses_stage1', 'usr_stage1', %s, 999999, 1000, 1000)",
+                    ("b" * 64,),
+                )
+
             subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], check=True, timeout=30)
             with psycopg.connect(dsn, autocommit=True) as conn:
                 rows = conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()
                 if len(rows) < 11:
                     raise AssertionError(f"Expected core + 10 plugins in PostgreSQL auth_migrations, got {rows}")
+                assert_real_migrated_behavior(
+                    lambda sql, params=(): conn.execute(sql, params),
+                    lambda sql, params=(): conn.execute(sql, params).fetchall(),
+                    lambda: [
+                        r[0] for r in conn.execute(
+                            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                        ).fetchall()
+                    ],
+                    True,
+                    psycopg.IntegrityError,
+                )
                 conn.execute("UPDATE auth_migrations SET checksum = 'corrupted_hash' WHERE plugin_id = 'core'")
+
             tampered_pg = subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], capture_output=True, text=True)
             if tampered_pg.returncode == 0:
                 raise AssertionError("blood-auth migrate failed to reject tampered checksum on PostgreSQL 18")

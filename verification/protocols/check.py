@@ -19,6 +19,7 @@ from typing import Iterator
 import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import cbor2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
@@ -49,40 +50,10 @@ def compute_totp(secret_b32: str, unix_sec: int, period: int = 30, digits: int =
     return f"{code_int:0{digits}d}", step
 
 
-def cbor_encode(val) -> bytes:
-    if isinstance(val, int):
-        if val >= 0:
-            return _cbor_head(0, val)
-        return _cbor_head(1, -1 - val)
-    if isinstance(val, (bytes, bytearray)):
-        return _cbor_head(2, len(val)) + bytes(val)
-    if isinstance(val, str):
-        raw = val.encode("utf-8")
-        return _cbor_head(3, len(raw)) + raw
-    if isinstance(val, dict):
-        out = bytearray(_cbor_head(5, len(val)))
-        for k, v in val.items():
-            out.extend(cbor_encode(k))
-            out.extend(cbor_encode(v))
-        return bytes(out)
-    raise TypeError(f"Unsupported CBOR value: {type(val)}")
-
-
-def _cbor_head(major: int, n: int) -> bytes:
-    prefix = major << 5
-    if n < 24:
-        return bytes([prefix | n])
-    if n < 256:
-        return bytes([prefix | 24, n])
-    if n < 65536:
-        return bytes([prefix | 25]) + struct.pack(">H", n)
-    return bytes([prefix | 26]) + struct.pack(">I", n)
-
-
 def build_cose_es256_key(sk: ec.EllipticCurvePrivateKey) -> bytes:
     nums = sk.public_key().public_numbers()
     # COSE_Key: {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
-    return cbor_encode({1: 2, 3: -7, -1: 1, -2: nums.x.to_bytes(32, "big"), -3: nums.y.to_bytes(32, "big")})
+    return cbor2.dumps({1: 2, 3: -7, -1: 1, -2: nums.x.to_bytes(32, "big"), -3: nums.y.to_bytes(32, "big")})
 
 
 def build_webauthn_registration(rp_id: str, origin: str, challenge: str, cred_id: bytes, sk: ec.EllipticCurvePrivateKey) -> dict:
@@ -93,7 +64,7 @@ def build_webauthn_registration(rp_id: str, origin: str, challenge: str, cred_id
     aaguid = b"\x00" * 16
     cose_pk = build_cose_es256_key(sk)
     auth_data = rp_hash + bytes([flags]) + sign_count + aaguid + struct.pack(">H", len(cred_id)) + cred_id + cose_pk
-    att_obj = cbor_encode({"fmt": "none", "attStmt": {}, "authData": auth_data})
+    att_obj = cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data})
     return {
         "credential_id": b64u(cred_id),
         "client_data_json_b64": b64u(client_data),

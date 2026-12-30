@@ -21,10 +21,12 @@
         installPhase = "install -Dm755 ael $out/bin/ael";
       };
       verifyPython = pkgs.python3.withPackages (p: [
+        p.cbor2
         p.cryptography
         p.hypothesis
+        p.lxml
         p.psycopg
-        p.pytest
+        p.signxml
       ]);
       commonEnv = {
         BLOOD_CC = "${bloodCC}/bin/clang";
