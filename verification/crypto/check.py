@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from verification.common.contracts import active_contract_generation
+from verification.common.contracts import detect_contract_generation
 
 
 def b64u_nopad(data: bytes) -> str:
@@ -475,7 +475,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/crypto.json"))
     args = ap.parse_args()
 
-    contract_gen = active_contract_generation()
+    contract_gen = detect_contract_generation(args.adapter)
     vectors = build_vectors(args.stress, contract_gen)
     mutations = verify_reference_and_mutations(vectors)
     product_checked = 0

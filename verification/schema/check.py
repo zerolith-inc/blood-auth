@@ -15,7 +15,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import psycopg
 
-from verification.common.contracts import active_contract_generation, full_preset_name
+from verification.common.contracts import detect_contract_generation, full_preset_name
 from verification.common.db_harness import ephemeral_postgres18, sqlite_conn
 
 TYPE_MAP = {
@@ -43,10 +43,10 @@ B2B_ONLY_TABLES = CORE_EP_TABLES | {
     "auth_sso_replay",
 }
 
-CONTRACT_GEN = active_contract_generation()
-FULL_PRESET = full_preset_name(CONTRACT_GEN)
+CONTRACT_GEN = "0.2"
+FULL_PRESET = "full_14"
 
-REQUIRED_MIGRATED_PLUGINS = {
+BASE_MIGRATED_PLUGINS = {
     "core",
     "two-factor",
     "passkey",
@@ -55,9 +55,9 @@ REQUIRED_MIGRATED_PLUGINS = {
     "role",
     "api-key",
     "sso",
-} | ({"email-otp", "admin", "anonymous"} if CONTRACT_GEN != "0.1" else set())
+}
 
-REQUIRED_FULL_TABLES = {
+BASE_FULL_TABLES = {
     "auth_migrations",
     "auth_users",
     "auth_sessions",
@@ -75,7 +75,18 @@ REQUIRED_FULL_TABLES = {
     "auth_api_keys",
     "auth_sso_providers",
     "auth_sso_replay",
-} | ({"auth_email_otps"} if CONTRACT_GEN != "0.1" else set())
+}
+
+REQUIRED_MIGRATED_PLUGINS = BASE_MIGRATED_PLUGINS | {"email-otp", "admin", "anonymous"}
+REQUIRED_FULL_TABLES = BASE_FULL_TABLES | {"auth_email_otps"}
+
+
+def configure_generation(gen: str) -> None:
+    global CONTRACT_GEN, FULL_PRESET, REQUIRED_MIGRATED_PLUGINS, REQUIRED_FULL_TABLES
+    CONTRACT_GEN = gen
+    FULL_PRESET = full_preset_name(gen)
+    REQUIRED_MIGRATED_PLUGINS = BASE_MIGRATED_PLUGINS | ({"email-otp", "admin", "anonymous"} if gen != "0.1" else set())
+    REQUIRED_FULL_TABLES = BASE_FULL_TABLES | ({"auth_email_otps"} if gen != "0.1" else set())
 
 # Declarative (logical_type, not_null) contract for every DESIGN.md table (non-PK columns enforce NOT NULL when True)
 EXPECTED_SCHEMA_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
@@ -1081,6 +1092,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/schema.json"))
     args = ap.parse_args()
 
+    configure_generation(detect_contract_generation(args.adapter))
     run_pg = not args.quick
     mutations = verify_mutations_and_reference(run_pg)
     prod = {"sqlite": False, "postgres": False}

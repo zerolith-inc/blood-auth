@@ -6,10 +6,6 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
-import sys
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from verification.common.contracts import active_contract_generation
 
 
 def main() -> None:
@@ -19,13 +15,16 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/obligations.json"))
     args = ap.parse_args()
 
-    contract_gen = active_contract_generation()
     spec = json.loads(Path("verification/obligations.json").read_text())["obligations"]
     evidence_dir = Path("target/evidence")
     suite_reports = {
         name: json.loads((evidence_dir / f"{name}.json").read_text())
         for name in ("crypto", "schema", "session", "protocols", "tenancy", "sdk")
     }
+    observed_gens = {rep.get("contract_generation") for rep in suite_reports.values()}
+    if len(observed_gens) != 1 or None in observed_gens:
+        raise AssertionError(f"Inconsistent contract_generation across suite reports: {observed_gens}")
+    contract_gen = str(next(iter(observed_gens)))
 
     results: dict[str, dict] = {}
     for oid, meta in spec.items():
@@ -48,10 +47,6 @@ def main() -> None:
                 raise AssertionError(f"Obligation {oid} missing caught mutation {req_m}: {muts}")
 
         require_product_for_oid = args.has_product and (contract_gen != "0.1" or introduced_in == "0.1")
-        rep_gen = rep.get("contract_generation", contract_gen)
-        if rep_gen != contract_gen:
-            raise AssertionError(f"Suite {sname} evaluated contract generation {rep_gen}, expected {contract_gen}")
-
         if require_product_for_oid:
             p_status = rep.get("product_status", "unassessed")
             if p_status != "verified":

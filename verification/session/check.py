@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hypothesis import given, settings, strategies as st
 import psycopg
 
-from verification.common.contracts import active_contract_generation
+from verification.common.contracts import detect_contract_generation
 from verification.common.db_harness import audit_db_no_plaintext_secrets, ephemeral_postgres18, sqlite_conn
 from verification.common.server_harness import (
     extract_cookies,
@@ -478,7 +478,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/session.json"))
     args = ap.parse_args()
 
-    contract_gen = active_contract_generation()
+    contract_gen = detect_contract_generation(args.adapter)
     prop_runs, mutations = run_hypothesis_and_mutations(args.stress)
     engines = {"sqlite": False, "postgres": False}
     if args.adapter:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release-generation contract resolver and normative v0.1 / v0.2 schema & SDK expectations."""
+"""Public `AuthManifest.schema_version` contract resolver and normative v0.1 / v0.2 expectations."""
 from __future__ import annotations
 
 import json
@@ -7,61 +7,21 @@ from pathlib import Path
 import subprocess
 
 
-def is_product_path(path: str) -> bool:
-    if path.startswith((".ael/", "formal/", "verification/", "tools/", "nix/", ".github/")):
-        return False
-    return (
-        path.startswith(("pkg/", "ts/"))
-        or Path(path).name in {"workspace.blood", "package.blood", "package.lock", "package.json", "pnpm-lock.yaml"}
-        or path.endswith((".blood", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"))
-    )
-
-
-def _try_git(*args: str) -> str | None:
-    proc = subprocess.run(["git", *args], capture_output=True, text=True)
-    return proc.stdout.strip() if proc.returncode == 0 else None
-
-
-def _auto_base() -> str | None:
-    if _try_git("rev-parse", "--verify", "HEAD") is None:
-        return None
-    if _try_git("rev-parse", "--verify", "origin/main") is not None:
-        return _try_git("merge-base", "HEAD", "origin/main")
-    if _try_git("rev-parse", "--verify", "main") is not None:
-        return _try_git("merge-base", "HEAD", "main")
-    return _try_git("rev-parse", "--verify", "HEAD~1")
-
-
-def product_paths_touched() -> list[str]:
-    changed: set[str] = set()
-    base = _auto_base()
-    if base:
-        diff_base = _try_git("diff", "--name-only", "--no-renames", base) or ""
-        changed.update(line for line in diff_base.splitlines() if line)
-    diff_head = _try_git("diff", "--name-only", "--no-renames", "HEAD") or ""
-    changed.update(line for line in diff_head.splitlines() if line)
-    untracked = _try_git("ls-files", "--others", "--exclude-standard") or ""
-    changed.update(line for line in untracked.splitlines() if line)
-    return sorted(p for p in changed if is_product_path(p))
-
-
-def read_sdk_package_version() -> str:
-    pkg_json = Path("ts/client/package.json")
-    if not pkg_json.is_file():
-        return "0.2.0"
-    return str(json.loads(pkg_json.read_text()).get("version", ""))
-
-
-def active_contract_generation() -> str:
-    """Return '0.1' strictly for unmodified v0.1.0 product trees during spec PRs; otherwise '0.2'."""
-    if not product_paths_touched() and read_sdk_package_version() == "0.1.0":
+def detect_contract_generation(adapter: Path | None) -> str:
+    """Resolve contract generation strictly from the compiled binary's public AuthManifest schema_version."""
+    if adapter is None:
+        return "0.2"
+    raw = subprocess.check_output([str(adapter), "manifest", "--preset", "core_ep"], text=True, timeout=30)
+    sv = json.loads(raw).get("schema_version")
+    if sv == 1:
         return "0.1"
-    return "0.2"
+    if sv == 2:
+        return "0.2"
+    raise ValueError(f"Unsupported AuthManifest schema_version: {sv}")
 
 
-def full_preset_name(gen: str | None = None) -> str:
-    g = gen or active_contract_generation()
-    return "full_10" if g == "0.1" else "full_14"
+def full_preset_name(gen: str) -> str:
+    return "full_10" if gen == "0.1" else "full_14"
 
 
 PLUGIN_TO_NAMESPACE_V01: dict[str, str] = {
@@ -224,8 +184,7 @@ REQUIRED_ENDPOINTS_V02: dict[str, dict[tuple[str, str], tuple[dict[str, str], di
 }
 
 
-def sdk_contract(gen: str | None = None) -> tuple[dict[str, str], dict[str, dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]]]]:
-    g = gen or active_contract_generation()
-    if g == "0.1":
+def sdk_contract(gen: str) -> tuple[dict[str, str], dict[str, dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]]]]:
+    if gen == "0.1":
         return PLUGIN_TO_NAMESPACE_V01, REQUIRED_ENDPOINTS_V01
     return PLUGIN_TO_NAMESPACE_V02, REQUIRED_ENDPOINTS_V02

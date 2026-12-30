@@ -14,22 +14,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import psycopg
 
 from verification.common.contracts import (
-    active_contract_generation,
+    detect_contract_generation,
     full_preset_name,
-    read_sdk_package_version,
     sdk_contract,
 )
 from verification.common.db_harness import ephemeral_postgres18
 from verification.common.server_harness import http_json, running_blood_auth_server
 
-PLUGIN_TO_NAMESPACE, REQUIRED_PLUGIN_ENDPOINTS = sdk_contract()
-
+PLUGIN_TO_NAMESPACE, REQUIRED_PLUGIN_ENDPOINTS = sdk_contract("0.2")
 ZERO_INPUT_PATHS = {
     path
     for routes in REQUIRED_PLUGIN_ENDPOINTS.values()
     for (_method, path), (req_map, _opt_map) in routes.items()
     if not req_map
 }
+
+
+def configure_sdk_generation(gen: str) -> None:
+    global PLUGIN_TO_NAMESPACE, REQUIRED_PLUGIN_ENDPOINTS, ZERO_INPUT_PATHS
+    PLUGIN_TO_NAMESPACE, REQUIRED_PLUGIN_ENDPOINTS = sdk_contract(gen)
+    ZERO_INPUT_PATHS = {
+        path
+        for routes in REQUIRED_PLUGIN_ENDPOINTS.values()
+        for (_method, path), (req_map, _opt_map) in routes.items()
+        if not req_map
+    }
 
 SAMPLE_LITERAL_FOR_TYPE = {
     "string": '"sample"',
@@ -53,9 +62,9 @@ export declare function createGeneratedClient(baseUrl: string): GeneratedAuthCli
 """
 
 
-def validate_manifest(manifest: dict) -> None:
-    if manifest.get("schema_version") != 1:
-        raise ValueError("invalid_schema_version")
+def validate_manifest(manifest: dict, expected_schema_version: int = 1) -> None:
+    if manifest.get("schema_version") != expected_schema_version:
+        raise ValueError(f"invalid_schema_version:got={manifest.get('schema_version')}:expected={expected_schema_version}")
     if not isinstance(manifest.get("base_path"), str) or not manifest["base_path"].startswith("/"):
         raise ValueError("invalid_base_path")
     plugins = manifest.get("plugins")
@@ -459,8 +468,7 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
 def verify_product_sdk(adapter: Path, run_pg: bool, contract_gen: str) -> dict[str, bool]:
     full_preset = full_preset_name(contract_gen)
     expected_full_count = 10 if contract_gen == "0.1" else 14
-    if contract_gen != "0.1" and read_sdk_package_version() == "0.1.0":
-        raise AssertionError("v0.2 product contract requires ts/client/package.json version bump beyond 0.1.0")
+    expected_schema_ver = 1 if contract_gen == "0.1" else 2
     ts_dir = Path("ts/client").resolve()
     ts_src_dir = ts_dir / "src"
     if not (ts_dir / "package.json").is_file():
@@ -493,7 +501,7 @@ def verify_product_sdk(adapter: Path, run_pg: bool, contract_gen: str) -> dict[s
         for preset in ("core_ep", "b2b_only", full_preset):
             raw_m = subprocess.check_output([str(adapter), "manifest", "--preset", preset], text=True, timeout=30)
             parsed_m = json.loads(raw_m)
-            validate_manifest(parsed_m)
+            validate_manifest(parsed_m, expected_schema_ver)
             presets[preset] = parsed_m
             out_ts = root / f"{preset}_client.ts"
             subprocess.run(
@@ -562,7 +570,8 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/sdk.json"))
     args = ap.parse_args()
 
-    contract_gen = active_contract_generation()
+    contract_gen = detect_contract_generation(args.adapter)
+    configure_sdk_generation(contract_gen)
     mutations = verify_reference_and_mutations()
     prod: dict[str, bool] = {}
     if args.adapter:

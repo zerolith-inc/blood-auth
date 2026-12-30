@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import time
 
-from verification.common.contracts import full_preset_name
+from verification.common.contracts import detect_contract_generation, full_preset_name
 from verification.common.db_harness import free_tcp_port
 
 
@@ -100,7 +100,7 @@ def running_blood_auth_server(
     preset: str | None = None,
     extra_config: dict | None = None,
 ) -> Iterator[dict]:
-    effective_preset = preset or full_preset_name()
+    effective_preset = preset or full_preset_name(detect_contract_generation(adapter))
     port = free_tcp_port()
     base_url = f"http://127.0.0.1:{port}"
     with tempfile.TemporaryDirectory(prefix="blood-auth-srv-") as tmp:

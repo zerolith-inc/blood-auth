@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
 import psycopg
 
-from verification.common.contracts import active_contract_generation
+from verification.common.contracts import detect_contract_generation
 from verification.common.db_harness import audit_db_no_plaintext_secrets, ephemeral_postgres18, free_tcp_port
 from verification.common.server_harness import http_json, running_blood_auth_server
 from verification.protocols.v02_ceremonies import verify_live_v02_protocols, verify_v02_protocol_mutations
@@ -590,7 +590,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/protocols.json"))
     args = ap.parse_args()
 
-    contract_gen = active_contract_generation()
+    contract_gen = detect_contract_generation(args.adapter)
     mutations = {**verify_reference_and_mutations(), **verify_v02_protocol_mutations()}
     engines = {"sqlite": False, "postgres": False}
     if args.adapter:

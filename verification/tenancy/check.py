@@ -21,7 +21,7 @@ from lxml import etree
 from signxml import XMLSigner, XMLVerifier, methods
 from signxml.exceptions import InvalidInput, InvalidSignature
 
-from verification.common.contracts import active_contract_generation
+from verification.common.contracts import detect_contract_generation
 from verification.common.db_harness import audit_db_no_plaintext_secrets, ephemeral_postgres18
 from verification.common.server_harness import http_json, running_blood_auth_server
 from verification.tenancy.v02_org_admin import verify_live_v02_tenancy, verify_v02_tenancy_mutations
@@ -620,7 +620,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/tenancy.json"))
     args = ap.parse_args()
 
-    contract_gen = active_contract_generation()
+    contract_gen = detect_contract_generation(args.adapter)
     mutations = {**verify_reference_and_mutations(), **verify_v02_tenancy_mutations()}
     engines = {"sqlite": False, "postgres": False}
     if args.adapter:
