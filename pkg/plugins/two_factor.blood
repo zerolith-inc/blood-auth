@@ -171,13 +171,8 @@ priv fn eval_two_factor_enable(
     let staged_opt: Option<PendingTwoFactorSetup> = try std.json.decode<PendingTwoFactorSetup>(raw_payload)
     let .Some(staged) = staged_opt else { fail auth.Error.BadRequest }
 
-    let prev_tf_opt: Option<Option<TwoFactorRow>> = try sql"SELECT secret_enc, last_totp_step, enabled_at_ms FROM auth_two_factors WHERE user_id = $uid".query_opt<TwoFactorRow>()
-    let prev_step: i64 = match prev_tf_opt {
-        .Some(.Some(prev_tf)) => prev_tf.last_totp_step,
-        _ => 0,
-    }
     let secret_b32 = decrypt_user_totp_secret(config, uid, staged.secret_enc)?
-    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, prev_step) else {
+    let .Some(step) = verify_totp_step(secret_b32, input.code, ts / 1000, 0) else {
         fail auth.Error.Unauthorized
     }
 

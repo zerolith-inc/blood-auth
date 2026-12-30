@@ -247,7 +247,8 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         let mfa_owner = create_user_record("mfa@owner.test", "Owner", true)?
         let (plain_mfa_tok, _mrec, _mview) = auth.create_session(snap, mfa_owner, .None, Map.new())?
         let (stepup_mfa_tok, _smrec, _smview) = auth.create_session(snap, mfa_owner, .Some(auth.now_ms()), Map.new())?
-        let _ = sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES(${mfa_owner.id}, 'enc_orig', 1, 1000)".exec()?
+        let cur_step = (auth.now_ms() / 1000) / 30
+        let _ = sql"INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES(${mfa_owner.id}, 'enc_orig', $cur_step, 1000)".exec()?
         let _ = sql"INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES('rc_orig', ${mfa_owner.id}, 'hash_orig', $none_i64)".exec()?
         let _ = sql"UPDATE auth_users SET two_factor_enabled = ${true} WHERE id = ${mfa_owner.id}".exec()?
         let resetup_resp = http.call(.Post, "/api/auth/two-factor/setup", "Authorization: Bearer $plain_mfa_tok\r\n", "{}")
@@ -255,10 +256,16 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         assert response_body_str(resetup_resp)?.contains("forbidden")
         let reenable_resp = http.call(.Post, "/api/auth/two-factor/enable", "Authorization: Bearer $plain_mfa_tok\r\nContent-Type: application/json\r\n", "{\"code\":\"123456\"}")
         assert reenable_resp.status == 403u16
-        // Authorized StepUp re-setup stages without overwriting active recovery codes when abandoned
-        assert http.call(.Post, "/api/auth/two-factor/setup", "Authorization: Bearer $stepup_mfa_tok\r\n", "{}").status == 200u16
+        // Authorized StepUp re-setup stages without overwriting active recovery codes when abandoned,
+        // AND can be enabled immediately within the same 30s step as the previous TOTP login (`cur_step`)
+        let ok_resetup = http.call(.Post, "/api/auth/two-factor/setup", "Authorization: Bearer $stepup_mfa_tok\r\n", "{}")
+        assert ok_resetup.status == 200u16
         let kept_rc: Option<SsoLinkedAccountRow> = sql"SELECT id FROM auth_recovery_codes WHERE id = 'rc_orig'".query_opt<SsoLinkedAccountRow>()?
         assert kept_rc.is_some()
+        let resetup_out = std.json.decode<TwoFactorSetupOutput>(response_body_str(ok_resetup)?)?
+        let new_raw_sec = std.enc.base32_decode_vec(std.bytes.of_str(resetup_out.secret).view_of(), .StandardNoPad)?
+        let new_same_step_code = totp_code_for_step(new_raw_sec.view_of(), (auth.now_ms() / 1000) / 30)
+        assert http.call(.Post, "/api/auth/two-factor/enable", "Authorization: Bearer $stepup_mfa_tok\r\nContent-Type: application/json\r\n", "{\"code\":\"$new_same_step_code\"}").status == 200u16
 
         // 4. Org `admin` cannot grant `owner`, grant an owner-defined `organization:delete` custom role (assign/invite/sso),
         //    assign undefined role names, or remove an `owner`; sole `owner` CAN leave a team while keeping org ownership
@@ -274,6 +281,19 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         let _ = sql"INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES('team_1', 'org_rogue', 'Core', 'core', 1000)".exec()?
         assert http.call(.Post, "/api/auth/team/add-member", owner_hdr, "{\"org_id\":\"org_rogue\",\"team_id\":\"team_1\",\"user_id\":\"${foreign_user.id}\"}").status == 200u16
         assert http.call(.Post, "/api/auth/team/remove-member", owner_hdr, "{\"org_id\":\"org_rogue\",\"team_id\":\"team_1\",\"user_id\":\"${foreign_user.id}\"}").status == 200u16
+
+        // Cross-tenant team/remove-member cannot clear another organization's member's active_team_id
+        let other_u = create_user_record("member@other.test", "Other", true)?
+        let _ = sql"INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES('org_other', 'Other', 'other', 1000)".exec()?
+        let _ = sql"INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES('mem_other', 'org_other', ${other_u.id}, '[\"member\"]', 1000)".exec()?
+        let _ = sql"INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES('team_other', 'org_other', 'OtherT', 'other-t', 1000)".exec()?
+        let _ = sql"INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES('tmm_other', 'team_other', 'org_other', ${other_u.id}, 1000)".exec()?
+        let (other_tok, _otrec, _otview) = auth.create_session(snap, other_u, .None, Map.new())?
+        let other_hdr = "Authorization: Bearer $other_tok\r\nContent-Type: application/json\r\n"
+        assert http.call(.Post, "/api/auth/team/set-active", other_hdr, "{\"team_id\":\"team_other\"}").status == 200u16
+        assert http.call(.Post, "/api/auth/team/remove-member", admin_hdr, "{\"org_id\":\"org_rogue\",\"team_id\":\"team_other\",\"user_id\":\"${other_u.id}\"}").status == 403u16
+        let other_ses_body = response_body_str(http.call(.Get, "/api/auth/session?fresh=1", "Authorization: Bearer $other_tok\r\n"))?
+        assert other_ses_body.contains("\"active_team_id\":\"team_other\"")
 
         // Owner defines custom role `org_deleter` with `organization:delete`; admin cannot assign, invite, or SSO-register with it
         assert http.call(.Post, "/api/auth/role/create", owner_hdr, "{\"org_id\":\"org_rogue\",\"name\":\"org_deleter\",\"permissions\":[\"organization:delete\"]}").status == 201u16

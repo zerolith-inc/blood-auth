@@ -744,17 +744,21 @@ priv fn eval_team_list(
     http.Response.json(200, TeamListOutput { teams })
 }
 
+priv fn require_team_in_org(team_id: str, org_id: str) needs { sql.Db } fails { auth.Error } {
+    let tm_opt: Option<Option<TeamOrgRow>> = try sql"SELECT org_id FROM auth_teams WHERE id = $team_id".query_opt<TeamOrgRow>()
+    let .Some(.Some(tm_row)) = tm_opt else { fail auth.Error.NotFound }
+    if tm_row.org_id != org_id {
+        fail auth.Error.Forbidden
+    }
+}
+
 priv fn eval_team_add_member(
     req: http.Request,
 ) -> http.Response needs { auth.SignedIn, OrgService, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let proof = auth.SignedIn.current()
     let input = decode_body<TeamMemberInput>(req)?
     OrgService.require_admin(proof.user().id, input.org_id)?
-    let tm_opt: Option<Option<TeamOrgRow>> = try sql"SELECT org_id FROM auth_teams WHERE id = ${input.team_id}".query_opt<TeamOrgRow>()
-    let .Some(.Some(tm_row)) = tm_opt else { fail auth.Error.NotFound }
-    if tm_row.org_id != input.org_id {
-        fail auth.Error.Forbidden
-    }
+    require_team_in_org(input.team_id, input.org_id)?
     if OrgService.member_roles(input.org_id, input.user_id)?.is_none() {
         fail auth.Error.Forbidden
     }
@@ -776,6 +780,7 @@ priv fn eval_team_remove_member(
     let input = decode_body<TeamMemberInput>(req)?
     let actor_uid = proof.user().id
     OrgService.require_admin(actor_uid, input.org_id)?
+    require_team_in_org(input.team_id, input.org_id)?
     let ts = auth.now_ms()
     if (try sql"DELETE FROM auth_team_members WHERE team_id = ${input.team_id} AND org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
         fail auth.Error.Internal
