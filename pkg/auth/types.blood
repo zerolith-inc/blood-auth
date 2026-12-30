@@ -152,7 +152,7 @@ pub struct OAuthProviderConfig {
 pub struct Config {
     pub base_url: str = "https://app.example.test",
     pub trusted_origins: Vec<str> = [],
-    pub master_secret_hex: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    pub master_secret_hex: str = "",
     pub key_epoch: u32 = 1,
     pub session_ttl_ms: i64 = 3_600_000,
     pub session_cookie_cache_ttl_ms: i64 = 300_000,

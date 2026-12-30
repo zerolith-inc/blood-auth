@@ -63,17 +63,31 @@ pub fn random_token(prefix: str) -> str needs { std.sys.Random } fails { Error }
 }
 
 pub fn master_secret_bytes(config: Config) -> [u8; 32] fails { Error } {
-    let out: [u8; 32] = [0u8; 32]
     if config.master_secret_hex.len() != 64 {
-        return std.crypto.sha256(std.bytes.of_str(config.master_secret_hex).view_of())
+        fail Error.Internal
     }
+    let out: [u8; 32] = [0u8; 32]
     let .Ok(decoded) = (try std.enc.hex_decode(config.master_secret_hex, mut out)) else {
         fail Error.Internal
     }
     if decoded != 32 {
         fail Error.Internal
     }
+    let any_nonzero = false
+    for i in 0..32 {
+        if out[i] != 0u8 {
+            any_nonzero = true
+        }
+    }
+    if !any_nonzero {
+        fail Error.Internal
+    }
     out
+}
+
+/// Validates required cryptographic configuration (`master_secret_hex` must be 64 non-zero hex chars).
+pub fn validate_config(config: Config) fails { Error } {
+    let _ = master_secret_bytes(config)?
 }
 
 pub fn derive_field_key(master_secret: [u8; 32], epoch: u32) -> [u8; 32] needs { crypto.Crypto } fails { Error } {

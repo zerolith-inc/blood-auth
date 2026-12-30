@@ -2,7 +2,7 @@
 /// attestation & COSE key decoding, single-use hashed challenges, ceremony/origin/rpIdHash/UP
 /// checks, cryptographic signature verification (`ES256`, `EdDSA`, `RS256`), monotonic `sign_count`
 /// clone rejection, and `SignedIn` / `StepUp` guards.
-namespace plugins
+namespace auth.plugins
 
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct PasskeyView {

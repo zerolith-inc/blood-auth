@@ -1,7 +1,7 @@
 /// Official `api-key` wrapping `Catalog` plugin (`create`, `list`, `revoke`, `verify`) and
 /// `LiveApiKeyHook` layer enforcing constant-time SHA-256 secret verification and `pkg/ratelimit`
 /// token-bucket limits.
-namespace plugins
+namespace auth.plugins
 
 @derive(std.Json, Eq, Show)
 pub struct ApiKeyView {

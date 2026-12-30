@@ -182,6 +182,7 @@ pub fn create_session(
     ua: Option<str> = .None,
 ) -> (str, SessionRecord, SessionView) needs { Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
     let config = Settings.get()
+    validate_config(config)?
     let ts = now_ms()
     let exp = ts + config.session_ttl_ms
     let sid = random_id("ses")?
@@ -380,6 +381,7 @@ pub fn authenticate_request(
     allow_cookie_cache: bool,
 ) -> Actor needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
     let config = Settings.get()
+    validate_config(config)?
     let ts = now_ms()
 
     if req.header("X-API-Key") is .Some(raw_ak) {
@@ -483,6 +485,7 @@ pub fn require_step_up_db(
 ) -> StepUpProof needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
     let signed_in = require_signed_in_db(snap, req)?
     let config = Settings.get()
+    validate_config(config)?
     let ts = now_ms()
     let ses = signed_in.session()
     let .Some(mfa_ts) = ses.mfa_verified_at_ms else {
@@ -562,7 +565,7 @@ pub layer Core: Catalog needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std
 }
 
 /// Mounts any composed `auth.Catalog` bundle as an `http.App` (`DESIGN.md` §2.1).
-pub layer CatalogApp: http.App needs { Catalog } {
+pub layer CatalogApp: http.App needs { Catalog, Settings } {
     let snap: CatalogSnapshot = catalog_snapshot()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -570,6 +573,9 @@ pub layer CatalogApp: http.App needs { Catalog } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if (try validate_config(Settings.get())).is_err() {
+            return error_response(.Internal)
+        }
         if http.unmatched_response(req) is .Some(answer) {
             if answer.header("Allow") is .Some(allow) {
                 return error_json_status(405, "method_not_allowed", "method_not_allowed").with_header("Allow", allow)

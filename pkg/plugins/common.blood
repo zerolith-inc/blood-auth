@@ -1,7 +1,7 @@
 /// Shared JSON envelopes, declarative `PluginEndpoint` / FK helpers, HTTP request/query/form
 /// helpers, user persistence helpers, 2FA challenge handoff, and cookie-cache refresh helpers for
-/// `pkg/plugins` (`namespace plugins`, pure Blood with zero FFI).
-namespace plugins
+/// `pkg/plugins` (`namespace auth.plugins`, pure Blood with zero FFI).
+namespace auth.plugins
 
 @derive(std.Json, Eq, Show)
 pub struct SessionEnvelope {

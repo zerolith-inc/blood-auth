@@ -1,0 +1,186 @@
+/// Minimal runnable `blood-auth` server example (`examples/quickstart`) composing `auth.Core`,
+/// `email-password`, `two-factor`, `passkey`, and a capability-guarded `/api/me` endpoint.
+namespace quickstart
+
+@derive(std.Json)
+priv struct ProfileResponse {
+    pub id: str,
+    pub email: str,
+    pub name: str,
+}
+
+pub layer LogMailer: auth.Mailer needs { std.sys.Stdio } {
+    fn send(kind: str, to: str, token: str) fails { auth.Error } {
+        std.sys.Stdio.eprintln("[mailer:$kind] to=$to token=$token")
+    }
+}
+
+pub layer OpenSslAsymmetric: auth.AsymmetricVerifier needs { auth.openssl.Asymmetric } {
+    fn verify_es256(pub_key: [u8], msg: [u8], sig: [u8]) -> bool {
+        auth.openssl.Asymmetric.verify_es256(pub_key, msg, sig)
+    }
+    fn verify_rs256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool {
+        auth.openssl.Asymmetric.verify_rs256(n, e, msg, sig)
+    }
+    fn verify_ps256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool {
+        auth.openssl.Asymmetric.verify_ps256(n, e, msg, sig)
+    }
+}
+
+priv fn handle_me() -> http.Response needs { auth.SignedIn } {
+    let proof = auth.SignedIn.current()
+    let user = proof.user()
+    http.Response.json(200, ProfileResponse {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+    })
+}
+
+/// Application route layer wrapping `auth.Catalog` with a `SignedIn`-guarded `/api/me` route.
+pub layer AppRoutes: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+} {
+    fn plugin_ids() -> Vec<str> { auth.Catalog.plugin_ids() }
+    fn schemas() -> Vec<auth.PluginSchema> { auth.Catalog.schemas() }
+    fn endpoints() -> Vec<auth.PluginEndpoint> { auth.Catalog.endpoints() }
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        b.add(.Get, "/api/me", auth.route_key(.Get, "/api/me"))?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.route_key(.Get, "/api/me") {
+            let signed_in = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(signed_in) } { handle_me() }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}
+
+pub bundle AuthBundle = {
+    auth.NoApiKeyHook,
+    auth.Core,
+    auth.plugins.EmailPasswordPlugin,
+    auth.plugins.TwoFactorPlugin,
+    auth.plugins.PasskeyPlugin,
+    AppRoutes,
+}
+
+priv fn run_server() needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+} fails { auth.Error } {
+    let secret = std.os.env("BLOOD_AUTH_SECRET") ?? ""
+    let db_path = std.os.env("BLOOD_AUTH_SQLITE_PATH") ?? "quickstart.sqlite"
+    let config = auth.Config {
+        base_url: "http://localhost:3000",
+        trusted_origins: ["http://localhost:3000"],
+        master_secret_hex: secret,
+        rp_id: "localhost",
+        rp_origin: "http://localhost:3000",
+        allow_insecure_http: true,
+    }
+    auth.validate_config(config)?
+
+    let ok_opt: Option<()> = try {
+        provide {
+            LogMailer,
+            auth.StaticConfig(config),
+            sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
+            AuthBundle,
+            auth.CatalogApp,
+        } {
+            let _ = auth.run_migrations(auth.Catalog.schemas(), .Sqlite, auth.now_ms())?
+            http.serve(3000)?
+        }
+    }
+    if ok_opt.is_none() {
+        fail auth.Error.Internal
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        auth.openssl.Sys,
+        auth.openssl.Live,
+        OpenSslAsymmetric,
+        auth.Argon2idHasher,
+    } {
+        match try run_server() {
+            .Ok(_) => 0u8,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("quickstart error: ${auth.error_code(err)}")
+                1u8
+            },
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct SignUpTestOut {
+    pub token: str,
+}
+
+priv fn body_text(resp: http.Response) -> str fails { std.Malformed } {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.text.from_utf8(b)?,
+        _ => "",
+    }
+}
+
+test "quickstart bundle signs up a user and serves SignedIn-protected /api/me" {
+    let cfg = auth.Config {
+        master_secret_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        trusted_origins: ["https://app.example.test"],
+    }
+    provide {
+        std.sys.Host,
+        auth.openssl.Sys,
+        auth.openssl.Live,
+        OpenSslAsymmetric,
+        auth.Argon2idHasher,
+        LogMailer,
+        auth.StaticConfig(cfg),
+        sql.sqlite.Memory,
+        AuthBundle,
+        auth.CatalogApp,
+    } {
+        let _ = auth.run_migrations(auth.Catalog.schemas(), .Sqlite, 1000)?
+        assert http.call(.Get, "/api/me").status == 401u16
+
+        let signup = http.call(
+            .Post,
+            "/api/auth/email-password/sign-up",
+            "Content-Type: application/json\r\nOrigin: https://app.example.test\r\n",
+            "{\"email\":\"ada@example.test\",\"password\":\"CorrectHorseBatteryStaple1!\",\"name\":\"Ada\"}",
+        )
+        assert signup.status == 201u16
+        let signup_body = body_text(signup)?
+        let out = std.json.decode<SignUpTestOut>(signup_body)?
+
+        let me = http.call(.Get, "/api/me", "Authorization: Bearer ${out.token}\r\n")
+        assert me.status == 200u16
+        let me_body = body_text(me)?
+        assert me_body.contains("\"email\":\"ada@example.test\"")
+    }
+}

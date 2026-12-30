@@ -4,7 +4,7 @@
 /// verification, W3C Exclusive-C14N RSA-SHA256 XML-DSig verification, XSW structural invariants,
 /// ISO 8601 UTC `xs:dateTime` window bounds, `auth_sso_replay` atomic single-use AssertionID
 /// consumption, and `GET`/`POST` OIDC callback handling with RFC 6749 form-urlencoded token exchange.
-namespace plugins
+namespace auth.plugins
 
 @derive(std.Json, Eq, Show)
 pub struct SsoProviderView {
