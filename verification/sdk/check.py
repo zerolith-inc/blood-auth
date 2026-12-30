@@ -535,6 +535,9 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
     ts_src_dir = ts_dir / "src"
     if not (ts_dir / "package.json").is_file():
         raise AssertionError("Missing ts/client/package.json")
+    pkg_name = json.loads((ts_dir / "package.json").read_text()).get("name", "")
+    if not isinstance(pkg_name, str) or not pkg_name.strip():
+        raise AssertionError("ts/client/package.json must declare a non-empty package name")
     for required_src in ("index.ts", "solid.ts", "react.ts"):
         if not (ts_src_dir / required_src).is_file():
             raise AssertionError(f"Missing ts/client/src/{required_src}")
@@ -568,8 +571,11 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
                 check=True,
                 timeout=30,
             )
-            generated_code[preset] = out_ts.read_text().replace(
-                '"@zerolith/blood-auth-client"',
+            raw_client_ts = out_ts.read_text()
+            if f'"{pkg_name}"' not in raw_client_ts:
+                raise AssertionError(f"Generated client import specifier does not match {pkg_name}")
+            generated_code[preset] = raw_client_ts.replace(
+                f'"{pkg_name}"',
                 f'"{ts_src_dir / "index.ts"}"',
             )
 
