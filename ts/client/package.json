@@ -1,7 +1,25 @@
 {
-  "name": "@zerolith/blood-auth-client",
+  "name": "blood-auth",
   "version": "0.1.0",
   "description": "Manifest-driven TypeScript client and reactive SolidJS/React session stores for blood-auth",
+  "keywords": [
+    "auth",
+    "authentication",
+    "authorization",
+    "blood",
+    "oauth2",
+    "oidc",
+    "passkey",
+    "rbac",
+    "react",
+    "saml",
+    "solidjs",
+    "webauthn"
+  ],
+  "homepage": "https://github.com/zerolith-inc/blood-auth#readme",
+  "bugs": {
+    "url": "https://github.com/zerolith-inc/blood-auth/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -11,7 +29,8 @@
   "files": [
     "dist",
     "src",
-    "LICENSE"
+    "LICENSE",
+    "README.md"
   ],
   "type": "module",
   "exports": {
