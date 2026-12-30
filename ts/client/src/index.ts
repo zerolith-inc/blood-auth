@@ -166,8 +166,12 @@ export class AuthTransport {
     if (!response.ok) {
       const record =
         typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-      const code = typeof record.error === "string" ? record.error : `http_${response.status}`;
-      const message = typeof record.message === "string" ? record.message : code;
+      const detail =
+        typeof record.error === "object" && record.error !== null
+          ? (record.error as Record<string, unknown>)
+          : null;
+      const code = typeof detail?.code === "string" ? detail.code : `http_${response.status}`;
+      const message = typeof detail?.message === "string" ? detail.message : code;
       throw new AuthHttpError(response.status, code, message);
     }
     return parsed as TResponse;

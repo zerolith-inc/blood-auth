@@ -1,6 +1,7 @@
-/// Official `passkey` (WebAuthn) plugin using `pkg/cbor` (`cbor.Doc`) for attestation & COSE key
-/// decoding, single-use hashed challenges, ceremony/origin/rpIdHash/UP checks, cryptographic
-/// signature verification (`ES256`, `EdDSA`, `RS256`), and monotonic `sign_count` clone rejection.
+/// Official `passkey` (WebAuthn) wrapping `Catalog` plugin using `pkg/cbor` (`cbor.Doc`) for
+/// attestation & COSE key decoding, single-use hashed challenges, ceremony/origin/rpIdHash/UP
+/// checks, cryptographic signature verification (`ES256`, `EdDSA`, `RS256`), monotonic `sign_count`
+/// clone rejection, and `SignedIn` / `StepUp` guards.
 namespace plugins
 
 @derive(std.Json, sql.Row, Eq, Show)
@@ -175,10 +176,10 @@ priv fn verify_cose_signature(
     false
 }
 
-pub fn handle_passkey_register_options(
+priv fn eval_passkey_register_options(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let _input = decode_body<RegOptionsInput>(req)?
     let config = auth.Settings.get()
     let uid = proof.user().id
@@ -186,10 +187,10 @@ pub fn handle_passkey_register_options(
     http.Response.json(200, CeremonyOptionsOutput { challenge, rp_id: config.rp_id })
 }
 
-pub fn handle_passkey_register_verify(
+priv fn eval_passkey_register_verify(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<RegVerifyInput>(req)?
     let config = auth.Settings.get()
     let uid = proof.user().id
@@ -270,15 +271,14 @@ pub fn handle_passkey_register_verify(
     })
 }
 
-pub fn handle_passkey_authenticate_options(
-    _req: http.Request,
-) -> http.Response needs { auth.Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+pub fn handle_passkey_authenticate_options() -> http.Response needs { auth.Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let config = auth.Settings.get()
     let challenge = auth.issue_verification("webauthn_get", "passkey_auth_challenge", .None, .None, 300_000)?
     http.Response.json(200, CeremonyOptionsOutput { challenge, rp_id: config.rp_id })
 }
 
 pub fn handle_passkey_authenticate_verify(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
 ) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<AuthVerifyInput>(req)?
@@ -338,27 +338,138 @@ pub fn handle_passkey_authenticate_verify(
         fail auth.Error.Unauthorized
     }
     let mfa_ts: Option<i64> = if uv { .Some(ts) } else { .None }
-    issue_session_response(200, user, mfa_ts, .None)?
+    issue_session_response(snap, 200, user, mfa_ts, .None)?
 }
 
-pub fn handle_passkey_list(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+priv fn eval_passkey_list() -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let uid = proof.user().id
     let rows_opt: Option<Vec<PasskeyView>> = try sql"SELECT id, name, credential_id, sign_count, created_at_ms FROM auth_passkeys WHERE user_id = $uid ORDER BY created_at_ms ASC".query_as<PasskeyView>()
     let .Some(rows) = rows_opt else { fail auth.Error.Internal }
     http.Response.json(200, PasskeyListOutput { passkeys: rows })
 }
 
-pub fn handle_passkey_delete(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let step_up = auth.require_step_up_db(req)?
+priv fn eval_passkey_delete(req: http.Request) -> http.Response needs { auth.StepUp, sql.Db } fails { auth.Error } {
+    let step_up = auth.StepUp.current()
     let input = decode_body<PasskeyDeleteInput>(req)?
     let uid = step_up.user().id
     if (try sql"DELETE FROM auth_passkeys WHERE id = ${input.id} AND user_id = $uid".exec()).is_err() {
         fail auth.Error.Internal
     }
     http.Response.json(200, OkEnvelope { ok: true })
+}
+
+pub fn passkey_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "passkey",
+        depends_on: ["core"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_passkeys",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_passkeys",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "user_id", col_type: .Id, references: fk("auth_users", "id") },
+                            auth.ColumnDef { name: "name", col_type: .Text },
+                            auth.ColumnDef { name: "credential_id", col_type: .Text, unique: true },
+                            auth.ColumnDef { name: "public_key_cose", col_type: .Bytes },
+                            auth.ColumnDef { name: "alg", col_type: .Int64 },
+                            auth.ColumnDef { name: "sign_count", col_type: .Int64 },
+                            auth.ColumnDef { name: "backed_up", col_type: .Bool },
+                            auth.ColumnDef { name: "transports", col_type: .Text },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                            auth.ColumnDef { name: "last_used_at_ms", col_type: .Int64, nullable: true },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn passkey_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("passkey", "registerOptions", .Post, "/passkey/register/options", [auth.opt_field("name", "string")], [auth.req_field("challenge", "string"), auth.req_field("rp_id", "string")]),
+        ep("passkey", "registerVerify", .Post, "/passkey/register/verify", [auth.req_field("credential_id", "string"), auth.req_field("client_data_json_b64", "string"), auth.req_field("attestation_object_b64", "string"), auth.opt_field("name", "string"), auth.opt_field("transports", "string[]")], [auth.req_field("passkey", "Passkey")]),
+        ep("passkey", "authenticateOptions", .Post, "/passkey/authenticate/options", [], [auth.req_field("challenge", "string"), auth.req_field("rp_id", "string")]),
+        ep("passkey", "authenticateVerify", .Post, "/passkey/authenticate/verify", [auth.req_field("credential_id", "string"), auth.req_field("client_data_json_b64", "string"), auth.req_field("authenticator_data_b64", "string"), auth.req_field("signature_b64", "string")], session_resp_fields()),
+        ep("passkey", "list", .Get, "/passkey/list", [], [auth.req_field("passkeys", "Passkey[]")]),
+        ep("passkey", "delete", .Post, "/passkey/delete", [auth.req_field("id", "string")], [auth.req_field("ok", "boolean")]),
+    ]
+}
+
+/// Composable `passkey` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.5).
+pub layer PasskeyPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("passkey")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(passkey_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = passkey_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        auth.Catalog.session_ext_columns()
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = passkey_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/register/options") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } {
+                eval_passkey_register_options(req)?
+            }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/register/verify") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } {
+                eval_passkey_register_verify(req)?
+            }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/authenticate/options") { return .Some(handle_passkey_authenticate_options()?) }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/authenticate/verify") { return .Some(handle_passkey_authenticate_verify(snap, req)?) }
+        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/passkey/list") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } {
+                eval_passkey_list()?
+            }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/passkey/delete") {
+            let step_up = auth.require_step_up_db(snap, req)?
+            let resp = provide { auth.ProvidedStepUp(step_up) } {
+                eval_passkey_delete(req)?
+            }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }

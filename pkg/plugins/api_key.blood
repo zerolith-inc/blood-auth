@@ -1,5 +1,6 @@
-/// Official `api-key` plugin (`create`, `list`, `revoke`, `verify`) and `LiveApiKeyHook` layer
-/// enforcing constant-time SHA-256 secret verification and `pkg/ratelimit` token-bucket limits.
+/// Official `api-key` wrapping `Catalog` plugin (`create`, `list`, `revoke`, `verify`) and
+/// `LiveApiKeyHook` layer enforcing constant-time SHA-256 secret verification and `pkg/ratelimit`
+/// token-bucket limits.
 namespace plugins
 
 @derive(std.Json, Eq, Show)
@@ -184,15 +185,16 @@ pub layer LiveApiKeyHook: auth.ApiKeyHook needs { auth.Settings, sql.Db } {
     }
 }
 
-pub fn handle_api_key_create(
+priv fn eval_api_key_create(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, auth.Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<ApiKeyCreateInput>(req)?
     let config = auth.Settings.get()
     let uid = proof.user().id
     if input.org_id is .Some(oid) {
-        if auth.Settings.features().org && get_member_roles(oid, uid)?.is_none() {
+        if snap.has_plugin("organization") && get_member_roles(oid, uid)?.is_none() {
             fail auth.Error.Forbidden
         }
     }
@@ -226,10 +228,8 @@ pub fn handle_api_key_create(
     })
 }
 
-pub fn handle_api_key_list(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+priv fn eval_api_key_list() -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let uid = proof.user().id
     let rows_opt: Option<Vec<ApiKeyRow>> = try sql"SELECT id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, rate_limit_max, rate_limit_window_ms, expires_at_ms, revoked_at_ms, created_at_ms FROM auth_api_keys WHERE owner_user_id = $uid ORDER BY created_at_ms ASC".query_as<ApiKeyRow>()
     let .Some(rows) = rows_opt else { fail auth.Error.Internal }
@@ -240,10 +240,10 @@ pub fn handle_api_key_list(
     http.Response.json(200, ApiKeyListOutput { keys: views })
 }
 
-pub fn handle_api_key_revoke(
+priv fn eval_api_key_revoke(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<ApiKeyRevokeInput>(req)?
     let uid = proof.user().id
     let ts = auth.now_ms()
@@ -262,4 +262,104 @@ pub fn handle_api_key_verify(
     let ts = auth.now_ms()
     let valid = verify_api_key_record(config.api_key_prefix, input.key, ts).is_some()
     http.Response.json(200, ApiKeyVerifyOutput { valid })
+}
+
+pub fn api_key_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "api-key",
+        depends_on: ["core"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_api_keys",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_api_keys",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "name", col_type: .Text },
+                            auth.ColumnDef { name: "key_prefix", col_type: .Text },
+                            auth.ColumnDef { name: "key_hash", col_type: .Text, unique: true },
+                            auth.ColumnDef { name: "owner_user_id", col_type: .Id, references: fk("auth_users", "id") },
+                            auth.ColumnDef { name: "org_id", col_type: .Id, nullable: true },
+                            auth.ColumnDef { name: "scopes_json", col_type: .Text },
+                            auth.ColumnDef { name: "rate_limit_max", col_type: .Int64, nullable: true },
+                            auth.ColumnDef { name: "rate_limit_window_ms", col_type: .Int64, nullable: true },
+                            auth.ColumnDef { name: "expires_at_ms", col_type: .Int64, nullable: true },
+                            auth.ColumnDef { name: "revoked_at_ms", col_type: .Int64, nullable: true },
+                            auth.ColumnDef { name: "last_used_at_ms", col_type: .Int64, nullable: true },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn api_key_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("apiKey", "create", .Post, "/api-key/create", [auth.req_field("name", "string"), auth.req_field("scopes", "string[]"), auth.opt_field("org_id", "string"), auth.opt_field("rate_limit_max", "number"), auth.opt_field("rate_limit_window_ms", "number"), auth.opt_field("expires_at_ms", "number")], [auth.req_field("id", "string"), auth.req_field("key", "string"), auth.req_field("api_key", "ApiKey")]),
+        ep("apiKey", "list", .Get, "/api-key/list", [], [auth.req_field("keys", "ApiKey[]")]),
+        ep("apiKey", "revoke", .Post, "/api-key/revoke", [auth.req_field("id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("apiKey", "verify", .Post, "/api-key/verify", [auth.req_field("key", "string")], [auth.req_field("valid", "boolean")]),
+    ]
+}
+
+/// Composable `api-key` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.9).
+pub layer ApiKeyPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("api-key")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(api_key_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = api_key_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        auth.Catalog.session_ext_columns()
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = api_key_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/api-key/create") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_api_key_create(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/api-key/list") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_api_key_list()? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/api-key/revoke") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_api_key_revoke(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/api-key/verify") { return .Some(handle_api_key_verify(req)?) }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }

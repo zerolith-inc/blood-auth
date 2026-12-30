@@ -1,7 +1,11 @@
 namespace plugins
 
-test "totp rfc6238 watermark, wire api-key splitting with underscores, and exclusive c14n" {
-    // RFC 6238 SHA-1 vector ("12345678901234567890" at step 1 -> 287082)
+priv fn assert_catalog_consumer() -> Vec<str> needs { auth.Catalog } {
+    auth.Catalog.plugin_ids()
+}
+
+test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authnrequest deflate, and Catalog bundles" {
+    // RFC 6238 SHA-1 vector ("12345678901234567890" at step 1 -> 287082) via std.crypto.hmac_sha1
     let rfc_code = totp_code_for_step(b"12345678901234567890", 1)
     assert rfc_code == "287082"
 
@@ -21,4 +25,45 @@ test "totp rfc6238 watermark, wire api-key splitting with underscores, and exclu
     let tree = parse_saml_xml(xml_doc)?
     let child_c14n = render_exc_c14n(tree, 1, .None)
     assert child_c14n == "<c:Child xmlns:c=\"urn:c\" a=\"1\" b=\"2\"></c:Child>"
+
+    // SAML 2.0 HTTP-Redirect AuthnRequest raw-DEFLATE round-trip & nested error JSON shape
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let now_ts = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+        let saml_url = build_saml_authn_request_url(
+            SamlAuthnRequestParams {
+                sso_url: "https://idp.example.test/sso",
+                acs_url: "https://app.example.test/api/auth/sso/saml/acs",
+                sp_issuer: "https://app.example.test",
+            },
+            now_ts,
+        )?
+        assert saml_url.starts_with("https://idp.example.test/sso?SAMLRequest=")
+        let raw_param = saml_url[41..saml_url.len()]
+        let pct_decoded = ""
+        std.enc.push_percent_decode_form_lossy(mut pct_decoded, raw_param)
+        let deflated_bytes = std.enc.base64_decode_vec(std.bytes.of_str(pct_decoded).view_of(), .Standard)?
+        let inflated_bytes = std.compress.deflate.inflate_raw(deflated_bytes.view_of(), 8192)?
+        let inflated_xml = std.text.from_utf8(inflated_bytes)?
+        let authn_tree = parse_saml_xml(inflated_xml)?
+        assert authn_tree.nodes[authn_tree.root].local == "AuthnRequest"
+        assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "Destination") == .Some("https://idp.example.test/sso")
+        assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "AssertionConsumerServiceURL") == .Some("https://app.example.test/api/auth/sso/saml/acs")
+    }
+
+    // Composable `CoreEpBundle` exposes `auth.Catalog` directly to consumer functions
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        crypto.Unaudited,
+        auth.Pbkdf2Hasher,
+        auth.FileMailer(""),
+        auth.StaticConfig(auth.Config {}),
+        sql.sqlite.Memory,
+        CoreEpBundle,
+    } {
+        assert assert_catalog_consumer() == ["email-password"]
+        let m = auth.catalog_manifest("/api/auth")?
+        assert m.endpoints.len() == 7
+    }
 }

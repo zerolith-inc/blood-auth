@@ -1,6 +1,6 @@
 /// `blood-auth` CLI & HTTP server composition root (`pkg/cli`), wiring `auth.openssl` (OpenSSL 3.2+
-/// `crypto.Crypto` + `Asymmetric`), `auth.Argon2idHasher`, `sql.sqlite` / `sql.pg`, and all 10
-/// official plugins without exposing FFI to `pkg/auth` or `pkg/plugins`.
+/// `crypto.Crypto` + `Asymmetric`), `auth.Argon2idHasher`, `sql.sqlite` / `sql.pg`, and `auth.Catalog`
+/// plugin bundles without exposing FFI to `pkg/auth` or `pkg/plugins`.
 namespace cli
 
 pub layer OpenSslAsymmetric: auth.AsymmetricVerifier needs { auth.openssl.Asymmetric } {
@@ -205,6 +205,116 @@ priv fn run_crypto_probe() needs {
     write_stdout(out)?
 }
 
+priv fn preset_catalog_schemas(
+    preset: str,
+) -> Vec<auth.PluginSchema> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+} fails { auth.Error } {
+    let res: Option<Vec<auth.PluginSchema>> = try {
+        provide {
+            auth.FileMailer(""),
+            auth.StaticConfig(auth.Config {}),
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {}),
+            sql.sqlite.Memory,
+        } {
+            if preset == "core_ep" {
+                provide { plugins.CoreEpBundle } { auth.catalog_schemas() }
+            } else if preset == "b2b_only" {
+                provide { plugins.B2bOnlyBundle } { auth.catalog_schemas() }
+            } else if preset == "full_10" {
+                provide { plugins.Full10Bundle } { auth.catalog_schemas() }
+            } else {
+                fail auth.Error.BadRequest
+            }
+        }
+    }
+    match res {
+        .Some(schemas) => schemas,
+        .None => fail auth.Error.BadRequest,
+    }
+}
+
+priv fn preset_catalog_manifest(
+    preset: str,
+) -> auth.Manifest needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+} fails { auth.Error } {
+    let res: Option<auth.Manifest> = try {
+        provide {
+            auth.FileMailer(""),
+            auth.StaticConfig(auth.Config {}),
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {}),
+            sql.sqlite.Memory,
+        } {
+            if preset == "core_ep" {
+                provide { plugins.CoreEpBundle } { auth.catalog_manifest("/api/auth")? }
+            } else if preset == "b2b_only" {
+                provide { plugins.B2bOnlyBundle } { auth.catalog_manifest("/api/auth")? }
+            } else if preset == "full_10" {
+                provide { plugins.Full10Bundle } { auth.catalog_manifest("/api/auth")? }
+            } else {
+                fail auth.Error.BadRequest
+            }
+        }
+    }
+    match res {
+        .Some(m) => m,
+        .None => fail auth.Error.BadRequest,
+    }
+}
+
+priv fn serve_preset_on_db(
+    preset: str,
+    port: u16,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    auth.Settings,
+    auth.Mailer,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+    http.Client,
+    sql.Db,
+} fails { auth.Error } {
+    let ok_opt: Option<()> = try {
+        if preset == "core_ep" {
+            provide { plugins.CoreEpBundle, auth.CatalogApp } { http.serve(port)? }
+        } else if preset == "b2b_only" {
+            provide { plugins.B2bOnlyBundle, auth.CatalogApp } { http.serve(port)? }
+        } else if preset == "full_10" {
+            provide { plugins.Full10Bundle, auth.CatalogApp } { http.serve(port)? }
+        } else {
+            fail auth.Error.BadRequest
+        }
+    }
+    if ok_opt.is_none() {
+        fail auth.Error.Internal
+    }
+}
+
 priv fn run_migrate_cmd(
     preset: str,
     db_url: str,
@@ -216,8 +326,11 @@ priv fn run_migrate_cmd(
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
 } fails { auth.Error } {
-    let schemas = plugins.preset_schemas(preset)?
+    let schemas = preset_catalog_schemas(preset)?
     let ts = auth.now_ms()
     if db_url.starts_with("sqlite://") {
         let sq_path: str = db_url[9..db_url.len()].clone()
@@ -258,8 +371,6 @@ priv fn run_serve_cmd(
     let .Some(cfg_txt) = cfg_txt_opt else { fail auth.Error.BadRequest }
     let cfg_opt: Option<auth.Config> = try std.json.decode<auth.Config>(cfg_txt)
     let .Some(config) = cfg_opt else { fail auth.Error.BadRequest }
-    let plugin_ids = plugins.preset_plugin_ids(preset)?
-    let feats = plugins.preset_features(preset)?
     let fetch_cfg = http.ClientFetchConfig {
         allow_http: config.allow_loopback_http_idp,
         allow_private_ips: config.allow_loopback_http_idp,
@@ -268,15 +379,15 @@ priv fn run_serve_cmd(
 
     provide {
         auth.FileMailer(outbox),
-        auth.StaticConfig(config, feats),
+        auth.StaticConfig(config),
         http.DnsLookup,
         http.ClientFetch(fetch_cfg),
     } {
         if db_url.starts_with("sqlite://") {
             let sq_path: str = db_url[9..db_url.len()].clone()
             let ok_opt: Option<()> = try {
-                provide { sql.sqlite.Open(sq_path, sql.sqlite.OpenOptions {}), plugins.LiveApiKeyHook, plugins.AuthHttpApp(plugin_ids) } {
-                    http.serve(port)?
+                provide { sql.sqlite.Open(sq_path, sql.sqlite.OpenOptions {}) } {
+                    serve_preset_on_db(preset, port)?
                 }
             }
             if ok_opt.is_none() { fail auth.Error.Internal }
@@ -285,12 +396,9 @@ priv fn run_serve_cmd(
         let pool_opt: Option<sql.pg.Pool> = try sql.pg.Pool.open_url(db_url)
         let .Some(pool) = pool_opt else { fail auth.Error.Internal }
         defer pool.close()
-        let ok_opt: Option<()> = try {
-            provide { sql.pg.Pooled(pool), plugins.LiveApiKeyHook, plugins.AuthHttpApp(plugin_ids) } {
-                http.serve(port)?
-            }
+        provide { sql.pg.Pooled(pool) } {
+            serve_preset_on_db(preset, port)?
         }
-        if ok_opt.is_none() { fail auth.Error.Internal }
     }
 }
 
@@ -321,7 +429,7 @@ priv fn dispatch_cli() needs {
     }
     if cmd == "manifest" {
         let preset = flag_value(args_view, "--preset") ?? "full_10"
-        let manifest = plugins.preset_manifest(preset)?
+        let manifest = preset_catalog_manifest(preset)?
         let out = std.json.encode(manifest)
         out.push("\n")
         write_stdout(out)?
@@ -337,7 +445,7 @@ priv fn dispatch_cli() needs {
         } else {
             fail auth.Error.BadRequest
         }
-        let schemas = plugins.preset_schemas(preset)?
+        let schemas = preset_catalog_schemas(preset)?
         let ddl = auth.generate_sql(schemas, dialect)?
         write_stdout(ddl)?
         return
@@ -351,7 +459,7 @@ priv fn dispatch_cli() needs {
     if cmd == "generate-client" {
         let preset = flag_value(args_view, "--preset") ?? "full_10"
         let .Some(out_path) = flag_value(args_view, "--out") else { fail auth.Error.BadRequest }
-        let manifest = plugins.preset_manifest(preset)?
+        let manifest = preset_catalog_manifest(preset)?
         let ts_code = auth.generate_typescript_client(manifest)
         if (try std.sys.write_text(out_path, ts_code)).is_err() {
             fail auth.Error.Internal

@@ -1,5 +1,6 @@
-/// Shared JSON envelopes, HTTP request/query helpers, user persistence helpers, and preset
-/// wiring for `pkg/plugins` (`namespace plugins`, pure Blood with zero FFI).
+/// Shared JSON envelopes, declarative `EndpointSpec` / FK helpers, HTTP request/query helpers,
+/// user persistence helpers, 2FA challenge handoff, and cookie-cache refresh helpers for
+/// `pkg/plugins` (`namespace plugins`, pure Blood with zero FFI).
 namespace plugins
 
 @derive(std.Json, Eq, Show)
@@ -33,10 +34,48 @@ pub struct SentEnvelope {
     pub sent: bool,
 }
 
-@derive(std.Json, Eq, Show)
-pub struct NullableSessionEnvelope {
-    pub user: Option<auth.User>,
-    pub session: Option<auth.SessionView>,
+@derive(Copy, sql.Row)
+priv struct TwoFactorFlagRow {
+    pub two_factor_enabled: bool,
+}
+
+pub fn fk(table: str, column: str) -> Option<auth.FkRef> {
+    .Some(auth.FkRef { table: table.clone(), column: column.clone() })
+}
+
+pub fn ep(
+    ns: str,
+    action: str,
+    method: http.Method,
+    path: str,
+    req_f: Vec<auth.FieldSpec>,
+    resp_f: Vec<auth.FieldSpec>,
+) -> auth.EndpointSpec {
+    auth.EndpointSpec {
+        id: "$ns.$action",
+        r#namespace: ns.clone(),
+        action: action.clone(),
+        method: http.method_name(method),
+        path: path.clone(),
+        request_fields: req_f.clone(),
+        response_fields: resp_f.clone(),
+    }
+}
+
+pub fn session_resp_fields() -> Vec<auth.FieldSpec> {
+    [
+        auth.req_field("user", "User"),
+        auth.req_field("session", "Session"),
+        auth.req_field("token", "string"),
+    ]
+}
+
+pub fn append_specs(base: Vec<auth.EndpointSpec>, extra: [auth.EndpointSpec]) -> Vec<auth.EndpointSpec> {
+    let out = base.clone()
+    for i in 0..extra.len() {
+        out.push(extra[i].clone())
+    }
+    out
 }
 
 pub fn decode_body<T: std.Json>(req: http.Request) -> T fails { auth.Error } {
@@ -124,7 +163,16 @@ pub fn create_user_record(
     }
 }
 
+pub fn initial_org_extensions(active_org_id: Option<str>) -> Map<str, Map<str, Option<str>>> {
+    let exts: Map<str, Map<str, Option<str>>> = Map.new()
+    if active_org_id is .Some(oid) {
+        auth.set_session_ext(mut exts, "organization", "active_org_id", .Some(oid.clone()))
+    }
+    exts
+}
+
 pub fn issue_session_response(
+    snap: auth.CatalogSnapshot,
     status: u16,
     user: auth.User,
     mfa_verified_at_ms: Option<i64>,
@@ -132,7 +180,8 @@ pub fn issue_session_response(
 ) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let config = auth.Settings.get()
     let ts = auth.now_ms()
-    let (raw_tok, _rec, view) = auth.create_session(user, mfa_verified_at_ms, active_org_id)?
+    let exts = initial_org_extensions(active_org_id)
+    let (raw_tok, _rec, view) = auth.create_session(snap, user, mfa_verified_at_ms, exts)?
     let body = SessionEnvelope {
         user: user.clone(),
         session: view.clone(),
@@ -142,40 +191,47 @@ pub fn issue_session_response(
     auth.attach_session_cookies(move resp, config, raw_tok, user, view, ts)
 }
 
-pub fn preset_plugin_ids(preset: str) -> Vec<str> fails { auth.Error } {
-    if preset == "core_ep" {
-        return ["email-password"]
+/// Checks `two_factor_enabled` when `two-factor` is composed into `Catalog`, issuing a `pending_2fa`
+/// challenge instead of a full session (`DESIGN.md` §§5.1, 5.3).
+pub fn issue_session_or_2fa_challenge(
+    snap: auth.CatalogSnapshot,
+    status: u16,
+    user: auth.User,
+) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    if snap.has_plugin("two-factor") {
+        let uid = user.id.clone()
+        let tf_res: Option<Option<TwoFactorFlagRow>> = try sql"SELECT two_factor_enabled FROM auth_users WHERE id = $uid".query_opt<TwoFactorFlagRow>()
+        if tf_res is .Some(.Some(tf)) {
+            if tf.two_factor_enabled {
+                let chal_tok = auth.issue_verification(
+                    user.email_normalized,
+                    "two_factor_challenge",
+                    .Some(uid),
+                    .None,
+                    300_000,
+                )?
+                return http.Response.json(200, TwoFactorChallengeEnvelope {
+                    two_factor_required: true,
+                    challenge_token: chal_tok,
+                })
+            }
+        }
     }
-    if preset == "b2b_only" {
-        return ["email-password", "organization", "team", "role", "api-key", "sso"]
-    }
-    if preset == "full_10" {
-        return [
-            "email-password",
-            "oauth",
-            "magic-link",
-            "two-factor",
-            "passkey",
-            "organization",
-            "team",
-            "role",
-            "api-key",
-            "sso",
-        ]
-    }
-    fail auth.Error.BadRequest
+    issue_session_response(snap, status, user, .None, .None)?
 }
 
-pub fn preset_features(preset: str) -> auth.FeatureFlags fails { auth.Error } {
-    let ids = preset_plugin_ids(preset)?
-    let org = false
-    let team = false
-    let two_factor = false
-    for i in 0..ids.len() {
-        let p = ids[i]
-        if p == "organization" { org = true }
-        if p == "team" { team = true }
-        if p == "two-factor" { two_factor = true }
+/// Re-seals `__Host-auth.session_data` after mutating session state so subsequent cached `GET /session`
+/// reads match `?fresh=1` DB reads without stale state (`DESIGN.md` §3.2).
+pub fn refresh_cookie_session_if_needed(
+    move resp: http.Response,
+    snap: auth.CatalogSnapshot,
+    proof: auth.SignedInProof,
+    updated_rec: auth.SessionRecord,
+    ts: i64,
+) -> http.Response needs { auth.Settings, crypto.Crypto, std.sys.Random } {
+    if !proof.via_cookie() {
+        return resp
     }
-    auth.FeatureFlags { org, team, two_factor }
+    let view = auth.session_to_view(updated_rec, snap.session_ext_columns.view_of())
+    auth.attach_session_cookies(move resp, auth.Settings.get(), proof.raw_token(), proof.user(), view, ts)
 }

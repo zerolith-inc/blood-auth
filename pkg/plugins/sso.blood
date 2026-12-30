@@ -1,6 +1,8 @@
-/// Official `sso` (Enterprise OIDC & SAML 2.0) plugin enforcing domain verification before login/JIT,
-/// W3C Exclusive-C14N RSA-SHA256 XML-DSig verification, XSW structural invariants, ISO 8601 UTC
-/// `xs:dateTime` window bounds, and `auth_sso_replay` atomic single-use AssertionID consumption.
+/// Official `sso` (Enterprise OIDC & SAML 2.0) wrapping `Catalog` plugin enforcing domain
+/// verification before login/JIT, OASIS SAML 2.0 HTTP-Redirect raw-DEFLATE `AuthnRequest`
+/// generation (`std.compress.deflate`), W3C Exclusive-C14N RSA-SHA256 XML-DSig verification,
+/// XSW structural invariants, ISO 8601 UTC `xs:dateTime` window bounds, and `auth_sso_replay`
+/// atomic single-use AssertionID consumption.
 namespace plugins
 
 @derive(std.Json, Eq, Show)
@@ -124,6 +126,55 @@ priv fn strip_xml_ws(s: str) -> str {
         }
     }
     out
+}
+
+priv fn escape_xml_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push("&amp;")
+        } else if b == '<' {
+            out.push("&lt;")
+        } else if b == '>' {
+            out.push("&gt;")
+        } else if b == '"' {
+            out.push("&quot;")
+        } else {
+            let one: [u8; 1] = [b]
+            if (try std.bytes.to_str(one)) is .Ok(ch) {
+                out.push(ch)
+            }
+        }
+    }
+    out
+}
+
+pub struct SamlAuthnRequestParams {
+    pub sso_url: str,
+    pub acs_url: str,
+    pub sp_issuer: str,
+}
+
+/// Builds an OASIS SAML 2.0 HTTP-Redirect Binding URL (`?SAMLRequest=<url_encoded_b64_raw_deflate>`).
+pub fn build_saml_authn_request_url(
+    params: SamlAuthnRequestParams,
+    issue_ts: std.time.Timestamp,
+) -> str needs { std.sys.Random } fails { auth.Error } {
+    if params.sso_url.trim().is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let req_id = "_req_${std.enc.hex_str(auth.random_bytes(16)?.view_of())}"
+    let instant = std.time.format_rfc3339(issue_ts)
+    let dest = escape_xml_str(params.sso_url)
+    let acs = escape_xml_str(params.acs_url)
+    let iss = escape_xml_str(params.sp_issuer)
+    let xml_doc = "<samlp:AuthnRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"$req_id\" Version=\"2.0\" IssueInstant=\"$instant\" Destination=\"$dest\" AssertionConsumerServiceURL=\"$acs\" ProtocolBinding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\"><saml:Issuer>$iss</saml:Issuer></samlp:AuthnRequest>"
+    let deflated = std.compress.deflate.deflate(std.bytes.of_str(xml_doc).view_of())
+    let b64 = std.enc.base64_str(deflated.view_of(), .Standard)
+    let encoded = sso_percent_q(b64)
+    let sep = if params.sso_url.contains("?") { "&" } else { "?" }
+    "${params.sso_url}${sep}SAMLRequest=$encoded"
 }
 
 pub struct SamlVerifyExpectations {
@@ -252,12 +303,12 @@ pub fn verify_saml_response_strict(
     (assertion_id, email_norm, noa_ts)
 }
 
-pub fn handle_sso_register(
+priv fn eval_sso_register(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<SsoRegisterInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
+    OrgService.require_admin(proof.user().id, input.org_id)?
     let domain = auth.normalize_email(input.domain)
     if domain.is_empty() || (input.kind != "saml" && input.kind != "oidc") {
         fail auth.Error.BadRequest
@@ -292,14 +343,14 @@ pub fn handle_sso_register(
     })
 }
 
-pub fn handle_sso_verify_domain(
+priv fn eval_sso_verify_domain(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<SsoVerifyDomainInput>(req)?
     let prov_opt: Option<Option<SsoProviderRow>> = try sql"SELECT id, org_id, kind, domain, domain_verified, domain_token_hash, oidc_issuer, oidc_client_id, oidc_client_secret_enc, saml_entity_id, saml_sso_url, saml_idp_cert_pem, saml_sp_acs_url, default_role, created_at_ms FROM auth_sso_providers WHERE id = ${input.provider_id}".query_opt<SsoProviderRow>()
     let .Some(.Some(prov)) = prov_opt else { fail auth.Error.NotFound }
-    require_org_admin(proof.user().id, prov.org_id)?
+    OrgService.require_admin(proof.user().id, prov.org_id)?
     let .Some(expected_hash) = prov.domain_token_hash else { fail auth.Error.BadRequest }
     let incoming_hash = auth.sha256_str_hex(input.token)
     if !std.crypto.ct_eq(std.bytes.of_str(incoming_hash).view_of(), std.bytes.of_str(expected_hash).view_of()) {
@@ -449,11 +500,20 @@ pub fn handle_sso_authorize(
     if !prov.domain_verified {
         fail auth.Error.Forbidden
     }
-    if prov.kind == "saml" {
-        let saml_url = prov.saml_sso_url ?? "https://idp.invalid/sso"
-        return http.Response.json(200, SsoAuthorizeOutput { authorization_url: saml_url, provider_id: prov.id })
-    }
     let config = auth.Settings.get()
+    if prov.kind == "saml" {
+        let .Some(saml_url) = prov.saml_sso_url else { fail auth.Error.BadRequest }
+        let acs_url = prov.saml_sp_acs_url ?? "${config.base_url}/api/auth/sso/saml/acs"
+        let full_saml_url = build_saml_authn_request_url(
+            SamlAuthnRequestParams {
+                sso_url: saml_url,
+                acs_url,
+                sp_issuer: config.base_url,
+            },
+            std.sys.Clock.wall(),
+        )?
+        return http.Response.json(200, SsoAuthorizeOutput { authorization_url: full_saml_url, provider_id: prov.id })
+    }
     let issuer = prov.oidc_issuer ?? "https://idp.invalid"
     let client_id = prov.oidc_client_id ?? ""
     let verifier = auth.random_token("")?
@@ -480,8 +540,9 @@ pub fn handle_sso_authorize(
 }
 
 pub fn handle_sso_oidc_callback(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<SsoOidcCallbackInput>(req)?
     let config = auth.Settings.get()
     let prov_opt: Option<Option<SsoProviderRow>> = try sql"SELECT id, org_id, kind, domain, domain_verified, domain_token_hash, oidc_issuer, oidc_client_id, oidc_client_secret_enc, saml_entity_id, saml_sso_url, saml_idp_cert_pem, saml_sp_acs_url, default_role, created_at_ms FROM auth_sso_providers WHERE id = ${input.provider_id}".query_opt<SsoProviderRow>()
@@ -557,13 +618,14 @@ pub fn handle_sso_oidc_callback(
         tok_resp.expires_in,
         tok_resp.scope,
     )?
-    ensure_org_member_with_role(prov.org_id, user.id, prov.default_role)?
-    issue_session_response(200, user, .None, .Some(prov.org_id))?
+    OrgService.ensure_member(prov.org_id, user.id, prov.default_role)?
+    issue_session_response(snap, 200, user, .None, .Some(prov.org_id))?
 }
 
 pub fn handle_sso_saml_acs(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<SsoSamlAcsInput>(req)?
     let config = auth.Settings.get()
     let prov_opt: Option<Option<SsoProviderRow>> = try sql"SELECT id, org_id, kind, domain, domain_verified, domain_token_hash, oidc_issuer, oidc_client_id, oidc_client_secret_enc, saml_entity_id, saml_sso_url, saml_idp_cert_pem, saml_sp_acs_url, default_role, created_at_ms FROM auth_sso_providers WHERE id = ${input.provider_id}".query_opt<SsoProviderRow>()
@@ -606,6 +668,118 @@ pub fn handle_sso_saml_acs(
         .Some(u) => u,
         .None => create_user_record(email_norm, email_norm, true)?,
     }
-    ensure_org_member_with_role(prov.org_id, user.id, prov.default_role)?
-    issue_session_response(200, user, .None, .Some(prov.org_id))?
+    OrgService.ensure_member(prov.org_id, user.id, prov.default_role)?
+    issue_session_response(snap, 200, user, .None, .Some(prov.org_id))?
+}
+
+pub fn sso_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "sso",
+        depends_on: ["core", "organization"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_sso",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_sso_providers",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "org_id", col_type: .Id, references: fk("auth_organizations", "id") },
+                            auth.ColumnDef { name: "kind", col_type: .Text },
+                            auth.ColumnDef { name: "domain", col_type: .Text, unique: true },
+                            auth.ColumnDef { name: "domain_verified", col_type: .Bool, default_bool: .Some(false) },
+                            auth.ColumnDef { name: "domain_token_hash", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "oidc_issuer", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "oidc_client_id", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "oidc_client_secret_enc", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "oidc_jwks_json", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "saml_entity_id", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "saml_sso_url", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "saml_idp_cert_pem", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "saml_sp_acs_url", col_type: .Text, nullable: true },
+                            auth.ColumnDef { name: "default_role", col_type: .Text },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                    auth.TableDef {
+                        name: "auth_sso_replay",
+                        columns: [
+                            auth.ColumnDef { name: "assertion_id", col_type: .Text, primary_key: true },
+                            auth.ColumnDef { name: "provider_id", col_type: .Id, references: fk("auth_sso_providers", "id") },
+                            auth.ColumnDef { name: "expires_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn sso_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("sso", "register", .Post, "/sso/register", [auth.req_field("org_id", "string"), auth.req_field("kind", "string"), auth.req_field("domain", "string"), auth.opt_field("default_role", "string"), auth.opt_field("saml_entity_id", "string"), auth.opt_field("saml_sso_url", "string"), auth.opt_field("saml_sp_acs_url", "string"), auth.opt_field("saml_idp_cert_pem", "string"), auth.opt_field("saml_idp_rsa_n_hex", "string"), auth.opt_field("saml_idp_rsa_e_hex", "string"), auth.opt_field("oidc_issuer", "string"), auth.opt_field("oidc_client_id", "string"), auth.opt_field("oidc_client_secret", "string")], [auth.req_field("provider", "SsoProvider"), auth.req_field("domain_verification_token", "string")]),
+        ep("sso", "verifyDomain", .Post, "/sso/verify-domain", [auth.req_field("provider_id", "string"), auth.req_field("token", "string")], [auth.req_field("ok", "boolean")]),
+        ep("sso", "authorize", .Post, "/sso/authorize", [auth.opt_field("email", "string"), auth.opt_field("domain", "string")], [auth.req_field("authorization_url", "string"), auth.req_field("provider_id", "string")]),
+        ep("sso", "oidcCallback", .Post, "/sso/oidc/callback", [auth.req_field("provider_id", "string"), auth.req_field("code", "string"), auth.req_field("state", "string")], session_resp_fields()),
+        ep("sso", "samlAcs", .Post, "/sso/saml/acs", [auth.req_field("provider_id", "string"), auth.req_field("saml_response_b64", "string")], session_resp_fields()),
+    ]
+}
+
+/// Composable `sso` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.10, compile-time `OrgService` dependency).
+pub layer SsoPlugin: auth.Catalog needs {
+    auth.Catalog,
+    OrgService,
+    auth.Settings,
+    auth.ApiKeyHook,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+    http.Client,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("sso")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(sso_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = sso_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        auth.Catalog.session_ext_columns()
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = sso_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/sso/register") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_sso_register(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/sso/verify-domain") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_sso_verify_domain(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/sso/authorize") { return .Some(handle_sso_authorize(req)?) }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/sso/oidc/callback") { return .Some(handle_sso_oidc_callback(snap, req)?) }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/sso/saml/acs") { return .Some(handle_sso_saml_acs(snap, req)?) }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }

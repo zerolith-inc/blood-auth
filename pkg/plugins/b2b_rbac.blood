@@ -1,5 +1,5 @@
-/// Official B2B multi-tenancy & RBAC plugins: `organization` (7 endpoints), `team` (5 endpoints
-/// enforcing same-org membership), and `role` (4 endpoints uniting built-in + custom org roles).
+/// Official B2B multi-tenancy & RBAC wrapping `Catalog` plugins (`organization`, `team`, `role`)
+/// and inter-plugin `OrgService` (`DESIGN.md` §§2.1, 2.2, 5.6–5.8).
 namespace plugins
 
 @derive(std.Json, sql.Row, Eq, Show)
@@ -182,6 +182,29 @@ pub fn ensure_org_member_with_role(org_id: str, user_id: str, default_role: str)
     }
 }
 
+/// Compile-time plugin dependency service required by `TeamPlugin`, `RolePlugin`, and `SsoPlugin` (`DESIGN.md` §2.1).
+pub service OrgService {
+    fn member_roles(org_id: str, user_id: str) -> Option<Vec<str>> fails { auth.Error }
+    fn require_admin(user_id: str, org_id: str) fails { auth.Error }
+    fn require_permission(actor: auth.Actor, org_id: str, permission: str) fails { auth.Error }
+    fn ensure_member(org_id: str, user_id: str, default_role: str) fails { auth.Error }
+}
+
+pub layer OrgLive: OrgService needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn member_roles(org_id: str, user_id: str) -> Option<Vec<str>> fails { auth.Error } {
+        get_member_roles(org_id, user_id)?
+    }
+    fn require_admin(user_id: str, org_id: str) fails { auth.Error } {
+        require_org_admin(user_id, org_id)?
+    }
+    fn require_permission(actor: auth.Actor, org_id: str, permission: str) fails { auth.Error } {
+        require_actor_org_permission(actor, org_id, permission)?
+    }
+    fn ensure_member(org_id: str, user_id: str, default_role: str) fails { auth.Error } {
+        ensure_org_member_with_role(org_id, user_id, default_role)?
+    }
+}
+
 @derive(std.Json)
 priv struct OrgCreateInput { pub name: str, pub slug: str }
 @derive(std.Json)
@@ -214,10 +237,11 @@ priv fn extract_org_id(req: http.Request) -> str fails { auth.Error } {
     body.org_id
 }
 
-pub fn handle_org_create(
+priv fn eval_org_create(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<OrgCreateInput>(req)?
     if input.name.trim().is_empty() || input.slug.trim().is_empty() {
         fail auth.Error.BadRequest
@@ -242,43 +266,45 @@ pub fn handle_org_create(
     if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.Some(oid.clone())}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
         fail auth.Error.Internal
     }
-    let org = Organization { id: oid.clone(), name, slug, created_at_ms: ts }
-    let resp = http.Response.json(201, OrgCreateOutput { organization: org })
-    if proof.via_cookie() {
-        let updated_rec = auth.SessionRecord {
-            id: ses.id,
-            user_id: ses.user_id,
-            token_hash: ses.token_hash,
-            expires_at_ms: ses.expires_at_ms,
-            mfa_verified_at_ms: ses.mfa_verified_at_ms,
-            org_active_id: .Some(oid),
-            team_active_id: ses.team_active_id,
-            created_at_ms: ses.created_at_ms,
-            updated_at_ms: ts,
+    let next_exts = ses.extensions.clone()
+    auth.set_session_ext(mut next_exts, "organization", "active_org_id", .Some(oid.clone()))
+    if snap.has_plugin("team") {
+        if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None} WHERE id = ${ses.id}".exec()).is_err() {
+            fail auth.Error.Internal
         }
-        let view = auth.session_to_view(updated_rec, auth.Settings.features())
-        return auth.attach_session_cookies(move resp, auth.Settings.get(), proof.raw_token(), user, view, ts)
+        auth.set_session_ext(mut next_exts, "team", "active_team_id", .None)
     }
-    resp
+    let org = Organization { id: oid, name, slug, created_at_ms: ts }
+    let resp = http.Response.json(201, OrgCreateOutput { organization: org })
+    let updated_rec = auth.SessionRecord {
+        id: ses.id,
+        user_id: ses.user_id,
+        token_hash: ses.token_hash,
+        expires_at_ms: ses.expires_at_ms,
+        mfa_verified_at_ms: ses.mfa_verified_at_ms,
+        extensions: next_exts,
+        created_at_ms: ses.created_at_ms,
+        updated_at_ms: ts,
+    }
+    refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
 }
 
-pub fn handle_org_list(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+priv fn eval_org_list() -> http.Response needs { auth.SignedIn, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let uid = proof.user().id
     let rows_opt: Option<Vec<Organization>> = try sql"SELECT o.id AS id, o.name AS name, o.slug AS slug, o.created_at_ms AS created_at_ms FROM auth_organizations o JOIN auth_members m ON m.org_id = o.id WHERE m.user_id = $uid ORDER BY o.created_at_ms ASC".query_as<Organization>()
     let .Some(orgs) = rows_opt else { fail auth.Error.Internal }
     http.Response.json(200, OrgListOutput { organizations: orgs })
 }
 
-pub fn handle_org_set_active(
+priv fn eval_org_set_active(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<OrgIdInput>(req)?
     let user = proof.user()
-    if get_member_roles(input.org_id, user.id)?.is_none() {
+    if OrgService.member_roles(input.org_id, user.id)?.is_none() {
         fail auth.Error.Forbidden
     }
     let ts = auth.now_ms()
@@ -286,32 +312,47 @@ pub fn handle_org_set_active(
     if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.Some(input.org_id.clone())}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
         fail auth.Error.Internal
     }
-    let resp = http.Response.json(200, OkEnvelope { ok: true })
-    if proof.via_cookie() {
-        let updated_rec = auth.SessionRecord {
-            id: ses.id,
-            user_id: ses.user_id,
-            token_hash: ses.token_hash,
-            expires_at_ms: ses.expires_at_ms,
-            mfa_verified_at_ms: ses.mfa_verified_at_ms,
-            org_active_id: .Some(input.org_id),
-            team_active_id: ses.team_active_id,
-            created_at_ms: ses.created_at_ms,
-            updated_at_ms: ts,
+    let next_exts = ses.extensions.clone()
+    auth.set_session_ext(mut next_exts, "organization", "active_org_id", .Some(input.org_id.clone()))
+    if snap.has_plugin("team") {
+        let keep_team: Option<str> = match ses.ext_value("team", "active_team_id") {
+            .Some(cur_tid) => {
+                let tm_opt: Option<Option<TeamOrgRow>> = try sql"SELECT org_id FROM auth_team_members WHERE team_id = $cur_tid AND user_id = ${user.id}".query_opt<TeamOrgRow>()
+                match tm_opt {
+                    .Some(.Some(trow)) => if trow.org_id == input.org_id { .Some(cur_tid) } else { .None },
+                    _ => .None,
+                }
+            },
+            .None => .None,
         }
-        let view = auth.session_to_view(updated_rec, auth.Settings.features())
-        return auth.attach_session_cookies(move resp, auth.Settings.get(), proof.raw_token(), user, view, ts)
+        if keep_team.is_none() {
+            if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None} WHERE id = ${ses.id}".exec()).is_err() {
+                fail auth.Error.Internal
+            }
+        }
+        auth.set_session_ext(mut next_exts, "team", "active_team_id", keep_team)
     }
-    resp
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    let updated_rec = auth.SessionRecord {
+        id: ses.id,
+        user_id: ses.user_id,
+        token_hash: ses.token_hash,
+        expires_at_ms: ses.expires_at_ms,
+        mfa_verified_at_ms: ses.mfa_verified_at_ms,
+        extensions: next_exts,
+        created_at_ms: ses.created_at_ms,
+        updated_at_ms: ts,
+    }
+    refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
 }
 
-pub fn handle_org_invite(
+priv fn eval_org_invite(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, auth.Mailer, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Mailer, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<OrgInviteInput>(req)?
     let inviter_id = proof.user().id
-    require_org_admin(inviter_id, input.org_id)?
+    OrgService.require_admin(inviter_id, input.org_id)?
     let norm_email = auth.normalize_email(input.email)
     if norm_email.is_empty() || !norm_email.contains("@") {
         fail auth.Error.BadRequest
@@ -328,10 +369,10 @@ pub fn handle_org_invite(
     http.Response.json(201, OrgInviteOutput { invitation_id: inv_id, token: raw_tok })
 }
 
-pub fn handle_org_accept_invite(
+priv fn eval_org_accept_invite(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db, std.sys.Clock } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<AcceptInviteInput>(req)?
     if input.token.is_empty() {
         fail auth.Error.BadRequest
@@ -350,16 +391,16 @@ pub fn handle_org_accept_invite(
     if (claimed_opt ?? 0) != 1 {
         fail auth.Error.Unauthorized
     }
-    ensure_org_member_with_role(inv.org_id, user.id, inv.role)?
+    OrgService.ensure_member(inv.org_id, user.id, inv.role)?
     http.Response.json(200, AcceptInviteOutput { ok: true, org_id: inv.org_id })
 }
 
-pub fn handle_org_members(
+priv fn eval_org_members(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let oid = extract_org_id(req)?
-    if get_member_roles(oid, proof.user().id)?.is_none() {
+    if OrgService.member_roles(oid, proof.user().id)?.is_none() {
         fail auth.Error.Forbidden
     }
     let rows_opt: Option<Vec<MemberRow>> = try sql"SELECT id, org_id, user_id, roles_json, created_at_ms FROM auth_members WHERE org_id = $oid ORDER BY created_at_ms ASC".query_as<MemberRow>()
@@ -378,28 +419,202 @@ pub fn handle_org_members(
     http.Response.json(200, OrgMembersOutput { members })
 }
 
-pub fn handle_org_remove_member(
+priv fn eval_org_remove_member(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<RemoveMemberInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
-    let feats = auth.Settings.features()
-    if feats.team {
+    let actor_uid = proof.user().id
+    OrgService.require_admin(actor_uid, input.org_id)?
+    let ts = auth.now_ms()
+    if snap.has_plugin("team") {
         if (try sql"DELETE FROM auth_team_members WHERE org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
             fail auth.Error.Internal
         }
-        if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None} WHERE user_id = ${input.user_id} AND org_active_id = ${input.org_id}".exec()).is_err() {
+        if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE user_id = ${input.user_id} AND (org_active_id = ${input.org_id} OR team_active_id IN (SELECT id FROM auth_teams WHERE org_id = ${input.org_id}))".exec()).is_err() {
             fail auth.Error.Internal
         }
     }
-    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.None} WHERE user_id = ${input.user_id} AND org_active_id = ${input.org_id}".exec()).is_err() {
+    if (try sql"UPDATE auth_sessions SET org_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE user_id = ${input.user_id} AND org_active_id = ${input.org_id}".exec()).is_err() {
         fail auth.Error.Internal
     }
     if (try sql"DELETE FROM auth_members WHERE org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
         fail auth.Error.Internal
     }
-    http.Response.json(200, OkEnvelope { ok: true })
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    let ses = proof.session()
+    if actor_uid == input.user_id && ses.ext_value("organization", "active_org_id") == .Some(input.org_id) {
+        let next_exts = ses.extensions.clone()
+        auth.set_session_ext(mut next_exts, "organization", "active_org_id", .None)
+        if snap.has_plugin("team") {
+            auth.set_session_ext(mut next_exts, "team", "active_team_id", .None)
+        }
+        let updated_rec = auth.SessionRecord {
+            id: ses.id,
+            user_id: ses.user_id,
+            token_hash: ses.token_hash,
+            expires_at_ms: ses.expires_at_ms,
+            mfa_verified_at_ms: ses.mfa_verified_at_ms,
+            extensions: next_exts,
+            created_at_ms: ses.created_at_ms,
+            updated_at_ms: ts,
+        }
+        return refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
+    }
+    resp
+}
+
+pub fn organization_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "organization",
+        depends_on: ["core"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_organization",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_organizations",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "name", col_type: .Text },
+                            auth.ColumnDef { name: "slug", col_type: .Text, unique: true },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                    },
+                    auth.TableDef {
+                        name: "auth_members",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "org_id", col_type: .Id, references: fk("auth_organizations", "id") },
+                            auth.ColumnDef { name: "user_id", col_type: .Id, references: fk("auth_users", "id") },
+                            auth.ColumnDef { name: "roles_json", col_type: .Text },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                        uniques: [["org_id", "user_id"]],
+                    },
+                    auth.TableDef {
+                        name: "auth_invitations",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "org_id", col_type: .Id, references: fk("auth_organizations", "id") },
+                            auth.ColumnDef { name: "email_normalized", col_type: .Text },
+                            auth.ColumnDef { name: "role", col_type: .Text },
+                            auth.ColumnDef { name: "token_hash", col_type: .Text, unique: true },
+                            auth.ColumnDef { name: "inviter_user_id", col_type: .Id },
+                            auth.ColumnDef { name: "expires_at_ms", col_type: .Int64 },
+                            auth.ColumnDef { name: "accepted_at_ms", col_type: .Int64, nullable: true },
+                            auth.ColumnDef { name: "revoked_at_ms", col_type: .Int64, nullable: true },
+                        ],
+                    },
+                ],
+                alter_columns: [
+                    auth.AlterColumnDef {
+                        table: "auth_sessions",
+                        column: auth.ColumnDef { name: "org_active_id", col_type: .Id, nullable: true },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn organization_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("organization", "create", .Post, "/organization/create", [auth.req_field("name", "string"), auth.req_field("slug", "string")], [auth.req_field("organization", "Organization")]),
+        ep("organization", "list", .Get, "/organization/list", [], [auth.req_field("organizations", "Organization[]")]),
+        ep("organization", "setActive", .Post, "/organization/set-active", [auth.req_field("org_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("organization", "invite", .Post, "/organization/invite", [auth.req_field("org_id", "string"), auth.req_field("email", "string"), auth.req_field("role", "string")], [auth.req_field("invitation_id", "string"), auth.req_field("token", "string")]),
+        ep("organization", "acceptInvite", .Post, "/organization/accept-invite", [auth.req_field("token", "string")], [auth.req_field("ok", "boolean"), auth.req_field("org_id", "string")]),
+        ep("organization", "members", .Get, "/organization/members", [auth.req_field("org_id", "string")], [auth.req_field("members", "Member[]")]),
+        ep("organization", "removeMember", .Post, "/organization/remove-member", [auth.req_field("org_id", "string"), auth.req_field("user_id", "string")], [auth.req_field("ok", "boolean")]),
+    ]
+}
+
+/// Composable `organization` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.6).
+pub layer OrganizationPlugin: auth.Catalog needs {
+    auth.Catalog,
+    OrgService,
+    auth.Settings,
+    auth.ApiKeyHook,
+    auth.Mailer,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("organization")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(organization_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = organization_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        let out = auth.Catalog.session_ext_columns()
+        out.push(auth.SessionExtColumn {
+            plugin_id: "organization",
+            field_name: "active_org_id",
+            db_column: "org_active_id",
+        })
+        out
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = organization_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/create") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_create(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/organization/list") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_list()? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/set-active") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_set_active(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/invite") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_invite(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/accept-invite") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_accept_invite(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/organization/members") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_members(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/organization/remove-member") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_org_remove_member(snap, req)? }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }
 
 @derive(std.Json)
@@ -413,12 +628,12 @@ priv struct TeamMemberInput { pub org_id: str, pub team_id: str, pub user_id: st
 @derive(std.Json)
 priv struct TeamSetActiveInput { pub team_id: str, pub org_id: Option<str> = .None }
 
-pub fn handle_team_create(
+priv fn eval_team_create(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<TeamCreateInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
+    OrgService.require_admin(proof.user().id, input.org_id)?
     let tid = auth.random_id("tm")?
     let ts = auth.now_ms()
     match try sql"INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES($tid, ${input.org_id}, ${input.name}, ${input.slug}, $ts)".exec() {
@@ -431,12 +646,12 @@ pub fn handle_team_create(
     })
 }
 
-pub fn handle_team_list(
+priv fn eval_team_list(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let oid = extract_org_id(req)?
-    if get_member_roles(oid, proof.user().id)?.is_none() {
+    if OrgService.member_roles(oid, proof.user().id)?.is_none() {
         fail auth.Error.Forbidden
     }
     let rows_opt: Option<Vec<Team>> = try sql"SELECT id, org_id, name, slug, created_at_ms FROM auth_teams WHERE org_id = $oid ORDER BY created_at_ms ASC".query_as<Team>()
@@ -444,18 +659,18 @@ pub fn handle_team_list(
     http.Response.json(200, TeamListOutput { teams })
 }
 
-pub fn handle_team_add_member(
+priv fn eval_team_add_member(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<TeamMemberInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
+    OrgService.require_admin(proof.user().id, input.org_id)?
     let tm_opt: Option<Option<TeamOrgRow>> = try sql"SELECT org_id FROM auth_teams WHERE id = ${input.team_id}".query_opt<TeamOrgRow>()
     let .Some(.Some(tm_row)) = tm_opt else { fail auth.Error.NotFound }
     if tm_row.org_id != input.org_id {
         fail auth.Error.Forbidden
     }
-    if get_member_roles(input.org_id, input.user_id)?.is_none() {
+    if OrgService.member_roles(input.org_id, input.user_id)?.is_none() {
         fail auth.Error.Forbidden
     }
     let tmid = auth.random_id("tmm")?
@@ -468,32 +683,202 @@ pub fn handle_team_add_member(
     http.Response.json(200, OkEnvelope { ok: true })
 }
 
-pub fn handle_team_remove_member(
+priv fn eval_team_remove_member(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<TeamMemberInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
+    let actor_uid = proof.user().id
+    OrgService.require_admin(actor_uid, input.org_id)?
+    let ts = auth.now_ms()
     if (try sql"DELETE FROM auth_team_members WHERE team_id = ${input.team_id} AND org_id = ${input.org_id} AND user_id = ${input.user_id}".exec()).is_err() {
         fail auth.Error.Internal
     }
-    http.Response.json(200, OkEnvelope { ok: true })
+    if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.None}, updated_at_ms = $ts WHERE user_id = ${input.user_id} AND team_active_id = ${input.team_id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    let ses = proof.session()
+    if actor_uid == input.user_id && ses.ext_value("team", "active_team_id") == .Some(input.team_id) {
+        let next_exts = ses.extensions.clone()
+        auth.set_session_ext(mut next_exts, "team", "active_team_id", .None)
+        let updated_rec = auth.SessionRecord {
+            id: ses.id,
+            user_id: ses.user_id,
+            token_hash: ses.token_hash,
+            expires_at_ms: ses.expires_at_ms,
+            mfa_verified_at_ms: ses.mfa_verified_at_ms,
+            extensions: next_exts,
+            created_at_ms: ses.created_at_ms,
+            updated_at_ms: ts,
+        }
+        return refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
+    }
+    resp
 }
 
-pub fn handle_team_set_active(
+priv fn eval_team_set_active(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<TeamSetActiveInput>(req)?
     let uid = proof.user().id
     let ses = proof.session()
     let tmem_opt: Option<Option<TeamOrgRow>> = try sql"SELECT org_id FROM auth_team_members WHERE team_id = ${input.team_id} AND user_id = $uid".query_opt<TeamOrgRow>()
     let .Some(.Some(tmem)) = tmem_opt else { fail auth.Error.Forbidden }
+    if input.org_id is .Some(explicit_org) {
+        if explicit_org != tmem.org_id {
+            fail auth.Error.Forbidden
+        }
+    }
     let ts = auth.now_ms()
-    if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.Some(input.team_id)}, org_active_id = ${Option<str>.Some(tmem.org_id)}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
+    if (try sql"UPDATE auth_sessions SET team_active_id = ${Option<str>.Some(input.team_id.clone())}, org_active_id = ${Option<str>.Some(tmem.org_id.clone())}, updated_at_ms = $ts WHERE id = ${ses.id}".exec()).is_err() {
         fail auth.Error.Internal
     }
-    http.Response.json(200, OkEnvelope { ok: true })
+    let next_exts = ses.extensions.clone()
+    auth.set_session_ext(mut next_exts, "organization", "active_org_id", .Some(tmem.org_id))
+    auth.set_session_ext(mut next_exts, "team", "active_team_id", .Some(input.team_id))
+    let updated_rec = auth.SessionRecord {
+        id: ses.id,
+        user_id: ses.user_id,
+        token_hash: ses.token_hash,
+        expires_at_ms: ses.expires_at_ms,
+        mfa_verified_at_ms: ses.mfa_verified_at_ms,
+        extensions: next_exts,
+        created_at_ms: ses.created_at_ms,
+        updated_at_ms: ts,
+    }
+    let resp = http.Response.json(200, OkEnvelope { ok: true })
+    refresh_cookie_session_if_needed(move resp, snap, proof, updated_rec, ts)
+}
+
+pub fn team_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "team",
+        depends_on: ["core", "organization"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_teams",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_teams",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "org_id", col_type: .Id, references: fk("auth_organizations", "id") },
+                            auth.ColumnDef { name: "name", col_type: .Text },
+                            auth.ColumnDef { name: "slug", col_type: .Text },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                        uniques: [["org_id", "slug"]],
+                    },
+                    auth.TableDef {
+                        name: "auth_team_members",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "team_id", col_type: .Id, references: fk("auth_teams", "id") },
+                            auth.ColumnDef { name: "org_id", col_type: .Id },
+                            auth.ColumnDef { name: "user_id", col_type: .Id, references: fk("auth_users", "id") },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                        uniques: [["team_id", "user_id"]],
+                    },
+                ],
+                alter_columns: [
+                    auth.AlterColumnDef {
+                        table: "auth_sessions",
+                        column: auth.ColumnDef { name: "team_active_id", col_type: .Id, nullable: true },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn team_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("team", "create", .Post, "/team/create", [auth.req_field("org_id", "string"), auth.req_field("name", "string"), auth.req_field("slug", "string")], [auth.req_field("team", "Team")]),
+        ep("team", "list", .Get, "/team/list", [auth.req_field("org_id", "string")], [auth.req_field("teams", "Team[]")]),
+        ep("team", "addMember", .Post, "/team/add-member", [auth.req_field("org_id", "string"), auth.req_field("team_id", "string"), auth.req_field("user_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("team", "removeMember", .Post, "/team/remove-member", [auth.req_field("org_id", "string"), auth.req_field("team_id", "string"), auth.req_field("user_id", "string")], [auth.req_field("ok", "boolean")]),
+        ep("team", "setActive", .Post, "/team/set-active", [auth.req_field("team_id", "string"), auth.opt_field("org_id", "string")], [auth.req_field("ok", "boolean")]),
+    ]
+}
+
+/// Composable `team` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.7, compile-time `OrgService` dependency).
+pub layer TeamPlugin: auth.Catalog needs {
+    auth.Catalog,
+    OrgService,
+    auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("team")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(team_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = team_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        let out = auth.Catalog.session_ext_columns()
+        out.push(auth.SessionExtColumn {
+            plugin_id: "team",
+            field_name: "active_team_id",
+            db_column: "team_active_id",
+        })
+        out
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = team_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/create") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_create(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Get, "/team/list") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_list(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/add-member") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_add_member(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/remove-member") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_remove_member(snap, req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/team/set-active") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_team_set_active(snap, req)? }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }
 
 @derive(std.Json)
@@ -507,12 +892,12 @@ priv struct RoleCheckInput { pub org_id: str, pub permission: str }
 @derive(Copy, std.Json)
 priv struct RoleCheckOutput { pub allowed: bool }
 
-pub fn handle_role_create(
+priv fn eval_role_create(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<RoleUpsertInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
+    OrgService.require_admin(proof.user().id, input.org_id)?
     let rid = auth.random_id("rol")?
     let ts = auth.now_ms()
     let pjson = std.json.encode(input.permissions)
@@ -526,12 +911,12 @@ pub fn handle_role_create(
     })
 }
 
-pub fn handle_role_update(
+priv fn eval_role_update(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<RoleUpsertInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
+    OrgService.require_admin(proof.user().id, input.org_id)?
     let pjson = std.json.encode(input.permissions)
     let row_opt: Option<Option<OrgRoleRow>> = try sql"UPDATE auth_org_roles SET permissions_json = $pjson WHERE org_id = ${input.org_id} AND name = ${input.name} RETURNING id, org_id, name, permissions_json, created_at_ms".returning_opt<OrgRoleRow>()
     let .Some(.Some(row)) = row_opt else { fail auth.Error.NotFound }
@@ -540,13 +925,13 @@ pub fn handle_role_update(
     })
 }
 
-pub fn handle_role_assign(
+priv fn eval_role_assign(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
+) -> http.Response needs { auth.SignedIn, OrgService, sql.Db } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
     let input = decode_body<RoleAssignInput>(req)?
-    require_org_admin(proof.user().id, input.org_id)?
-    let .Some(existing_roles) = get_member_roles(input.org_id, input.user_id)? else {
+    OrgService.require_admin(proof.user().id, input.org_id)?
+    let .Some(existing_roles) = OrgService.member_roles(input.org_id, input.user_id)? else {
         fail auth.Error.NotFound
     }
     let next_roles: Vec<str> = []
@@ -565,11 +950,109 @@ pub fn handle_role_assign(
     http.Response.json(200, OkEnvelope { ok: true })
 }
 
-pub fn handle_role_check(
+priv fn eval_role_check(
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let actor = auth.authenticate_request(req, true)?
+) -> http.Response needs { auth.ActorContext, OrgService } fails { auth.Error } {
+    let actor = auth.ActorContext.current()
     let input = decode_body<RoleCheckInput>(req)?
-    let allowed = (try require_actor_org_permission(actor, input.org_id, input.permission)).is_ok()
+    let allowed = (try OrgService.require_permission(actor, input.org_id, input.permission)).is_ok()
     http.Response.json(200, RoleCheckOutput { allowed })
+}
+
+pub fn role_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "role",
+        depends_on: ["core", "organization"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "create_org_roles",
+                tables: [
+                    auth.TableDef {
+                        name: "auth_org_roles",
+                        columns: [
+                            auth.ColumnDef { name: "id", col_type: .Id, primary_key: true },
+                            auth.ColumnDef { name: "org_id", col_type: .Id, references: fk("auth_organizations", "id") },
+                            auth.ColumnDef { name: "name", col_type: .Text },
+                            auth.ColumnDef { name: "permissions_json", col_type: .Text },
+                            auth.ColumnDef { name: "created_at_ms", col_type: .Int64 },
+                        ],
+                        uniques: [["org_id", "name"]],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn role_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("role", "create", .Post, "/role/create", [auth.req_field("org_id", "string"), auth.req_field("name", "string"), auth.req_field("permissions", "string[]")], [auth.req_field("role", "Role")]),
+        ep("role", "update", .Post, "/role/update", [auth.req_field("org_id", "string"), auth.req_field("name", "string"), auth.req_field("permissions", "string[]")], [auth.req_field("role", "Role")]),
+        ep("role", "assign", .Post, "/role/assign", [auth.req_field("org_id", "string"), auth.req_field("user_id", "string"), auth.req_field("role", "string")], [auth.req_field("ok", "boolean")]),
+        ep("role", "check", .Post, "/role/check", [auth.req_field("org_id", "string"), auth.req_field("permission", "string")], [auth.req_field("allowed", "boolean")]),
+    ]
+}
+
+/// Composable `role` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.8, compile-time `OrgService` dependency).
+pub layer RolePlugin: auth.Catalog needs {
+    auth.Catalog,
+    OrgService,
+    auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("role")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(role_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = role_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        auth.Catalog.session_ext_columns()
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = role_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/create") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_role_create(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/update") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_role_update(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/assign") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_role_assign(req)? }
+            return .Some(resp)
+        }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/role/check") {
+            let verified = auth.authenticate_verified_actor(snap, req, true)?
+            let resp = provide { auth.ProvidedActor(verified) } { eval_role_check(req)? }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }

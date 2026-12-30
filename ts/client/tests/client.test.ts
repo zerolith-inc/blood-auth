@@ -38,7 +38,7 @@ describe("@zerolith/blood-auth-client", () => {
         seen.push({ url, init });
         if (url.endsWith("/fail")) {
           return new Response(
-            JSON.stringify({ error: "csrf_rejected", message: "Origin mismatch" }),
+            JSON.stringify({ error: { code: "csrf_rejected", message: "Origin mismatch" } }),
             { status: 403 },
           );
         }
@@ -56,7 +56,14 @@ describe("@zerolith/blood-auth-client", () => {
       "https://app.example.test/api/auth/organization/members?org_id=org_1",
     );
 
-    await expect(transport.request("POST", "/fail", {})).rejects.toBeInstanceOf(AuthHttpError);
+    const failPromise = transport.request("POST", "/fail", {});
+    await expect(failPromise).rejects.toBeInstanceOf(AuthHttpError);
+    await expect(failPromise).rejects.toMatchObject({
+      name: "AuthHttpError",
+      status: 403,
+      code: "csrf_rejected",
+      message: "Origin mismatch",
+    });
   });
 
   it("synchronizes SolidJS and React reactive session stores", async () => {

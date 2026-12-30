@@ -1,5 +1,5 @@
-/// Composable `http.App` layer mounting Core (`/api/auth/session`, `/api/auth/sign-out`),
-/// enabled preset plugins (`/api/auth/<plugin>/*`), and protected application routes (`/api/app/*`).
+/// Composable `ProtectedAppRoutes` wrapping `Catalog` layer (`/api/app/*`) and preset `bundle`
+/// definitions (`CoreEpBundle`, `B2bOnlyBundle`, `Full10Bundle`) per `DESIGN.md` §§2.1, 7.
 namespace plugins
 
 @derive(std.Json)
@@ -20,52 +20,8 @@ priv struct ProjectsEnvelope {
     pub action: str,
 }
 
-priv fn has_plugin(enabled: [str], want: str) -> bool {
-    for i in 0..enabled.len() {
-        if enabled[i] == want {
-            return true
-        }
-    }
-    false
-}
-
-priv fn handle_core_get_session(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let actor = auth.authenticate_request(req, true)?
-    match actor {
-        .Session { user, session, .. } => {
-            let view = auth.session_to_view(session, auth.Settings.features())
-            http.Response.json(200, NullableSessionEnvelope {
-                user: .Some(user),
-                session: .Some(view),
-            })
-        },
-        .Anonymous => http.Response.json(200, NullableSessionEnvelope {
-            user: .None,
-            session: .None,
-        }),
-        .ApiKey { .. } => fail auth.Error.Unauthorized,
-    }
-}
-
-priv fn handle_core_sign_out(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_signed_in_db(req)?
-    auth.revoke_session_by_token(proof.raw_token())?
-    let resp = http.Response.json(200, OkEnvelope { ok: true })
-    if proof.via_cookie() {
-        return auth.clear_session_cookies(move resp, auth.Settings.get())
-    }
-    resp
-}
-
-priv fn handle_app_me(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let actor = auth.authenticate_request(req, true)?
-    match actor {
+priv fn eval_app_me() -> http.Response needs { auth.ActorContext } fails { auth.Error } {
+    match auth.ActorContext.current() {
         .Anonymous => fail auth.Error.Unauthorized,
         .Session { user, .. } => http.Response.json(200, MeEnvelope {
             actor: "session",
@@ -80,10 +36,8 @@ priv fn handle_app_me(
     }
 }
 
-priv fn handle_app_step_up(
-    req: http.Request,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let proof = auth.require_step_up_db(req)?
+priv fn eval_app_step_up() -> http.Response needs { auth.StepUp } {
+    let proof = auth.StepUp.current()
     http.Response.json(200, MeEnvelope {
         actor: "step_up",
         user_id: .Some(proof.user().id),
@@ -91,201 +45,108 @@ priv fn handle_app_step_up(
     })
 }
 
-priv fn handle_app_projects(
-    req: http.Request,
+priv fn eval_app_projects(
+    snap: auth.CatalogSnapshot,
+    org_id: str,
     permission: str,
     action: str,
-) -> http.Response needs { auth.Settings, auth.ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { auth.Error } {
-    let .Some(org_id) = req.param(0) else { fail auth.Error.BadRequest }
-    let actor = auth.authenticate_request(req, false)?
-    require_actor_org_permission(actor, org_id, permission)?
-    http.Response.json(200, ProjectsEnvelope { org_id, action: action.clone() })
-}
-
-priv fn dispatch_route(
-    route_id: u32,
-    req: http.Request,
-) -> http.Response needs {
-    auth.Settings,
-    auth.ApiKeyHook,
-    auth.PasswordHasher,
-    auth.AsymmetricVerifier,
-    auth.Mailer,
-    crypto.Crypto,
-    http.Client,
-    sql.Db,
-    std.sys.Clock,
-    std.sys.Random,
-} fails { auth.Error } {
-    match route_id {
-        1 => handle_core_get_session(req)?,
-        2 => handle_core_sign_out(req)?,
-        3 => http.Response.json(200, PublicAppEnvelope { status: "ok" }),
-        4 => handle_app_me(req)?,
-        5 => handle_app_step_up(req)?,
-        6 => handle_app_projects(req, "projects:read", "list")?,
-        7 => handle_app_projects(req, "projects:delete", "delete")?,
-
-        10 => handle_sign_up(req)?,
-        11 => handle_sign_in(req)?,
-        12 => handle_send_verification(req)?,
-        13 => handle_verify_email(req)?,
-        14 => handle_forgot_password(req)?,
-        15 => handle_reset_password(req)?,
-        16 => handle_change_password(req)?,
-
-        20 => handle_oauth_authorize(req)?,
-        21 => handle_oauth_callback(req)?,
-
-        30 => handle_magic_link_send(req)?,
-        31 => handle_magic_link_verify(req)?,
-
-        40 => handle_two_factor_setup(req)?,
-        41 => handle_two_factor_enable(req)?,
-        42 => handle_two_factor_verify_totp(req)?,
-        43 => handle_two_factor_verify_recovery(req)?,
-        44 => handle_two_factor_disable(req)?,
-
-        50 => handle_passkey_register_options(req)?,
-        51 => handle_passkey_register_verify(req)?,
-        52 => handle_passkey_authenticate_options(req)?,
-        53 => handle_passkey_authenticate_verify(req)?,
-        54 => handle_passkey_list(req)?,
-        55 => handle_passkey_delete(req)?,
-
-        60 => handle_org_create(req)?,
-        61 => handle_org_list(req)?,
-        62 => handle_org_set_active(req)?,
-        63 => handle_org_invite(req)?,
-        64 => handle_org_accept_invite(req)?,
-        65 => handle_org_members(req)?,
-        66 => handle_org_remove_member(req)?,
-
-        70 => handle_team_create(req)?,
-        71 => handle_team_list(req)?,
-        72 => handle_team_add_member(req)?,
-        73 => handle_team_remove_member(req)?,
-        74 => handle_team_set_active(req)?,
-
-        80 => handle_role_create(req)?,
-        81 => handle_role_update(req)?,
-        82 => handle_role_assign(req)?,
-        83 => handle_role_check(req)?,
-
-        90 => handle_api_key_create(req)?,
-        91 => handle_api_key_list(req)?,
-        92 => handle_api_key_revoke(req)?,
-        93 => handle_api_key_verify(req)?,
-
-        100 => handle_sso_register(req)?,
-        101 => handle_sso_verify_domain(req)?,
-        102 => handle_sso_authorize(req)?,
-        103 => handle_sso_oidc_callback(req)?,
-        104 => handle_sso_saml_acs(req)?,
-
-        _ => fail auth.Error.NotFound,
+) -> http.Response needs { auth.ActorContext, sql.Db } fails { auth.Error } {
+    if !snap.has_plugin("organization") {
+        fail auth.Error.NotFound
     }
+    require_actor_org_permission(auth.ActorContext.current(), org_id, permission)?
+    http.Response.json(200, ProjectsEnvelope { org_id: org_id.clone(), action: action.clone() })
 }
 
-/// Full HTTP application layer registering Core, enabled plugins, and protected demo endpoints.
-pub layer AuthHttpApp(enabled_plugins: Vec<str>): http.App needs {
+/// Protected sample application routes (`/api/app/*`) mounted as an `auth.Catalog` wrapping layer.
+pub layer ProtectedAppRoutes: auth.Catalog needs {
+    auth.Catalog,
     auth.Settings,
     auth.ApiKeyHook,
-    auth.PasswordHasher,
-    auth.AsymmetricVerifier,
-    auth.Mailer,
     crypto.Crypto,
-    http.Client,
     sql.Db,
     std.sys.Clock,
-    std.sys.Random,
 } {
+    fn plugin_ids() -> Vec<str> { auth.Catalog.plugin_ids() }
+    fn schemas() -> Vec<auth.PluginSchema> { auth.Catalog.schemas() }
+    fn endpoints() -> Vec<auth.EndpointSpec> { auth.Catalog.endpoints() }
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/api/auth/session", 1)?
-        b.add(.Post, "/api/auth/sign-out", 2)?
-        b.add(.Get, "/api/app/public", 3)?
-        b.add(.Get, "/api/app/me", 4)?
-        b.add(.Get, "/api/app/step-up", 5)?
-        b.add(.Get, "/api/app/orgs/{org_id}/projects", 6)?
-        b.add(.Delete, "/api/app/orgs/{org_id}/projects", 7)?
-
-        let en = enabled_plugins.view_of()
-        if has_plugin(en, "email-password") {
-            b.add(.Post, "/api/auth/email-password/sign-up", 10)?
-            b.add(.Post, "/api/auth/email-password/sign-in", 11)?
-            b.add(.Post, "/api/auth/email-password/send-verification", 12)?
-            b.add(.Post, "/api/auth/email-password/verify-email", 13)?
-            b.add(.Post, "/api/auth/email-password/forgot-password", 14)?
-            b.add(.Post, "/api/auth/email-password/reset-password", 15)?
-            b.add(.Post, "/api/auth/email-password/change-password", 16)?
-        }
-        if has_plugin(en, "oauth") {
-            b.add(.Post, "/api/auth/oauth/authorize", 20)?
-            b.add(.Post, "/api/auth/oauth/callback", 21)?
-        }
-        if has_plugin(en, "magic-link") {
-            b.add(.Post, "/api/auth/magic-link/send", 30)?
-            b.add(.Post, "/api/auth/magic-link/verify", 31)?
-        }
-        if has_plugin(en, "two-factor") {
-            b.add(.Post, "/api/auth/two-factor/setup", 40)?
-            b.add(.Post, "/api/auth/two-factor/enable", 41)?
-            b.add(.Post, "/api/auth/two-factor/verify-totp", 42)?
-            b.add(.Post, "/api/auth/two-factor/verify-recovery", 43)?
-            b.add(.Post, "/api/auth/two-factor/disable", 44)?
-        }
-        if has_plugin(en, "passkey") {
-            b.add(.Post, "/api/auth/passkey/register/options", 50)?
-            b.add(.Post, "/api/auth/passkey/register/verify", 51)?
-            b.add(.Post, "/api/auth/passkey/authenticate/options", 52)?
-            b.add(.Post, "/api/auth/passkey/authenticate/verify", 53)?
-            b.add(.Get, "/api/auth/passkey/list", 54)?
-            b.add(.Post, "/api/auth/passkey/delete", 55)?
-        }
-        if has_plugin(en, "organization") {
-            b.add(.Post, "/api/auth/organization/create", 60)?
-            b.add(.Get, "/api/auth/organization/list", 61)?
-            b.add(.Post, "/api/auth/organization/set-active", 62)?
-            b.add(.Post, "/api/auth/organization/invite", 63)?
-            b.add(.Post, "/api/auth/organization/accept-invite", 64)?
-            b.add(.Get, "/api/auth/organization/members", 65)?
-            b.add(.Post, "/api/auth/organization/remove-member", 66)?
-        }
-        if has_plugin(en, "team") {
-            b.add(.Post, "/api/auth/team/create", 70)?
-            b.add(.Get, "/api/auth/team/list", 71)?
-            b.add(.Post, "/api/auth/team/add-member", 72)?
-            b.add(.Post, "/api/auth/team/remove-member", 73)?
-            b.add(.Post, "/api/auth/team/set-active", 74)?
-        }
-        if has_plugin(en, "role") {
-            b.add(.Post, "/api/auth/role/create", 80)?
-            b.add(.Post, "/api/auth/role/update", 81)?
-            b.add(.Post, "/api/auth/role/assign", 82)?
-            b.add(.Post, "/api/auth/role/check", 83)?
-        }
-        if has_plugin(en, "api-key") {
-            b.add(.Post, "/api/auth/api-key/create", 90)?
-            b.add(.Get, "/api/auth/api-key/list", 91)?
-            b.add(.Post, "/api/auth/api-key/revoke", 92)?
-            b.add(.Post, "/api/auth/api-key/verify", 93)?
-        }
-        if has_plugin(en, "sso") {
-            b.add(.Post, "/api/auth/sso/register", 100)?
-            b.add(.Post, "/api/auth/sso/verify-domain", 101)?
-            b.add(.Post, "/api/auth/sso/authorize", 102)?
-            b.add(.Post, "/api/auth/sso/oidc/callback", 103)?
-            b.add(.Post, "/api/auth/sso/saml/acs", 104)?
-        }
+        auth.Catalog.routes(mut b)?
+        b.add(.Get, "/api/app/public", auth.route_key(.Get, "/api/app/public"))?
+        b.add(.Get, "/api/app/me", auth.route_key(.Get, "/api/app/me"))?
+        b.add(.Get, "/api/app/step-up", auth.route_key(.Get, "/api/app/step-up"))?
+        b.add(.Get, "/api/app/orgs/{org_id}/projects", auth.route_key(.Get, "/api/app/orgs/{org_id}/projects"))?
+        b.add(.Delete, "/api/app/orgs/{org_id}/projects", auth.route_key(.Delete, "/api/app/orgs/{org_id}/projects"))?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) {
-            return answer
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.route_key(.Get, "/api/app/public") {
+            return .Some(http.Response.json(200, PublicAppEnvelope { status: "ok" }))
         }
-        match try dispatch_route(req.route_id(), req) {
-            .Ok(resp) => resp,
-            .Err(err) => auth.error_response(err),
+        if route_id == auth.route_key(.Get, "/api/app/me") {
+            let verified = auth.authenticate_verified_actor(snap, req, true)?
+            let resp = provide { auth.ProvidedActor(verified) } { eval_app_me()? }
+            return .Some(resp)
         }
+        if route_id == auth.route_key(.Get, "/api/app/step-up") {
+            let step_up = auth.require_step_up_db(snap, req)?
+            let resp = provide { auth.ProvidedStepUp(step_up) } { eval_app_step_up() }
+            return .Some(resp)
+        }
+        let r_proj_get = auth.route_key(.Get, "/api/app/orgs/{org_id}/projects")
+        let r_proj_del = auth.route_key(.Delete, "/api/app/orgs/{org_id}/projects")
+        if route_id == r_proj_get || route_id == r_proj_del {
+            let .Some(org_id) = req.param(0) else { fail auth.Error.BadRequest }
+            let perm = if route_id == r_proj_get { "projects:read" } else { "projects:delete" }
+            let act = if route_id == r_proj_get { "list" } else { "delete" }
+            let verified = auth.authenticate_verified_actor(snap, req, false)?
+            let resp = provide { auth.ProvidedActor(verified) } {
+                eval_app_projects(snap, org_id, perm, act)?
+            }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
     }
+}
+
+/// Minimal Core + `email-password` composition bundle (`core_ep`).
+pub bundle CoreEpBundle = {
+    auth.NoApiKeyHook,
+    auth.Core,
+    EmailPasswordPlugin,
+    ProtectedAppRoutes,
+}
+
+/// B2B multi-tenant RBAC + API key + SSO composition bundle (`b2b_only`).
+pub bundle B2bOnlyBundle = {
+    LiveApiKeyHook,
+    OrgLive,
+    auth.Core,
+    EmailPasswordPlugin,
+    OrganizationPlugin,
+    TeamPlugin,
+    RolePlugin,
+    ApiKeyPlugin,
+    SsoPlugin,
+    ProtectedAppRoutes,
+}
+
+/// Full 10-plugin composition bundle (`full_10`).
+pub bundle Full10Bundle = {
+    LiveApiKeyHook,
+    OrgLive,
+    auth.Core,
+    EmailPasswordPlugin,
+    OAuthPlugin,
+    MagicLinkPlugin,
+    TwoFactorPlugin,
+    PasskeyPlugin,
+    OrganizationPlugin,
+    TeamPlugin,
+    RolePlugin,
+    ApiKeyPlugin,
+    SsoPlugin,
+    ProtectedAppRoutes,
 }

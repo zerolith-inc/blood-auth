@@ -1,6 +1,7 @@
 /// Session & single-use verification storage, `__Host-` Cookie formatting, Confused-Deputy header
-/// precedence (`X-API-Key` > `Authorization: Bearer` > `Cookie`), CSRF `Origin` validation, and
-/// live DB-verified `SignedInProof` / `StepUpProof` guards (`pkg/auth`).
+/// precedence (`X-API-Key` > `Authorization: Bearer` > `Cookie`), CSRF `Origin` validation,
+/// live DB-verified `ActorContext` / `SignedIn` / `StepUp` guards, and base `Core` / `CatalogApp`
+/// layers (`pkg/auth`).
 namespace auth
 
 @derive(sql.Row)
@@ -34,6 +35,34 @@ pub struct VerificationRow {
     pub target_id: Option<str>,
     pub payload_json: Option<str>,
     pub expires_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CoreSessionEnvelope {
+    pub user: Option<User>,
+    pub session: Option<SessionView>,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct CoreOkEnvelope {
+    pub ok: bool,
+}
+
+priv fn is_valid_sql_ident(ident: str) -> bool {
+    if ident.is_empty() {
+        return false
+    }
+    let first = ident.byte(0)
+    if !((first >= 'a' && first <= 'z') || first == '_') {
+        return false
+    }
+    for i in 1..ident.len() {
+        let b = ident.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
 }
 
 pub fn session_token_cookie_name(config: Config) -> str {
@@ -102,14 +131,14 @@ pub fn parse_cookie_value(cookie_hdr: str, want_name: str) -> Option<str> {
 }
 
 pub fn create_session(
+    snap: CatalogSnapshot,
     user: User,
     mfa_verified_at_ms: Option<i64>,
-    active_org_id: Option<str>,
+    initial_extensions: Map<str, Map<str, Option<str>>>,
     ip_addr: Option<str> = .None,
     ua: Option<str> = .None,
 ) -> (str, SessionRecord, SessionView) needs { Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
     let config = Settings.get()
-    let feats = Settings.features()
     let ts = now_ms()
     let exp = ts + config.session_ttl_ms
     let sid = random_id("ses")?
@@ -119,9 +148,20 @@ pub fn create_session(
     if (try sql"INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, ip_address, user_agent, mfa_verified_at_ms, created_at_ms, updated_at_ms) VALUES($sid, $uid, $tok_hash, $exp, $ip_addr, $ua, $mfa_verified_at_ms, $ts, $ts)".exec()).is_err() {
         fail Error.Internal
     }
-    if feats.org && active_org_id is .Some(oid) {
-        if (try sql"UPDATE auth_sessions SET org_active_id = $oid WHERE id = $sid".exec()).is_err() {
+    let cols = snap.session_ext_columns.view_of()
+    let normalized = normalize_session_extensions(initial_extensions, cols)
+    for i in 0..cols.len() {
+        let col = cols[i].clone()
+        if !is_valid_sql_ident(col.db_column) {
             fail Error.Internal
+        }
+        if normalized.lookup(col.plugin_id) is .Some(inner) {
+            if inner.lookup(col.field_name) is .Some(.Some(col_val)) {
+                let col_ident = col.db_column
+                if (try sql"UPDATE auth_sessions SET ${sql.unsafe_raw(col_ident)} = $col_val WHERE id = $sid".exec()).is_err() {
+                    fail Error.Internal
+                }
+            }
         }
     }
     let rec = SessionRecord {
@@ -130,44 +170,41 @@ pub fn create_session(
         token_hash: tok_hash,
         expires_at_ms: exp,
         mfa_verified_at_ms,
-        org_active_id: if feats.org { active_org_id.clone() } else { .None },
-        team_active_id: .None,
+        extensions: normalized,
         created_at_ms: ts,
         updated_at_ms: ts,
     }
-    let view = session_to_view(rec, feats)
+    let view = session_to_view(rec, cols)
     (raw_tok, rec, view)
 }
 
 pub fn lookup_session_db(
+    snap: CatalogSnapshot,
     raw_token: str,
     current_ms: i64,
-) -> Option<(User, SessionRecord)> needs { Settings, sql.Db } fails { Error } {
+) -> Option<(User, SessionRecord)> needs { sql.Db } fails { Error } {
     if raw_token.is_empty() {
         return .None
     }
-    let feats = Settings.features()
     let tok_hash = sha256_str_hex(raw_token)
     let .Ok(found) = (try sql"SELECT s.id AS ses_id, s.user_id AS user_id, s.token_hash AS token_hash, s.expires_at_ms AS expires_at_ms, s.mfa_verified_at_ms AS mfa_verified_at_ms, s.created_at_ms AS ses_created_at_ms, s.updated_at_ms AS ses_updated_at_ms, u.email AS email, u.email_normalized AS email_normalized, u.email_verified AS email_verified, u.name AS name, u.image AS image, u.created_at_ms AS usr_created_at_ms, u.updated_at_ms AS usr_updated_at_ms FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id WHERE s.token_hash = $tok_hash AND s.expires_at_ms > $current_ms".query_opt<BaseSessionJoinRow>()) else {
         fail Error.Internal
     }
     let .Some(row) = found else { return .None }
     let sid = row.ses_id.clone()
-    let org_active: Option<str> = if feats.org {
-        match try sql"SELECT org_active_id AS val FROM auth_sessions WHERE id = $sid".query_opt<OptStrRow>() {
+    let cols = snap.session_ext_columns.view_of()
+    let exts: Map<str, Map<str, Option<str>>> = Map.new()
+    for i in 0..cols.len() {
+        let col = cols[i].clone()
+        if !is_valid_sql_ident(col.db_column) {
+            fail Error.Internal
+        }
+        let col_ident = col.db_column
+        let col_val: Option<str> = match try sql"SELECT ${sql.unsafe_raw(col_ident)} AS val FROM auth_sessions WHERE id = $sid".query_opt<OptStrRow>() {
             .Ok(.Some(v)) => v.val,
             _ => .None,
         }
-    } else {
-        .None
-    }
-    let team_active: Option<str> = if feats.team {
-        match try sql"SELECT team_active_id AS val FROM auth_sessions WHERE id = $sid".query_opt<OptStrRow>() {
-            .Ok(.Some(v)) => v.val,
-            _ => .None,
-        }
-    } else {
-        .None
+        set_session_ext(mut exts, col.plugin_id, col.field_name, col_val)
     }
     let user = User {
         id: row.user_id.clone(),
@@ -185,8 +222,7 @@ pub fn lookup_session_db(
         token_hash: row.token_hash,
         expires_at_ms: row.expires_at_ms,
         mfa_verified_at_ms: row.mfa_verified_at_ms,
-        org_active_id: org_active,
-        team_active_id: team_active,
+        extensions: exts,
         created_at_ms: row.ses_created_at_ms,
         updated_at_ms: row.ses_updated_at_ms,
     }
@@ -296,6 +332,7 @@ pub fn query_has_fresh(req: http.Request) -> bool {
 
 /// Confused-Deputy request authenticator (`X-API-Key` > `Authorization: Bearer` > `Cookie`, zero fallback).
 pub fn authenticate_request(
+    snap: CatalogSnapshot,
     req: http.Request,
     allow_cookie_cache: bool,
 ) -> Actor needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
@@ -310,7 +347,7 @@ pub fn authenticate_request(
         let .Some(raw_bearer) = req.bearer() else {
             fail Error.Unauthorized
         }
-        let .Some((user, ses)) = lookup_session_db(raw_bearer, ts)? else {
+        let .Some((user, ses)) = lookup_session_db(snap, raw_bearer, ts)? else {
             fail Error.Unauthorized
         }
         return .Session {
@@ -339,22 +376,14 @@ pub fn authenticate_request(
         let data_name = session_data_cookie_name(config)
         if parse_cookie_value(cookie_hdr, data_name) is .Some(raw_cache) {
             if open_cookie_cache(config, data_name, raw_cookie_tok, raw_cache, ts) is .Some(cached) {
-                let org_active: Option<str> = match cached.session.plugins.organization {
-                    .Some(o) => o.active_org_id,
-                    .None => .None,
-                }
-                let team_active: Option<str> = match cached.session.plugins.team {
-                    .Some(t) => t.active_team_id,
-                    .None => .None,
-                }
+                let norm_exts = normalize_session_extensions(cached.session.plugins, snap.session_ext_columns.view_of())
                 let rec = SessionRecord {
                     id: cached.session.id,
                     user_id: cached.session.user_id,
                     token_hash: sha256_str_hex(raw_cookie_tok),
                     expires_at_ms: cached.session.expires_at_ms,
                     mfa_verified_at_ms: cached.session.mfa_verified_at_ms,
-                    org_active_id: org_active,
-                    team_active_id: team_active,
+                    extensions: norm_exts,
                     created_at_ms: cached.cached_at_ms,
                     updated_at_ms: cached.cached_at_ms,
                 }
@@ -369,7 +398,7 @@ pub fn authenticate_request(
         }
     }
 
-    let .Some((user, ses)) = lookup_session_db(raw_cookie_tok, ts)? else {
+    let .Some((user, ses)) = lookup_session_db(snap, raw_cookie_tok, ts)? else {
         return .Anonymous
     }
     .Session {
@@ -381,11 +410,21 @@ pub fn authenticate_request(
     }
 }
 
+/// Mints an unforgeable `VerifiedActor` proof for `ProvidedActor` (`ActorContext`).
+pub fn authenticate_verified_actor(
+    snap: CatalogSnapshot,
+    req: http.Request,
+    allow_cookie_cache: bool,
+) -> VerifiedActor needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
+    mint_verified_actor(authenticate_request(snap, req, allow_cookie_cache)?)
+}
+
 /// Requires a DB-backed (non-cached) live user session and mints an unforgeable `SignedInProof`.
 pub fn require_signed_in_db(
+    snap: CatalogSnapshot,
     req: http.Request,
 ) -> SignedInProof needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
-    let actor = authenticate_request(req, false)?
+    let actor = authenticate_request(snap, req, false)?
     match actor {
         .Session { user, session, raw_token, via_cookie, .. } => {
             mint_signed_in(user, session, raw_token, via_cookie)
@@ -396,9 +435,10 @@ pub fn require_signed_in_db(
 
 /// Requires a DB-backed live session with recent MFA/Passkey verification within `step_up_max_age_ms`.
 pub fn require_step_up_db(
+    snap: CatalogSnapshot,
     req: http.Request,
 ) -> StepUpProof needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } fails { Error } {
-    let signed_in = require_signed_in_db(req)?
+    let signed_in = require_signed_in_db(snap, req)?
     let config = Settings.get()
     let ts = now_ms()
     let ses = signed_in.session()
@@ -409,4 +449,94 @@ pub fn require_step_up_db(
         fail Error.Forbidden
     }
     mint_step_up(move signed_in, mfa_ts)
+}
+
+priv fn eval_core_get_session(snap: CatalogSnapshot) -> http.Response needs { ActorContext } fails { Error } {
+    match ActorContext.current() {
+        .Session { user, session, .. } => {
+            let view = session_to_view(session, snap.session_ext_columns.view_of())
+            http.Response.json(200, CoreSessionEnvelope {
+                user: .Some(user),
+                session: .Some(view),
+            })
+        },
+        .Anonymous => http.Response.json(200, CoreSessionEnvelope {
+            user: .None,
+            session: .None,
+        }),
+        .ApiKey { .. } => fail Error.Unauthorized,
+    }
+}
+
+priv fn eval_core_sign_out() -> http.Response needs { SignedIn, Settings, sql.Db } fails { Error } {
+    let proof = SignedIn.current()
+    revoke_session_by_token(proof.raw_token())?
+    let resp = http.Response.json(200, CoreOkEnvelope { ok: true })
+    if proof.via_cookie() {
+        return clear_session_cookies(move resp, Settings.get())
+    }
+    resp
+}
+
+/// Base `Catalog` layer providing the `core` schema and `/api/auth/{session,sign-out,manifest}` (`DESIGN.md` §2.1).
+pub layer Core: Catalog needs { Settings, ApiKeyHook, crypto.Crypto, sql.Db, std.sys.Clock } {
+    fn plugin_ids() -> Vec<str> { [] }
+    fn schemas() -> Vec<PluginSchema> { [core_schema()] }
+    fn endpoints() -> Vec<EndpointSpec> { [] }
+    fn session_ext_columns() -> Vec<SessionExtColumn> { [] }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/auth/session", route_key(.Get, "/api/auth/session"))?
+        b.add(.Post, "/api/auth/sign-out", route_key(.Post, "/api/auth/sign-out"))?
+        b.add(.Get, "/api/auth/manifest", route_key(.Get, "/api/auth/manifest"))?
+    }
+
+    fn dispatch(snap: CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { Error } {
+        if route_id == route_key(.Get, "/api/auth/session") {
+            let verified = authenticate_verified_actor(snap, req, true)?
+            let resp = provide { ProvidedActor(verified) } {
+                eval_core_get_session(snap)?
+            }
+            return .Some(resp)
+        }
+        if route_id == route_key(.Post, "/api/auth/sign-out") {
+            let proof = require_signed_in_db(snap, req)?
+            let resp = provide { ProvidedSignedIn(proof) } {
+                eval_core_sign_out()?
+            }
+            return .Some(resp)
+        }
+        if route_id == route_key(.Get, "/api/auth/manifest") {
+            if !Settings.get().expose_manifest {
+                fail Error.NotFound
+            }
+            let manifest = build_manifest("/api/auth", snap.plugin_ids, snap.session_ext_columns, snap.endpoints)?
+            return .Some(http.Response.json(200, manifest))
+        }
+        .None
+    }
+}
+
+/// Mounts any composed `auth.Catalog` bundle as an `http.App` (`DESIGN.md` §2.1).
+pub layer CatalogApp: http.App needs { Catalog } {
+    let snap: CatalogSnapshot = catalog_snapshot()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        Catalog.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            if answer.header("Allow") is .Some(allow) {
+                return error_json_status(405, "method_not_allowed", "method_not_allowed").with_header("Allow", allow)
+            }
+            return error_response(.NotFound)
+        }
+        let rid = req.route_id()
+        match try Catalog.dispatch(snap, rid, req) {
+            .Ok(.Some(resp)) => resp,
+            .Ok(.None) => error_response(.NotFound),
+            .Err(err) => error_response(err),
+        }
+    }
 }

@@ -1,6 +1,8 @@
-/// Official `magic-link` (`send`, atomic single-use `verify`) and `oauth` (`authorize` PKCE S256,
-/// `callback` with atomic single-use `state`, `id_token` JWS verification, unverified-email
-/// account-takeover defense, and AES-256-GCM encrypted token storage) plugins.
+/// Official `magic-link` (`send`, atomic single-use `verify` with 2FA handoff) and `oauth`
+/// (`authorize` PKCE S256 with `/api/auth/oauth/callback/{provider}` default redirect,
+/// `POST /oauth/callback` + `GET /oauth/callback/{provider}` with atomic single-use `state`,
+/// `id_token` JWS verification, unverified-email account-takeover defense, and AES-256-GCM
+/// encrypted token storage) wrapping `Catalog` plugins.
 namespace plugins
 
 @derive(std.Json)
@@ -29,6 +31,7 @@ pub fn handle_magic_link_send(
 }
 
 pub fn handle_magic_link_verify(
+    snap: auth.CatalogSnapshot,
     req: http.Request,
 ) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<MagicLinkVerifyInput>(req)?
@@ -58,7 +61,58 @@ pub fn handle_magic_link_verify(
         },
         .None => create_user_record(email_norm, email_norm, true)?,
     }
-    issue_session_response(200, user, .None, .None)?
+    issue_session_or_2fa_challenge(snap, 200, user)?
+}
+
+pub fn magic_link_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("magicLink", "send", .Post, "/magic-link/send", [auth.req_field("email", "string"), auth.opt_field("redirect_uri", "string")], [auth.req_field("sent", "boolean")]),
+        ep("magicLink", "verify", .Post, "/magic-link/verify", [auth.req_field("token", "string")], session_resp_fields()),
+    ]
+}
+
+/// Composable `magic-link` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.3).
+pub layer MagicLinkPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.Mailer,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("magic-link")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(auth.PluginSchema { id: "magic-link", depends_on: ["core"], migrations: [] })
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = magic_link_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        auth.Catalog.session_ext_columns()
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = magic_link_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/magic-link/send") { return .Some(handle_magic_link_send(req)?) }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/magic-link/verify") { return .Some(handle_magic_link_verify(snap, req)?) }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }
 
 @derive(std.Json)
@@ -157,7 +211,7 @@ pub fn handle_oauth_authorize(
     let state_hash = auth.sha256_str_hex(raw_state)
     let redir = match input.redirect_uri {
         .Some(u) => u,
-        .None => "${config.base_url}/api/auth/oauth/callback",
+        .None => "${config.base_url}/api/auth/oauth/callback/${prov.id}",
     }
     let scope_str = match input.scopes {
         .Some(sc) => if sc.is_empty() { "openid email profile" } else { std.text.join(sc, " ") },
@@ -222,10 +276,13 @@ pub fn verify_ed25519_oidc_id_token(
     claims
 }
 
-pub fn handle_oauth_callback(
-    req: http.Request,
+priv fn complete_oauth_callback(
+    snap: auth.CatalogSnapshot,
+    input: OAuthCallbackInput,
 ) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    let input = decode_body<OAuthCallbackInput>(req)?
+    if input.provider.is_empty() || input.code.is_empty() || input.state.is_empty() {
+        fail auth.Error.BadRequest
+    }
     let config = auth.Settings.get()
     let .Some(prov) = find_oauth_provider(config, input.provider) else {
         fail auth.Error.NotFound
@@ -241,13 +298,13 @@ pub fn handle_oauth_callback(
     let .Some(state_str) = state_str_opt else { fail auth.Error.Unauthorized }
     let st_opt: Option<StoredOAuthState> = try std.json.decode<StoredOAuthState>(state_str)
     let .Some(st) = st_opt else { fail auth.Error.Unauthorized }
-    if st.provider != prov.id {
+    if st.provider != prov.id || prov.token_url.is_empty() {
         fail auth.Error.Unauthorized
     }
 
     let tok_req = http.ClientRequest.post(prov.token_url).with_json(TokenExchangeRequest {
         grant_type: "authorization_code",
-        code: input.code,
+        code: input.code.clone(),
         client_id: prov.client_id.clone(),
         client_secret: prov.client_secret.clone(),
         redirect_uri: st.redirect_uri,
@@ -280,7 +337,25 @@ pub fn handle_oauth_callback(
         tok_resp.expires_in,
         tok_resp.scope,
     )?
-    issue_session_response(200, user, .None, .None)?
+    issue_session_response(snap, 200, user, .None, .None)?
+}
+
+pub fn handle_oauth_callback(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<OAuthCallbackInput>(req)?
+    complete_oauth_callback(snap, input)?
+}
+
+pub fn handle_oauth_get_callback(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let .Some(provider) = req.param(0) else { fail auth.Error.BadRequest }
+    let .Some(code) = query_param(req, "code") else { fail auth.Error.BadRequest }
+    let .Some(state) = query_param(req, "state") else { fail auth.Error.BadRequest }
+    complete_oauth_callback(snap, OAuthCallbackInput { provider, code, state })?
 }
 
 pub fn upsert_oauth_account_and_user(
@@ -351,4 +426,57 @@ pub fn upsert_oauth_account_and_user(
         },
     }
     user
+}
+
+pub fn oauth_endpoints() -> Vec<auth.EndpointSpec> {
+    [
+        ep("oauth", "authorize", .Post, "/oauth/authorize", [auth.req_field("provider", "string"), auth.opt_field("redirect_uri", "string"), auth.opt_field("scopes", "string[]")], [auth.req_field("authorization_url", "string"), auth.req_field("state", "string")]),
+        ep("oauth", "callback", .Post, "/oauth/callback", [auth.req_field("provider", "string"), auth.req_field("code", "string"), auth.req_field("state", "string")], session_resp_fields()),
+    ]
+}
+
+/// Composable `oauth` wrapping `Catalog` layer (`DESIGN.md` §§2.1, 5.2).
+pub layer OAuthPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    crypto.Crypto,
+    http.Client,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("oauth")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(auth.PluginSchema { id: "oauth", depends_on: ["core"], migrations: [] })
+        out
+    }
+
+    fn endpoints() -> Vec<auth.EndpointSpec> {
+        let specs = oauth_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        auth.Catalog.session_ext_columns()
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = oauth_endpoints()
+        auth.register_endpoint_specs(mut b, "/api/auth", specs.view_of())?
+        b.add(.Get, "/api/auth/oauth/callback/{provider}", auth.route_key(.Get, "/api/auth/oauth/callback/{provider}"))?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/oauth/authorize") { return .Some(handle_oauth_authorize(req)?) }
+        if route_id == auth.endpoint_route_key("/api/auth", .Post, "/oauth/callback") { return .Some(handle_oauth_callback(snap, req)?) }
+        if route_id == auth.route_key(.Get, "/api/auth/oauth/callback/{provider}") { return .Some(handle_oauth_get_callback(snap, req)?) }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
 }
