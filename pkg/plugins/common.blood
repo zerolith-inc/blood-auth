@@ -39,6 +39,16 @@ priv struct TwoFactorFlagRow {
     pub two_factor_enabled: bool,
 }
 
+@derive(Copy, sql.Row)
+priv struct AdminFlagRow {
+    pub is_admin: bool,
+}
+
+@derive(Copy, sql.Row)
+priv struct CountRow {
+    pub cnt: i64,
+}
+
 pub fn fk(table: str, column: str) -> Option<auth.FkRef> {
     .Some(auth.FkRef { table: table.clone(), column: column.clone() })
 }
@@ -161,26 +171,71 @@ pub fn find_user_by_id(user_id: str) -> Option<auth.User> needs { sql.Db } fails
     }
 }
 
-pub fn create_user_record(
+pub fn percent_encode_component(val: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, val, .Component)
+    out
+}
+
+pub fn build_action_mail_url(base_or_target: str, token: str) -> str {
+    let sep = if base_or_target.contains("?") { "&" } else { "?" }
+    "$base_or_target${sep}token=${percent_encode_component(token)}"
+}
+
+pub fn is_safe_return_to_url(config: auth.Config, raw_target: str) -> bool {
+    if raw_target.is_empty() || raw_target.contains("\\") {
+        return false
+    }
+    for i in 0..raw_target.len() {
+        let b = raw_target.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    if raw_target.starts_with("/") {
+        return !raw_target.starts_with("//")
+    }
+    for i in 0..config.trusted_origins.len() {
+        let orig = config.trusted_origins[i].trim()
+        if !orig.is_empty() {
+            if raw_target == orig
+                || raw_target.starts_with("$orig/")
+                || raw_target.starts_with("$orig?")
+                || raw_target.starts_with("$orig#")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn insert_user_record(
     email: str,
     name: str,
     email_verified: bool,
-) -> auth.User needs { sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    source: str,
+    allow_internal_email: bool,
+) -> auth.User needs { auth.AuthHooks, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let trimmed = email.trim()
     let norm = auth.normalize_email(trimmed)
     if norm.is_empty() || !norm.contains("@") {
         fail auth.Error.BadRequest
     }
+    if !allow_internal_email && auth.is_internal_synthetic_email(norm) {
+        fail auth.Error.BadRequest
+    }
+    let display = if name.trim().is_empty() { trimmed.clone() } else { name.trim() }
+    auth.AuthHooks.before_user_create(trimmed, display, source)?
     let ts = auth.now_ms()
     let uid = auth.random_id("usr")?
-    let display = if name.trim().is_empty() { trimmed.clone() } else { name.trim() }
     let img: Option<str> = .None
     match try sql"INSERT INTO auth_users(id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms) VALUES($uid, $trimmed, $norm, $email_verified, $display, $img, $ts, $ts)".exec() {
         .Ok(_) => {},
         .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
         .Err(_) => fail auth.Error.Internal,
     }
-    auth.User {
+    let created = auth.User {
         id: uid,
         email: trimmed,
         email_normalized: norm,
@@ -190,6 +245,68 @@ pub fn create_user_record(
         created_at_ms: ts,
         updated_at_ms: ts,
     }
+    auth.AuthHooks.after_user_create(created, source)?
+    created
+}
+
+pub fn create_user_record(
+    email: str,
+    name: str,
+    email_verified: bool,
+    source: str = "direct",
+) -> auth.User needs { auth.AuthHooks, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    insert_user_record(email, name, email_verified, source, false)?
+}
+
+pub fn create_internal_user_record(
+    email: str,
+    name: str,
+    source: str,
+) -> auth.User needs { auth.AuthHooks, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    insert_user_record(email, name, false, source, true)?
+}
+
+pub fn count_user_interactive_credentials(
+    snap: auth.CatalogSnapshot,
+    user_id: str,
+) -> i64 needs { sql.Db } fails { auth.Error } {
+    let acc_opt: Option<Option<CountRow>> = try sql"SELECT COUNT(*) AS cnt FROM auth_accounts WHERE user_id = $user_id".query_opt<CountRow>()
+    let .Some(.Some(acc_row)) = acc_opt else { fail auth.Error.Internal }
+    let total = acc_row.cnt
+    if snap.has_plugin("passkey") {
+        let pk_opt: Option<Option<CountRow>> = try sql"SELECT COUNT(*) AS cnt FROM auth_passkeys WHERE user_id = $user_id".query_opt<CountRow>()
+        let .Some(.Some(pk_row)) = pk_opt else { fail auth.Error.Internal }
+        total += pk_row.cnt
+    }
+    total
+}
+
+pub fn user_is_system_admin(
+    snap: auth.CatalogSnapshot,
+    config: auth.Config,
+    user: auth.User,
+) -> bool needs { sql.Db } {
+    for i in 0..config.admin_user_ids.len() {
+        if config.admin_user_ids[i].trim() == user.id {
+            return true
+        }
+    }
+    if user.email_verified {
+        for i in 0..config.admin_emails.len() {
+            if auth.normalize_email(config.admin_emails[i]) == user.email_normalized {
+                return true
+            }
+        }
+    }
+    if snap.has_plugin("admin") {
+        let row_opt: Option<Option<AdminFlagRow>> = try sql"SELECT is_admin FROM auth_users WHERE id = ${user.id}".query_opt<AdminFlagRow>()
+        if row_opt is .Some(.Some(r)) {
+            if r.is_admin {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Reclaims a pre-registered unverified local account upon trusted email ownership proof
@@ -201,6 +318,9 @@ pub fn reclaim_unverified_user_on_verified_login(
     snap: auth.CatalogSnapshot,
     existing: auth.User,
 ) -> auth.User needs { sql.Db, std.sys.Clock } fails { auth.Error } {
+    if auth.is_user_disabled(existing.id.clone())? {
+        fail auth.Error.Forbidden
+    }
     if existing.email_verified {
         return existing.clone()
     }
@@ -282,11 +402,19 @@ pub fn issue_session_response_with_cookies(
     mfa_verified_at_ms: Option<i64>,
     active_org_id: Option<str>,
     set_browser_cookies: bool,
-) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    req_meta: auth.RequestMeta = auth.RequestMeta {},
+) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let config = auth.Settings.get()
     let ts = auth.now_ms()
     let exts = initial_org_extensions(active_org_id)
-    let (raw_tok, _rec, view) = auth.create_session(snap, user, mfa_verified_at_ms, exts)?
+    let (raw_tok, _rec, view) = auth.create_session(
+        snap,
+        user,
+        mfa_verified_at_ms,
+        exts,
+        req_meta.ip_address,
+        req_meta.user_agent,
+    )?
     let body = SessionEnvelope {
         user: user.clone(),
         session: view.clone(),
@@ -305,8 +433,9 @@ pub fn issue_session_response(
     user: auth.User,
     mfa_verified_at_ms: Option<i64>,
     active_org_id: Option<str>,
-) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
-    issue_session_response_with_cookies(snap, status, user, mfa_verified_at_ms, active_org_id, true)?
+    req_meta: auth.RequestMeta = auth.RequestMeta {},
+) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    issue_session_response_with_cookies(snap, status, user, mfa_verified_at_ms, active_org_id, true, req_meta)?
 }
 
 pub fn user_has_two_factor_enabled(user_id: str) -> bool needs { sql.Db } fails { auth.Error } {
@@ -318,13 +447,17 @@ pub fn user_has_two_factor_enabled(user_id: str) -> bool needs { sql.Db } fails 
     }
 }
 
-/// Checks `two_factor_enabled` when `two-factor` is composed into `Catalog`, issuing a `pending_2fa`
-/// challenge instead of a full session (`DESIGN.md` §§5.1, 5.3).
+/// Checks `disabled` and `two_factor_enabled` when `two-factor` is composed into `Catalog`,
+/// issuing a `pending_2fa` challenge instead of a full session (`DESIGN.md` §§5.1, 5.3).
 pub fn issue_session_or_2fa_challenge(
     snap: auth.CatalogSnapshot,
     status: u16,
     user: auth.User,
-) -> http.Response needs { auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    req_meta: auth.RequestMeta = auth.RequestMeta {},
+) -> http.Response needs { auth.Settings, auth.AuthHooks, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    if auth.is_user_disabled(user.id.clone())? {
+        fail auth.Error.Forbidden
+    }
     if snap.has_plugin("two-factor") {
         let uid = user.id.clone()
         if user_has_two_factor_enabled(uid)? {
@@ -341,7 +474,7 @@ pub fn issue_session_or_2fa_challenge(
             })
         }
     }
-    issue_session_response(snap, status, user, .None, .None)?
+    issue_session_response(snap, status, user, .None, .None, req_meta)?
 }
 
 /// Re-seals `__Host-auth.session_data` after mutating session state so subsequent cached `GET /session`

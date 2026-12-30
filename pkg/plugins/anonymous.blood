@@ -1,0 +1,208 @@
+/// Official `anonymous` wrapping `Catalog` plugin (`signIn` guest session issuance with
+/// non-routable `@anon.blood-auth.internal` synthetic email and `linkEmail` in-place upgrade
+/// preserving `user.id` while rotating sessions).
+namespace auth.plugins
+
+@derive(std.Json)
+priv struct AnonymousSignInInput {
+    pub name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AnonymousLinkEmailInput {
+    pub email: str,
+    pub password: str,
+    pub name: Option<str> = .None,
+}
+
+@derive(Copy, sql.Row)
+priv struct AnonymousFlagRow {
+    pub is_anonymous: bool,
+}
+
+pub fn user_is_anonymous_guest(snap: auth.CatalogSnapshot, user_id: str) -> bool needs { sql.Db } fails { auth.Error } {
+    if !snap.has_plugin("anonymous") {
+        return false
+    }
+    let row_opt: Option<Option<AnonymousFlagRow>> = try sql"SELECT is_anonymous FROM auth_users WHERE id = $user_id".query_opt<AnonymousFlagRow>()
+    match row_opt {
+        .Some(.Some(r)) => r.is_anonymous,
+        .Some(.None) => false,
+        .None => fail auth.Error.Internal,
+    }
+}
+
+pub fn handle_anonymous_sign_in(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.Settings, auth.AuthHooks, auth.RateLimitHook, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let input = decode_body<AnonymousSignInInput>(req)?
+    let config = auth.Settings.get()
+    let ts = auth.now_ms()
+    let meta = auth.extract_request_meta(config, req)
+    let rl_key = meta.ip_address ?? "anonymous"
+    auth.RateLimitHook.check("anonymous.sign_in", rl_key, ts)?
+
+    let guest_tag = auth.random_id("guest")?
+    let synth_email = "$guest_tag@anon.blood-auth.internal"
+    let display = match input.name {
+        .Some(n) => if n.trim().is_empty() { "Guest" } else { n.trim() },
+        .None => "Guest",
+    }
+    let user = create_internal_user_record(synth_email, display, "anonymous")?
+    if (try sql"UPDATE auth_users SET is_anonymous = ${true} WHERE id = ${user.id}".exec()).is_err() {
+        fail auth.Error.Internal
+    }
+    issue_session_response(snap, 201, user, .None, .None, meta)?
+}
+
+priv fn eval_anonymous_link_email(
+    snap: auth.CatalogSnapshot,
+    req: http.Request,
+) -> http.Response needs { auth.SignedIn, auth.Settings, auth.AuthHooks, auth.PasswordHasher, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+    let proof = auth.SignedIn.current()
+    if proof.session().ext_value("admin", "impersonated_by").is_some() {
+        fail auth.Error.Forbidden
+    }
+    let input = decode_body<AnonymousLinkEmailInput>(req)?
+    let cur_user = proof.user()
+    let uid = cur_user.id.clone()
+    if !user_is_anonymous_guest(snap.clone(), uid.clone())? {
+        fail auth.Error.Conflict
+    }
+    let trimmed = input.email.trim()
+    let norm = auth.normalize_email(trimmed)
+    if norm.is_empty() || !norm.contains("@") || auth.is_internal_synthetic_email(norm) {
+        fail auth.Error.BadRequest
+    }
+    if input.password.is_empty() {
+        fail auth.Error.BadRequest
+    }
+    let phc = hash_user_password(input.password)?
+    let next_name = match input.name {
+        .Some(n) => if n.trim().is_empty() { cur_user.name.clone() } else { n.trim() },
+        .None => if cur_user.name == "Guest" { trimmed.clone() } else { cur_user.name.clone() },
+    }
+    auth.AuthHooks.before_user_create(trimmed.clone(), next_name.clone(), "anonymous_upgrade")?
+    let ts = auth.now_ms()
+    match try sql"UPDATE auth_users SET email = $trimmed, email_normalized = $norm, email_verified = ${false}, name = $next_name, is_anonymous = ${false}, updated_at_ms = $ts WHERE id = $uid AND is_anonymous = ${true}".exec() {
+        .Ok(rows) => if rows != 1 { fail auth.Error.Conflict },
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    let aid = auth.random_id("acc")?
+    let opt_phc: Option<str> = .Some(phc)
+    let none_str: Option<str> = .None
+    let none_i64: Option<i64> = .None
+    match try sql"INSERT INTO auth_accounts(id, user_id, provider_id, account_id, password_hash, access_token_enc, refresh_token_enc, access_token_expires_at_ms, scope, created_at_ms, updated_at_ms) VALUES($aid, $uid, ${"credential"}, $uid, $opt_phc, $none_str, $none_str, $none_i64, $none_str, $ts, $ts)".exec() {
+        .Ok(_) => {},
+        .Err(sql.Error.UniqueViolation) => fail auth.Error.Conflict,
+        .Err(_) => fail auth.Error.Internal,
+    }
+    auth.revoke_all_user_sessions(uid.clone())?
+    let upgraded_user = auth.User {
+        id: uid,
+        email: trimmed,
+        email_normalized: norm,
+        email_verified: false,
+        name: next_name,
+        image: cur_user.image,
+        created_at_ms: cur_user.created_at_ms,
+        updated_at_ms: ts,
+    }
+    let config = auth.Settings.get()
+    let meta = auth.extract_request_meta(config.clone(), req)
+    let (new_tok, _rec, view) = auth.create_session(snap, upgraded_user.clone(), .None, proof.session().extensions, meta.ip_address, meta.user_agent)?
+    let resp = http.Response.json(200, SessionEnvelope {
+        user: upgraded_user.clone(),
+        session: view.clone(),
+        token: new_tok.clone(),
+    })
+    if !proof.via_cookie() {
+        return resp
+    }
+    auth.attach_session_cookies(move resp, config, new_tok, upgraded_user, view, ts)
+}
+
+pub fn anonymous_schema() -> auth.PluginSchema {
+    auth.PluginSchema {
+        id: "anonymous",
+        depends_on: ["core"],
+        migrations: [
+            auth.MigrationStep {
+                version: 1,
+                name: "add_users_is_anonymous",
+                alter_columns: [
+                    auth.AlterColumnDef {
+                        table: "auth_users",
+                        column: auth.ColumnDef {
+                            name: "is_anonymous",
+                            col_type: .Bool,
+                            nullable: false,
+                            default_bool: .Some(false),
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn anonymous_endpoints() -> Vec<auth.PluginEndpoint> {
+    [
+        ep("anonymous", "signIn", .Post, "/anonymous/sign-in", [auth.opt_field("name", "string")], session_resp_fields()),
+        ep("anonymous", "linkEmail", .Post, "/anonymous/link-email", [auth.req_field("email", "string"), auth.req_field("password", "string"), auth.opt_field("name", "string")], session_resp_fields()),
+    ]
+}
+
+/// Composable `anonymous` wrapping `Catalog` layer (`DESIGN.md` §5.14).
+pub layer AnonymousPlugin: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    auth.AuthHooks,
+    auth.RateLimitHook,
+    auth.PasswordHasher,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn plugin_ids() -> Vec<str> {
+        let ids = auth.Catalog.plugin_ids()
+        ids.push("anonymous")
+        ids
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let out = auth.Catalog.schemas()
+        out.push(anonymous_schema())
+        out
+    }
+
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
+        let specs = anonymous_endpoints()
+        append_specs(auth.Catalog.endpoints(), specs.view_of())
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        let specs = anonymous_endpoints()
+        auth.register_plugin_endpoints(mut b, "/api/auth", specs.view_of())?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.endpoint_id_key("anonymous.signIn") {
+            return .Some(handle_anonymous_sign_in(snap, req)?)
+        }
+        if route_id == auth.endpoint_id_key("anonymous.linkEmail") {
+            let proof = auth.require_signed_in_db(snap, req)?
+            let resp = provide { auth.ProvidedSignedIn(proof) } { eval_anonymous_link_email(snap, req)? }
+            return .Some(resp)
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}

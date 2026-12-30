@@ -27,6 +27,20 @@ priv struct OptStrRow {
     pub val: Option<str>,
 }
 
+@derive(Copy, sql.Row)
+priv struct UserDisabledRow {
+    pub disabled: bool,
+}
+
+pub fn is_user_disabled(user_id: str) -> bool needs { sql.Db } fails { Error } {
+    let res: Option<Option<UserDisabledRow>> = try sql"SELECT disabled FROM auth_users WHERE id = $user_id".query_opt<UserDisabledRow>()
+    match res {
+        .Some(.Some(row)) => row.disabled,
+        .Some(.None) => true,
+        .None => fail Error.Internal,
+    }
+}
+
 @derive(sql.Row, Eq, Show)
 pub struct VerificationRow {
     pub id: str,
@@ -77,18 +91,35 @@ pub fn oauth_state_cookie_name(config: Config) -> str {
     if config.allow_insecure_http { "auth.oauth_state" } else { "__Host-auth.oauth_state" }
 }
 
+pub fn attach_oauth_state_cookie_mode(
+    move resp: http.Response,
+    config: Config,
+    binding_token: str,
+    cross_site_post: bool,
+) -> http.Response {
+    let cname = oauth_state_cookie_name(config)
+    resp.with_added_header("Set-Cookie", format_set_cookie_samesite(config, cname, binding_token, 600, cross_site_post))
+}
+
 pub fn attach_oauth_state_cookie(
     move resp: http.Response,
     config: Config,
     binding_token: str,
 ) -> http.Response {
+    attach_oauth_state_cookie_mode(move resp, config, binding_token, false)
+}
+
+pub fn clear_oauth_state_cookie_mode(
+    move resp: http.Response,
+    config: Config,
+    cross_site_post: bool,
+) -> http.Response {
     let cname = oauth_state_cookie_name(config)
-    resp.with_added_header("Set-Cookie", format_set_cookie(config, cname, binding_token, 600))
+    resp.with_added_header("Set-Cookie", format_set_cookie_samesite(config, cname, "", 0, cross_site_post))
 }
 
 pub fn clear_oauth_state_cookie(move resp: http.Response, config: Config) -> http.Response {
-    let cname = oauth_state_cookie_name(config)
-    resp.with_added_header("Set-Cookie", format_set_cookie(config, cname, "", 0))
+    clear_oauth_state_cookie_mode(move resp, config, false)
 }
 
 /// Enforces RFC 6749 §10.12 browser binding on OAuth / SSO-OIDC redirect callbacks.
@@ -116,13 +147,25 @@ pub fn verify_oauth_state_cookie(
     }
 }
 
-pub fn format_set_cookie(config: Config, name: str, value: str, max_age_sec: i64) -> str {
+pub fn format_set_cookie_samesite(
+    config: Config,
+    name: str,
+    value: str,
+    max_age_sec: i64,
+    cross_site_post: bool,
+) -> str {
     let attrs = if config.allow_insecure_http {
         "HttpOnly; SameSite=Lax; Path=/; Max-Age=${max_age_sec}"
+    } else if cross_site_post {
+        "HttpOnly; Secure; SameSite=None; Path=/; Max-Age=${max_age_sec}"
     } else {
         "HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${max_age_sec}"
     }
     "$name=$value; $attrs"
+}
+
+pub fn format_set_cookie(config: Config, name: str, value: str, max_age_sec: i64) -> str {
+    format_set_cookie_samesite(config, name, value, max_age_sec, false)
 }
 
 pub fn attach_session_cookies(
@@ -180,9 +223,12 @@ pub fn create_session(
     initial_extensions: Map<str, Map<str, Option<str>>>,
     ip_addr: Option<str> = .None,
     ua: Option<str> = .None,
-) -> (str, SessionRecord, SessionView) needs { Settings, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+) -> (str, SessionRecord, SessionView) needs { Settings, AuthHooks, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
     let config = Settings.get()
     validate_config(config)?
+    if is_user_disabled(user.id.clone())? {
+        fail Error.Forbidden
+    }
     let ts = now_ms()
     let exp = ts + config.session_ttl_ms
     let sid = random_id("ses")?
@@ -219,6 +265,7 @@ pub fn create_session(
         updated_at_ms: ts,
     }
     let view = session_to_view(rec, cols)
+    AuthHooks.after_session_create(user, view.clone())?
     (raw_tok, rec, view)
 }
 
@@ -231,7 +278,7 @@ pub fn lookup_session_db(
         return .None
     }
     let tok_hash = sha256_str_hex(raw_token)
-    let .Ok(found) = (try sql"SELECT s.id AS ses_id, s.user_id AS user_id, s.token_hash AS token_hash, s.expires_at_ms AS expires_at_ms, s.mfa_verified_at_ms AS mfa_verified_at_ms, s.created_at_ms AS ses_created_at_ms, s.updated_at_ms AS ses_updated_at_ms, u.email AS email, u.email_normalized AS email_normalized, u.email_verified AS email_verified, u.name AS name, u.image AS image, u.created_at_ms AS usr_created_at_ms, u.updated_at_ms AS usr_updated_at_ms FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id WHERE s.token_hash = $tok_hash AND s.expires_at_ms > $current_ms".query_opt<BaseSessionJoinRow>()) else {
+    let .Ok(found) = (try sql"SELECT s.id AS ses_id, s.user_id AS user_id, s.token_hash AS token_hash, s.expires_at_ms AS expires_at_ms, s.mfa_verified_at_ms AS mfa_verified_at_ms, s.created_at_ms AS ses_created_at_ms, s.updated_at_ms AS ses_updated_at_ms, u.email AS email, u.email_normalized AS email_normalized, u.email_verified AS email_verified, u.name AS name, u.image AS image, u.created_at_ms AS usr_created_at_ms, u.updated_at_ms AS usr_updated_at_ms FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id WHERE s.token_hash = $tok_hash AND s.expires_at_ms > $current_ms AND u.disabled = ${false}".query_opt<BaseSessionJoinRow>()) else {
         fail Error.Internal
     }
     let .Some(row) = found else { return .None }
@@ -478,7 +525,8 @@ pub fn require_signed_in_db(
     }
 }
 
-/// Requires a DB-backed live session with recent MFA/Passkey verification within `step_up_max_age_ms`.
+/// Requires a DB-backed live session with recent MFA/Passkey verification within `step_up_max_age_ms`
+/// and no active `blocks_step_up` session extension (such as admin impersonation).
 pub fn require_step_up_db(
     snap: CatalogSnapshot,
     req: http.Request,
@@ -488,6 +536,12 @@ pub fn require_step_up_db(
     validate_config(config)?
     let ts = now_ms()
     let ses = signed_in.session()
+    for i in 0..snap.session_ext_columns.len() {
+        let col = snap.session_ext_columns[i].clone()
+        if col.blocks_step_up && ses.ext_value(col.plugin_id, col.field_name).is_some() {
+            fail Error.Forbidden
+        }
+    }
     let .Some(mfa_ts) = ses.mfa_verified_at_ms else {
         fail Error.Forbidden
     }

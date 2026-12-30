@@ -14,6 +14,10 @@ pub fn official_plugin_ids() -> Vec<str> {
         "role",
         "api-key",
         "sso",
+        "account",
+        "email-otp",
+        "admin",
+        "anonymous",
     ]
 }
 
@@ -54,7 +58,7 @@ priv fn filter_selected_endpoints(
     out
 }
 
-/// Resolves an optional `preset` (`core_ep`, `b2b_only`, `full_10`) or explicit `plugins` list into
+/// Resolves an optional `preset` (`core_ep`, `b2b_only`, `full_14`) or explicit `plugins` list into
 /// validated official plugin IDs, enforcing plugin dependency closure (`organization`).
 pub fn resolve_plugin_selection(preset_opt: Option<str>, plugins: [str]) -> Vec<str> fails { auth.Error } {
     if preset_opt.is_some() && !plugins.is_empty() {
@@ -79,14 +83,14 @@ pub fn resolve_plugin_selection(preset_opt: Option<str>, plugins: [str]) -> Vec<
         }
         return selected
     }
-    let preset = preset_opt ?? "full_10"
+    let preset = preset_opt ?? "full_14"
     if preset == "core_ep" {
         return ["email-password"]
     }
     if preset == "b2b_only" {
         return ["email-password", "organization", "team", "role", "api-key", "sso"]
     }
-    if preset == "full_10" {
+    if preset == "full_14" {
         return official_plugin_ids()
     }
     fail auth.Error.BadRequest
@@ -114,6 +118,10 @@ priv bundle CatalogStack = {
     auth.plugins.RolePlugin,
     auth.plugins.ApiKeyPlugin,
     auth.plugins.SsoPlugin,
+    auth.plugins.AccountPlugin,
+    auth.plugins.EmailOtpPlugin,
+    auth.plugins.AdminPlugin,
+    auth.plugins.AnonymousPlugin,
 }
 
 /// Projects `CatalogStack` down to `selected` plugin IDs in a single monomorphized layer stack.
@@ -187,6 +195,7 @@ priv layer SelectedCatalog(selected: Vec<str>): auth.Catalog needs { auth.Catalo
         auth.register_plugin_endpoints(mut b, "/api/auth", active_eps.view_of())?
         if list_contains(sel, "oauth") {
             b.add(.Get, "/api/auth/oauth/callback/{provider}", auth.route_key(.Get, "/api/auth/oauth/callback/{provider}"))?
+            b.add(.Post, "/api/auth/oauth/callback/{provider}", auth.route_key(.Post, "/api/auth/oauth/callback/{provider}"))?
         }
         if list_contains(sel, "sso") {
             b.add(.Get, "/api/auth/sso/oidc/callback", auth.route_key(.Get, "/api/auth/sso/oidc/callback"))?
@@ -220,6 +229,8 @@ pub fn run_with_selected_plugins(
     std.sys.Clock,
     std.sys.Random,
     auth.Settings,
+    auth.AuthHooks,
+    auth.RateLimitHook,
     auth.Mailer,
     auth.PasswordHasher,
     auth.AsymmetricVerifier,
@@ -272,6 +283,8 @@ pub fn selected_catalog_schemas(
         provide {
             auth.FileMailer(""),
             auth.StaticConfig(auth.Config {}),
+            auth.NoAuthHooks,
+            auth.NoRateLimitHook,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig {}),
             sql.sqlite.Memory,
@@ -303,6 +316,8 @@ pub fn selected_catalog_manifest(
         provide {
             auth.FileMailer(""),
             auth.StaticConfig(auth.Config {}),
+            auth.NoAuthHooks,
+            auth.NoRateLimitHook,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig {}),
             sql.sqlite.Memory,

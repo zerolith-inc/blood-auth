@@ -28,11 +28,12 @@ pub shareable service PasswordHasher {
     fn verify(password: [u8], phc: str) -> PasswordVerify fails { CryptoError }
 }
 
-/// Shareable asymmetric signature verifier (`ES256`, `RS256`, `PS256`).
+/// Shareable asymmetric signature verifier and PKCS#8 ES256 signer (`ES256`, `RS256`, `PS256`).
 pub shareable service AsymmetricVerifier {
     fn verify_es256(pub_key: [u8], msg: [u8], sig: [u8]) -> bool
     fn verify_rs256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool
     fn verify_ps256(n: [u8], e: [u8], msg: [u8], sig: [u8]) -> bool
+    fn sign_es256_pkcs8(pkcs8_pem: [u8], msg: [u8]) -> [u8; 64] fails { CryptoError }
 }
 
 @derive(Copy, Eq, Show)
@@ -98,53 +99,26 @@ pub fn error_response(err: Error, message: str = "") -> http.Response {
     error_json_status(error_status(err), error_code(err), message)
 }
 
-/// Shareable outbound transactional mail service (`email_verify`, `password_reset`, `magic_link`, `org_invite`).
-pub shareable service Mailer {
-    fn send(kind: str, to: str, token: str) fails { Error }
-}
-
-@derive(std.Json)
-priv struct OutboxLine {
-    pub kind: str,
-    pub to: str,
-    pub token: str,
-}
-
-/// JSONL file outbox `Mailer` layer appending one JSON object per sent message.
-pub layer FileMailer(outbox_path: str): Mailer needs { std.sys.Fs } {
-    let lock: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
-
-    fn send(kind: str, to: str, token: str) fails { Error } {
-        if outbox_path.is_empty() {
-            return
-        }
-        let line = std.json.encode(OutboxLine {
-            kind: kind.clone(),
-            to: to.clone(),
-            token: token.clone(),
-        })
-        std.sync.Mutex.with(lock, { mut _cnt =>
-            let read_opt: Option<str> = try std.sys.Fs.read_text(outbox_path)
-            let existing = read_opt ?? ""
-            let out = existing
-            out.push(line)
-            out.push("\n")
-            if (try std.sys.write_text(outbox_path, out)).is_err() {
-                fail Error.Internal
-            }
-        })
-    }
-}
-
 @derive(std.Json, Eq, Show)
 pub struct OAuthProviderConfig {
     pub id: str = "",
+    pub preset: str = "",
+    pub mode: str = "",
+    pub response_mode: str = "",
+    pub token_auth_method: str = "",
+    pub default_scopes: Vec<str> = [],
     pub issuer: str = "",
     pub client_id: str = "",
     pub client_secret: str = "",
     pub authorize_url: str = "",
     pub token_url: str = "",
     pub jwks_url: str = "",
+    pub userinfo_url: str = "",
+    pub emails_url: str = "",
+    pub microsoft_tenant: str = "",
+    pub apple_team_id: str = "",
+    pub apple_key_id: str = "",
+    pub apple_private_key_pem: str = "",
     pub ed25519_public_key_hex: str = "",
 }
 
@@ -160,12 +134,57 @@ pub struct Config {
     pub rp_id: str = "app.example.test",
     pub rp_origin: str = "https://app.example.test",
     pub mail_outbox_path: str = "",
+    pub hook_log_path: str = "",
+    pub trusted_ip_header: str = "",
+    pub signup_blocked_domains: Vec<str> = [],
+    pub rate_limit_auth_max: i64 = 0,
+    pub rate_limit_auth_window_ms: i64 = 60_000,
+    pub admin_emails: Vec<str> = [],
+    pub admin_user_ids: Vec<str> = [],
     pub require_email_verification: bool = false,
     pub expose_manifest: bool = false,
     pub allow_insecure_http: bool = false,
     pub allow_loopback_http_idp: bool = false,
     pub api_key_prefix: str = "zrl_",
     pub oauth_providers: Vec<OAuthProviderConfig> = [],
+}
+
+@derive(Eq, Show)
+pub struct RequestMeta {
+    pub ip_address: Option<str> = .None,
+    pub user_agent: Option<str> = .None,
+}
+
+pub fn extract_request_meta(config: Config, req: http.Request) -> RequestMeta {
+    let ua: Option<str> = match req.header("User-Agent") {
+        .Some(raw_ua) => {
+            let trimmed = raw_ua.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+    let ip: Option<str> = if config.trusted_ip_header.trim().is_empty() {
+        .None
+    } else {
+        match req.header(config.trusted_ip_header.trim()) {
+            .Some(raw_hdr) => {
+                let parts = raw_hdr.split(",")
+                let cand = if parts.is_empty() { "" } else { parts[0].trim() }
+                if !cand.is_empty() && http.parse_ip(cand).is_some() {
+                    .Some(cand)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    }
+    RequestMeta { ip_address: ip, user_agent: ua }
+}
+
+pub fn is_internal_synthetic_email(email: str) -> bool {
+    let norm = normalize_email(email)
+    norm.ends_with(".blood-auth.internal")
 }
 
 pub shareable service Settings {
@@ -195,6 +214,7 @@ pub struct SessionExtColumn {
     pub plugin_id: str,
     pub field_name: str,
     pub db_column: str,
+    pub blocks_step_up: bool = false,
 }
 
 /// Normalizes a plugin ID (`"audit-log"`) to its runtime `session.plugins` wire & TypeScript property key (`"audit_log"`).

@@ -118,6 +118,8 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         auth.StaticConfig(auth.Config {}),
         sql.sqlite.Memory,
         auth.NoApiKeyHook,
+        auth.NoAuthHooks,
+        auth.NoRateLimitHook,
         auth.Core,
         EmailPasswordPlugin,
         TwoFactorPlugin,
@@ -129,12 +131,49 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         assert ts_union.contains("readonly two_factor_required: true; readonly challenge_token: string;")
         assert ts_union.contains("readonly two_factor_required?: false;")
     }
+
+    // First-party OAuth preset constructors & Microsoft `{tenantid}` / Apple `form_post` helpers
+    let goog = normalize_oauth_provider(oauth_google("gid", "gsec"))?
+    assert goog.mode == "oidc" && goog.issuer == "https://accounts.google.com"
+    let gh = normalize_oauth_provider(oauth_github("ghid", "ghsec"))?
+    assert gh.mode == "oauth2_userinfo" && gh.emails_url == "https://api.github.com/user/emails"
+    let ms = normalize_oauth_provider(oauth_microsoft("msid", "mssec", "organizations"))?
+    assert ms.microsoft_tenant == "organizations"
+    assert (try validate_microsoft_tid_issuer(
+        "organizations",
+        ms.issuer,
+        "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+        .Some("11111111-2222-3333-4444-555555555555"),
+    )).is_ok()
+    assert (try validate_microsoft_tid_issuer(
+        "organizations",
+        ms.issuer,
+        "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+        .Some("9188040d-6c67-4c5b-b112-36a304b66dad"),
+    )).is_err()
+    let ap = normalize_oauth_provider(oauth_apple(AppleOAuthOptions {
+        client_id: "com.example.app",
+        team_id: "TEAM1",
+        key_id: "KEY1",
+        private_key_pem: "pem",
+    }))?
+    assert ap.response_mode == "form_post"
+    assert extract_apple_form_user_name("{\"name\":{\"firstName\":\"Ada\",\"lastName\":\"Lovelace\"}}") == .Some("Ada Lovelace")
+    let disc = normalize_oauth_provider(oauth_discord("did", "dsec"))?
+    assert disc.mode == "oauth2_userinfo"
+    let fb = normalize_oauth_provider(oauth_facebook("fbid", "fbsec"))?
+    assert fb.mode == "oauth2_userinfo"
+    let xp = normalize_oauth_provider(oauth_x("xid", "xsec"))?
+    assert xp.token_auth_method == "client_secret_basic"
 }
 
 priv layer NoopAsymmetric: auth.AsymmetricVerifier {
     fn verify_es256(_pub_key: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
     fn verify_rs256(_n: [u8], _e: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
     fn verify_ps256(_n: [u8], _e: [u8], _msg: [u8], _sig: [u8]) -> bool { false }
+    fn sign_es256_pkcs8(_pkcs8_pem: [u8], _msg: [u8]) -> [u8; 64] fails { auth.CryptoError } {
+        fail auth.CryptoError.Backend
+    }
 }
 
 priv fn response_body_str(resp: http.Response) -> str fails { std.Malformed } {
@@ -240,7 +279,7 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         auth.FileMailer(""),
         auth.StaticConfig(cfg),
         sql.sqlite.Memory,
-        Full10Bundle,
+        Full14Bundle,
         TestActorProbe,
         auth.CatalogApp,
     } {

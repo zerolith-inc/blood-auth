@@ -1,0 +1,162 @@
+/// Lifecycle `AuthHooks` (`before_user_create`, `after_user_create`, `after_session_create`,
+/// `before_user_delete`, `after_user_delete`) and endpoint `RateLimitHook` services (`pkg/auth`).
+namespace auth
+
+/// Composable authentication lifecycle hooks (`DESIGN.md` §2.2).
+pub shareable service AuthHooks {
+    fn before_user_create(email: str, name: str, source: str) fails { Error }
+    fn after_user_create(user: User, source: str) fails { Error }
+    fn after_session_create(user: User, session: SessionView) fails { Error }
+    fn before_user_delete(user: User) fails { Error }
+    fn after_user_delete(user_id: str) fails { Error }
+}
+
+/// Default zero-overhead no-op `AuthHooks` layer.
+pub layer NoAuthHooks: AuthHooks {
+    fn before_user_create(_email: str, _name: str, _source: str) fails { Error } {}
+    fn after_user_create(_user: User, _source: str) fails { Error } {}
+    fn after_session_create(_user: User, _session: SessionView) fails { Error } {}
+    fn before_user_delete(_user: User) fails { Error } {}
+    fn after_user_delete(_user_id: str) fails { Error } {}
+}
+
+@derive(std.Json)
+priv struct HookLogEntry {
+    pub event: str,
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub email: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub source: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub session_id: Option<str> = .None,
+}
+
+priv fn append_hook_log(
+    lock: std.sync.Mutex<u64>,
+    path: str,
+    entry: HookLogEntry,
+) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() {
+        return
+    }
+    let line = std.json.encode(entry)
+    std.sync.Mutex.with(lock, { mut _cnt =>
+        let read_opt: Option<str> = try std.sys.Fs.read_text(path)
+        let out = read_opt ?? ""
+        out.push(line)
+        out.push("\n")
+        if (try std.sys.write_text(path, out)).is_err() {
+            fail Error.Internal
+        }
+    })
+}
+
+/// Config-driven `AuthHooks` layer enforcing `Config.signup_blocked_domains` and optional JSONL `hook_log_path`.
+pub layer ConfiguredAuthHooks: AuthHooks needs { Settings, std.sys.Fs } {
+    let lock: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn before_user_create(email: str, _name: str, source: str) fails { Error } {
+        let cfg = Settings.get()
+        let norm = normalize_email(email)
+        if !is_internal_synthetic_email(norm) && !cfg.signup_blocked_domains.is_empty() {
+            if (try norm.find("@")) is .Ok(at_pos) {
+                let dom = norm[at_pos + 1..norm.len()].clone()
+                for i in 0..cfg.signup_blocked_domains.len() {
+                    if normalize_email(cfg.signup_blocked_domains[i]) == dom {
+                        fail Error.Forbidden
+                    }
+                }
+            }
+        }
+        append_hook_log(lock, cfg.hook_log_path, HookLogEntry {
+            event: "before_user_create",
+            email: .Some(norm),
+            source: .Some(source.clone()),
+        })?
+    }
+
+    fn after_user_create(user: User, source: str) fails { Error } {
+        let cfg = Settings.get()
+        append_hook_log(lock, cfg.hook_log_path, HookLogEntry {
+            event: "after_user_create",
+            user_id: .Some(user.id.clone()),
+            email: .Some(user.email.clone()),
+            source: .Some(source.clone()),
+        })?
+    }
+
+    fn after_session_create(user: User, session: SessionView) fails { Error } {
+        let cfg = Settings.get()
+        append_hook_log(lock, cfg.hook_log_path, HookLogEntry {
+            event: "after_session_create",
+            user_id: .Some(user.id.clone()),
+            session_id: .Some(session.id.clone()),
+        })?
+    }
+
+    fn before_user_delete(user: User) fails { Error } {
+        let cfg = Settings.get()
+        append_hook_log(lock, cfg.hook_log_path, HookLogEntry {
+            event: "before_user_delete",
+            user_id: .Some(user.id.clone()),
+            email: .Some(user.email.clone()),
+        })?
+    }
+
+    fn after_user_delete(user_id: str) fails { Error } {
+        let cfg = Settings.get()
+        append_hook_log(lock, cfg.hook_log_path, HookLogEntry {
+            event: "after_user_delete",
+            user_id: .Some(user_id.clone()),
+        })?
+    }
+}
+
+/// Composable endpoint rate-limiting hook (`DESIGN.md` §2.2).
+pub shareable service RateLimitHook {
+    fn check(operation: str, subject_key: str, now_ms: i64) fails { Error }
+}
+
+/// Default no-op `RateLimitHook` layer.
+pub layer NoRateLimitHook: RateLimitHook {
+    fn check(_operation: str, _subject_key: str, _now_ms: i64) fails { Error } {}
+}
+
+/// In-memory token-bucket `RateLimitHook` layer backed by `pkg/ratelimit` and `Config.rate_limit_auth_max`.
+pub layer MemoryRateLimitHook: RateLimitHook needs { Settings } {
+    let buckets: std.sync.Mutex<Map<str, ratelimit.Limiter>> = std.sync.Mutex.new<Map<str, ratelimit.Limiter>>(Map.new())
+
+    fn check(operation: str, subject_key: str, now_ms: i64) fails { Error } {
+        let cfg = Settings.get()
+        if cfg.rate_limit_auth_max <= 0 {
+            return
+        }
+        let win_ms = if cfg.rate_limit_auth_window_ms <= 0 { 60_000i64 } else { cfg.rate_limit_auth_window_ms }
+        let max_req = cfg.rate_limit_auth_max.to_u64()
+        let now_ns = (if now_ms < 0 { 0u64 } else { now_ms.to_u64() }) * 1_000_000
+        let key = "$operation|$subject_key"
+        let allowed = std.sync.Mutex.with(buckets, { mut bmap =>
+            if bmap.lookup(key.clone()) is .Some(existing) {
+                let lim = existing
+                let ok = lim.allow(now_ns)
+                bmap.insert(key.clone(), lim)
+                ok
+            } else {
+                if bmap.len() >= 16_384 {
+                    bmap.clear()
+                }
+                let rate_opt: Option<ratelimit.Rate> = try ratelimit.Rate.per_period(max_req, win_ms.to_u64() * 1_000_000)
+                let rate = rate_opt ?? ratelimit.Rate.zero()
+                let lim = ratelimit.Limiter.new(ratelimit.Config { rate, burst: max_req })
+                let ok = lim.allow(now_ns)
+                bmap.insert(key.clone(), lim)
+                ok
+            }
+        })
+        if !allowed {
+            fail Error.RateLimited
+        }
+    }
+}

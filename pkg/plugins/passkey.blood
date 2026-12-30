@@ -280,7 +280,7 @@ pub fn handle_passkey_authenticate_options() -> http.Response needs { auth.Setti
 pub fn handle_passkey_authenticate_verify(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { auth.Settings, auth.AuthHooks, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let input = decode_body<AuthVerifyInput>(req)?
     let config = auth.Settings.get()
 
@@ -338,7 +338,8 @@ pub fn handle_passkey_authenticate_verify(
         fail auth.Error.Unauthorized
     }
     let mfa_ts: Option<i64> = if uv { .Some(ts) } else { .None }
-    issue_session_response(snap, 200, user, mfa_ts, .None)?
+    let meta = auth.extract_request_meta(config, req)
+    issue_session_response(snap, 200, user, mfa_ts, .None, meta)?
 }
 
 /// WebAuthn Level 2/3 §7.2 step 21: synced non-counting authenticators report `0 -> 0`;
@@ -361,10 +362,18 @@ priv fn eval_passkey_list() -> http.Response needs { auth.SignedIn, sql.Db } fai
     http.Response.json(200, PasskeyListOutput { passkeys: rows })
 }
 
-priv fn eval_passkey_delete(req: http.Request) -> http.Response needs { auth.StepUp, sql.Db } fails { auth.Error } {
+priv fn eval_passkey_delete(snap: auth.CatalogSnapshot, req: http.Request) -> http.Response needs { auth.StepUp, sql.Db } fails { auth.Error } {
     let step_up = auth.StepUp.current()
     let input = decode_body<PasskeyDeleteInput>(req)?
     let uid = step_up.user().id
+    let exists_opt: Option<Option<StoredPasskeyRow>> = try sql"SELECT id, user_id, credential_id, public_key_cose, alg, sign_count FROM auth_passkeys WHERE id = ${input.id} AND user_id = $uid".query_opt<StoredPasskeyRow>()
+    if exists_opt is .Some(.Some(_)) {
+        if count_user_interactive_credentials(snap, uid.clone())? <= 1 {
+            fail auth.Error.Conflict
+        }
+    } else {
+        fail auth.Error.NotFound
+    }
     if (try sql"DELETE FROM auth_passkeys WHERE id = ${input.id} AND user_id = $uid".exec()).is_err() {
         fail auth.Error.Internal
     }
@@ -418,6 +427,7 @@ pub layer PasskeyPlugin: auth.Catalog needs {
     auth.Catalog,
     auth.Settings,
     auth.ApiKeyHook,
+    auth.AuthHooks,
     auth.AsymmetricVerifier,
     crypto.Crypto,
     sql.Db,
@@ -482,7 +492,7 @@ pub layer PasskeyPlugin: auth.Catalog needs {
         if route_id == auth.endpoint_id_key("passkey.delete") {
             let step_up = auth.require_step_up_db(snap, req)?
             let resp = provide { auth.ProvidedStepUp(step_up) } {
-                eval_passkey_delete(req)?
+                eval_passkey_delete(snap, req)?
             }
             return .Some(resp)
         }

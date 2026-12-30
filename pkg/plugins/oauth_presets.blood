@@ -1,0 +1,327 @@
+/// First-party OAuth 2.0 / OIDC provider presets (`google`, `github`, `microsoft`, `apple`,
+/// `discord`, `facebook`, `x`), Microsoft `{tenantid}` GUID issuer verification, and Apple `.p8`
+/// PKCS#8 ES256 `client_secret` JWT signing (`pkg/plugins`, pure Blood with zero FFI).
+namespace auth.plugins
+
+pub struct AppleOAuthOptions {
+    pub client_id: str,
+    pub team_id: str,
+    pub key_id: str,
+    pub private_key_pem: str,
+}
+
+@derive(std.Json)
+priv struct AppleJwtHeader {
+    pub alg: str,
+    pub kid: str,
+    pub typ: str,
+}
+
+@derive(std.Json)
+priv struct AppleJwtClaims {
+    pub iss: str,
+    pub iat: i64,
+    pub exp: i64,
+    pub aud: str,
+    pub sub: str,
+}
+
+pub fn oauth_google(client_id: str, client_secret: str) -> auth.OAuthProviderConfig {
+    auth.OAuthProviderConfig {
+        id: "google",
+        preset: "google",
+        mode: "oidc",
+        token_auth_method: "client_secret_post",
+        default_scopes: ["openid", "email", "profile"],
+        issuer: "https://accounts.google.com",
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+        token_url: "https://oauth2.googleapis.com/token",
+        jwks_url: "https://www.googleapis.com/oauth2/v3/certs",
+    }
+}
+
+pub fn oauth_github(client_id: str, client_secret: str) -> auth.OAuthProviderConfig {
+    auth.OAuthProviderConfig {
+        id: "github",
+        preset: "github",
+        mode: "oauth2_userinfo",
+        token_auth_method: "client_secret_post",
+        default_scopes: ["read:user", "user:email"],
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        authorize_url: "https://github.com/login/oauth/authorize",
+        token_url: "https://github.com/login/oauth/access_token",
+        userinfo_url: "https://api.github.com/user",
+        emails_url: "https://api.github.com/user/emails",
+    }
+}
+
+pub fn oauth_microsoft(client_id: str, client_secret: str, tenant: str = "common") -> auth.OAuthProviderConfig {
+    let eff_tenant = if tenant.trim().is_empty() { "common" } else { tenant.trim() }
+    auth.OAuthProviderConfig {
+        id: "microsoft",
+        preset: "microsoft",
+        mode: "oidc",
+        token_auth_method: "client_secret_post",
+        default_scopes: ["openid", "email", "profile"],
+        issuer: "https://login.microsoftonline.com/{tenantid}/v2.0",
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        authorize_url: "https://login.microsoftonline.com/$eff_tenant/oauth2/v2.0/authorize",
+        token_url: "https://login.microsoftonline.com/$eff_tenant/oauth2/v2.0/token",
+        jwks_url: "https://login.microsoftonline.com/$eff_tenant/discovery/v2.0/keys",
+        microsoft_tenant: eff_tenant,
+    }
+}
+
+pub fn oauth_apple(options: AppleOAuthOptions) -> auth.OAuthProviderConfig {
+    auth.OAuthProviderConfig {
+        id: "apple",
+        preset: "apple",
+        mode: "oidc",
+        response_mode: "form_post",
+        token_auth_method: "client_secret_post",
+        default_scopes: ["name", "email"],
+        issuer: "https://appleid.apple.com",
+        client_id: options.client_id.clone(),
+        authorize_url: "https://appleid.apple.com/auth/authorize",
+        token_url: "https://appleid.apple.com/auth/token",
+        jwks_url: "https://appleid.apple.com/auth/keys",
+        apple_team_id: options.team_id.clone(),
+        apple_key_id: options.key_id.clone(),
+        apple_private_key_pem: options.private_key_pem.clone(),
+    }
+}
+
+pub fn oauth_discord(client_id: str, client_secret: str) -> auth.OAuthProviderConfig {
+    auth.OAuthProviderConfig {
+        id: "discord",
+        preset: "discord",
+        mode: "oauth2_userinfo",
+        token_auth_method: "client_secret_post",
+        default_scopes: ["identify", "email"],
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        authorize_url: "https://discord.com/oauth2/authorize",
+        token_url: "https://discord.com/api/oauth2/token",
+        userinfo_url: "https://discord.com/api/users/@me",
+    }
+}
+
+pub fn oauth_facebook(client_id: str, client_secret: str) -> auth.OAuthProviderConfig {
+    auth.OAuthProviderConfig {
+        id: "facebook",
+        preset: "facebook",
+        mode: "oauth2_userinfo",
+        token_auth_method: "client_secret_post",
+        default_scopes: ["email", "public_profile"],
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        authorize_url: "https://www.facebook.com/v21.0/dialog/oauth",
+        token_url: "https://graph.facebook.com/v21.0/oauth/access_token",
+        userinfo_url: "https://graph.facebook.com/v21.0/me?fields=id,name,email,picture",
+    }
+}
+
+pub fn oauth_x(client_id: str, client_secret: str) -> auth.OAuthProviderConfig {
+    auth.OAuthProviderConfig {
+        id: "x",
+        preset: "x",
+        mode: "oauth2_userinfo",
+        token_auth_method: "client_secret_basic",
+        default_scopes: ["tweet.read", "users.read"],
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        authorize_url: "https://x.com/i/oauth2/authorize",
+        token_url: "https://api.x.com/2/oauth2/token",
+        userinfo_url: "https://api.x.com/2/users/me?user.fields=id,name,username,profile_image_url",
+    }
+}
+
+priv fn pick_non_empty(custom: str, fallback: str) -> str {
+    if custom.trim().is_empty() { fallback } else { custom.trim() }
+}
+
+priv fn merge_preset_defaults(raw: auth.OAuthProviderConfig, tmpl: auth.OAuthProviderConfig) -> auth.OAuthProviderConfig {
+    let out = raw.clone()
+    out.id = pick_non_empty(out.id, tmpl.id)
+    out.mode = pick_non_empty(out.mode, tmpl.mode)
+    out.response_mode = pick_non_empty(out.response_mode, tmpl.response_mode)
+    out.token_auth_method = pick_non_empty(out.token_auth_method, tmpl.token_auth_method)
+    if out.default_scopes.is_empty() {
+        out.default_scopes = tmpl.default_scopes.clone()
+    }
+    out.microsoft_tenant = pick_non_empty(out.microsoft_tenant, tmpl.microsoft_tenant)
+    if out.mode == "oidc" {
+        if out.issuer.trim().is_empty() {
+            out.issuer = tmpl.issuer.clone()
+        }
+        if out.issuer == tmpl.issuer {
+            out.authorize_url = pick_non_empty(out.authorize_url, tmpl.authorize_url)
+            out.token_url = pick_non_empty(out.token_url, tmpl.token_url)
+            out.jwks_url = pick_non_empty(out.jwks_url, tmpl.jwks_url)
+        }
+    } else {
+        out.authorize_url = pick_non_empty(out.authorize_url, tmpl.authorize_url)
+        out.token_url = pick_non_empty(out.token_url, tmpl.token_url)
+        out.userinfo_url = pick_non_empty(out.userinfo_url, tmpl.userinfo_url)
+        out.emails_url = pick_non_empty(out.emails_url, tmpl.emails_url)
+    }
+    out
+}
+
+/// Applies first-party preset defaults onto a JSON-loaded or programmatic `OAuthProviderConfig`
+/// while preserving any explicitly configured endpoint overrides (such as local test IdPs).
+pub fn normalize_oauth_provider(raw: auth.OAuthProviderConfig) -> auth.OAuthProviderConfig fails { auth.Error } {
+    let preset = raw.preset.trim()
+    let out = if preset == "google" {
+        merge_preset_defaults(raw, oauth_google("", ""))
+    } else if preset == "github" {
+        merge_preset_defaults(raw, oauth_github("", ""))
+    } else if preset == "microsoft" {
+        let ten = pick_non_empty(raw.microsoft_tenant, "common")
+        merge_preset_defaults(raw, oauth_microsoft("", "", ten))
+    } else if preset == "apple" {
+        merge_preset_defaults(raw, oauth_apple(AppleOAuthOptions {
+            client_id: "",
+            team_id: "",
+            key_id: "",
+            private_key_pem: "",
+        }))
+    } else if preset == "discord" {
+        merge_preset_defaults(raw, oauth_discord("", ""))
+    } else if preset == "facebook" {
+        merge_preset_defaults(raw, oauth_facebook("", ""))
+    } else if preset == "x" {
+        merge_preset_defaults(raw, oauth_x("", ""))
+    } else if preset.is_empty() {
+        raw.clone()
+    } else {
+        fail auth.Error.BadRequest
+    }
+
+    out.mode = pick_non_empty(out.mode, "oidc")
+    if out.mode != "oidc" && out.mode != "oauth2_userinfo" {
+        fail auth.Error.BadRequest
+    }
+    out.token_auth_method = pick_non_empty(out.token_auth_method, "client_secret_post")
+    if out.token_auth_method != "client_secret_post" && out.token_auth_method != "client_secret_basic" {
+        fail auth.Error.BadRequest
+    }
+    if out.default_scopes.is_empty() && out.mode == "oidc" {
+        out.default_scopes = ["openid", "email", "profile"]
+    }
+    out
+}
+
+pub fn is_lowercase_guid(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' {
+                return false
+            }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Enforces Microsoft Entra / Azure AD v2.0 `{tenantid}` `tid` GUID and tenant-audience invariants.
+pub fn validate_microsoft_tid_issuer(
+    tenant_cfg_raw: str,
+    issuer_template: str,
+    token_iss: str,
+    token_tid_opt: Option<str>,
+) fails { auth.Error } {
+    let .Some(raw_tid) = token_tid_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let tid = auth.normalize_email(raw_tid)
+    if !is_lowercase_guid(tid) {
+        fail auth.Error.Unauthorized
+    }
+    let tenant_cfg = if tenant_cfg_raw.trim().is_empty() {
+        "common"
+    } else {
+        auth.normalize_email(tenant_cfg_raw)
+    }
+    let msa_consumer_tid = "9188040d-6c67-4c5b-b112-36a304b66dad"
+    if tenant_cfg == "organizations" && tid == msa_consumer_tid {
+        fail auth.Error.Unauthorized
+    }
+    if tenant_cfg != "common" && tenant_cfg != "organizations" && tenant_cfg != "consumers" && tid != tenant_cfg {
+        fail auth.Error.Unauthorized
+    }
+    let expected_iss = issuer_template.replace("{tenantid}", tid)
+    if token_iss != expected_iss {
+        fail auth.Error.Unauthorized
+    }
+}
+
+/// Signs a short-lived Apple Sign In `client_secret` JWT (`ES256`) using the configured `.p8` PKCS#8 NIST P-256 key.
+pub fn mint_apple_client_secret_jwt(
+    prov: auth.OAuthProviderConfig,
+    now_sec: i64,
+) -> str needs { auth.AsymmetricVerifier } fails { auth.Error } {
+    if prov.apple_team_id.trim().is_empty()
+        || prov.apple_key_id.trim().is_empty()
+        || prov.apple_private_key_pem.trim().is_empty()
+        || prov.client_id.trim().is_empty()
+    {
+        fail auth.Error.BadRequest
+    }
+    let aud = if prov.issuer.trim().is_empty() {
+        "https://appleid.apple.com"
+    } else {
+        prov.issuer.trim()
+    }
+    let hdr_json = std.json.encode(AppleJwtHeader {
+        alg: "ES256",
+        kid: prov.apple_key_id.trim(),
+        typ: "JWT",
+    })
+    let claims_json = std.json.encode(AppleJwtClaims {
+        iss: prov.apple_team_id.trim(),
+        iat: now_sec,
+        exp: now_sec + 300,
+        aud,
+        sub: prov.client_id.trim(),
+    })
+    let hdr_b64 = std.enc.base64_str(std.bytes.of_str(hdr_json).view_of(), .UrlNoPad)
+    let claims_b64 = std.enc.base64_str(std.bytes.of_str(claims_json).view_of(), .UrlNoPad)
+    let signing_input = "$hdr_b64.$claims_b64"
+    let sig_opt: Option<[u8; 64]> = try auth.AsymmetricVerifier.sign_es256_pkcs8(
+        std.bytes.of_str(prov.apple_private_key_pem).view_of(),
+        std.bytes.of_str(signing_input).view_of(),
+    )
+    let .Some(sig64) = sig_opt else {
+        fail auth.Error.Unauthorized
+    }
+    let sig_b64 = std.enc.base64_str(sig64, .UrlNoPad)
+    "$signing_input.$sig_b64"
+}
+
+/// Extracts a human display name from Apple's initial `form_post` `user` JSON (`{"name":{"firstName":"...","lastName":"..."}}`).
+pub fn extract_apple_form_user_name(raw_user_json: str) -> Option<str> {
+    if raw_user_json.trim().is_empty() {
+        return .None
+    }
+    let parsed_opt: Option<Option<str>> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_user_json).view_of())
+        let .Some(name_cur) = cur.opt_field("name")? else { return .None }
+        let first = (name_cur.opt_str("firstName")? ?? "").trim()
+        let last = (name_cur.opt_str("lastName")? ?? "").trim()
+        let parts: Vec<str> = []
+        if !first.is_empty() { parts.push(first) }
+        if !last.is_empty() { parts.push(last) }
+        if parts.is_empty() { .None } else { .Some(std.text.join(parts, " ")) }
+    }
+    parsed_opt ?? .None
+}

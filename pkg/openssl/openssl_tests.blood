@@ -33,5 +33,6 @@ test "openssl native argon2id, pbkdf2, aead aad binding, and ed25519" {
         assert !Asymmetric.verify_es256(b"bad", b"msg", b"bad")
         assert !Asymmetric.verify_rs256(b"bad", b"bad", b"msg", b"bad")
         assert !Asymmetric.verify_ps256(b"bad", b"bad", b"msg", b"bad")
+        assert (try Asymmetric.sign_es256_pkcs8(b"invalid", b"msg")).is_err()
     }
 }

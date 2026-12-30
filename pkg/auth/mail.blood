@@ -1,0 +1,182 @@
+/// Structured outbound transactional mail contract (`MailPayload`, `MailMessage`, `Mailer`)
+/// and local JSONL outbox `FileMailer` layer (`pkg/auth`, pure Blood with zero FFI).
+namespace auth
+
+@derive(Eq, Show)
+pub enum MailPayload {
+    EmailVerification {
+        user_id: str,
+        user_name: str,
+        token: str,
+        url: str,
+    },
+    EmailChangeVerification {
+        user_id: str,
+        user_name: str,
+        new_email: str,
+        token: str,
+        url: str,
+    },
+    PasswordReset {
+        user_id: str,
+        user_name: str,
+        token: str,
+        url: str,
+    },
+    MagicLink {
+        token: str,
+        url: str,
+    },
+    EmailOtp {
+        purpose: str,
+        code: str,
+    },
+    OrganizationInvite {
+        org_id: str,
+        org_name: str,
+        org_slug: str,
+        role: str,
+        inviter_name: str,
+        inviter_email: str,
+        token: str,
+        url: str,
+    },
+}
+
+@derive(Eq, Show)
+pub struct MailMessage {
+    pub to: str,
+    pub expires_at_ms: i64,
+    pub payload: MailPayload,
+}
+
+pub fn MailMessage.kind(msg: MailMessage) -> str {
+    match msg.payload {
+        .EmailVerification { .. } => "email_verify",
+        .EmailChangeVerification { .. } => "email_change",
+        .PasswordReset { .. } => "password_reset",
+        .MagicLink { .. } => "magic_link",
+        .EmailOtp { .. } => "email_otp",
+        .OrganizationInvite { .. } => "org_invite",
+    }
+}
+
+pub fn MailMessage.token(msg: MailMessage) -> str {
+    match msg.payload {
+        .EmailVerification { token, .. } => token.clone(),
+        .EmailChangeVerification { token, .. } => token.clone(),
+        .PasswordReset { token, .. } => token.clone(),
+        .MagicLink { token, .. } => token.clone(),
+        .EmailOtp { code, .. } => code.clone(),
+        .OrganizationInvite { token, .. } => token.clone(),
+    }
+}
+
+pub fn MailMessage.url(msg: MailMessage) -> str {
+    match msg.payload {
+        .EmailVerification { url, .. } => url.clone(),
+        .EmailChangeVerification { url, .. } => url.clone(),
+        .PasswordReset { url, .. } => url.clone(),
+        .MagicLink { url, .. } => url.clone(),
+        .EmailOtp { .. } => "",
+        .OrganizationInvite { url, .. } => url.clone(),
+    }
+}
+
+/// Shareable outbound transactional mail service receiving typed `MailMessage` events.
+pub shareable service Mailer {
+    fn send(msg: MailMessage) fails { Error }
+}
+
+@derive(std.Json)
+priv struct OutboxPayloadJson {
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub user_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub new_email: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub purpose: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub org_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub org_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub org_slug: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub role: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub inviter_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub inviter_email: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct OutboxLine {
+    pub kind: str,
+    pub to: str,
+    pub token: str,
+    pub url: str,
+    pub expires_at_ms: i64,
+    pub payload: OutboxPayloadJson,
+}
+
+priv fn payload_to_json(payload: MailPayload) -> OutboxPayloadJson {
+    match payload {
+        .EmailVerification { user_id, user_name, .. } => OutboxPayloadJson {
+            user_id: .Some(user_id.clone()),
+            user_name: .Some(user_name.clone()),
+        },
+        .EmailChangeVerification { user_id, user_name, new_email, .. } => OutboxPayloadJson {
+            user_id: .Some(user_id.clone()),
+            user_name: .Some(user_name.clone()),
+            new_email: .Some(new_email.clone()),
+        },
+        .PasswordReset { user_id, user_name, .. } => OutboxPayloadJson {
+            user_id: .Some(user_id.clone()),
+            user_name: .Some(user_name.clone()),
+        },
+        .MagicLink { .. } => OutboxPayloadJson {},
+        .EmailOtp { purpose, .. } => OutboxPayloadJson {
+            purpose: .Some(purpose.clone()),
+        },
+        .OrganizationInvite { org_id, org_name, org_slug, role, inviter_name, inviter_email, .. } => OutboxPayloadJson {
+            org_id: .Some(org_id.clone()),
+            org_name: .Some(org_name.clone()),
+            org_slug: .Some(org_slug.clone()),
+            role: .Some(role.clone()),
+            inviter_name: .Some(inviter_name.clone()),
+            inviter_email: .Some(inviter_email.clone()),
+        },
+    }
+}
+
+/// JSONL file outbox `Mailer` layer appending one structured JSON object per sent message.
+pub layer FileMailer(outbox_path: str): Mailer needs { std.sys.Fs } {
+    let lock: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn send(msg: MailMessage) fails { Error } {
+        if outbox_path.is_empty() {
+            return
+        }
+        let line = std.json.encode(OutboxLine {
+            kind: msg.kind(),
+            to: msg.to.clone(),
+            token: msg.token(),
+            url: msg.url(),
+            expires_at_ms: msg.expires_at_ms,
+            payload: payload_to_json(msg.payload),
+        })
+        std.sync.Mutex.with(lock, { mut _cnt =>
+            let read_opt: Option<str> = try std.sys.Fs.read_text(outbox_path)
+            let existing = read_opt ?? ""
+            let out = existing
+            out.push(line)
+            out.push("\n")
+            if (try std.sys.write_text(outbox_path, out)).is_err() {
+                fail Error.Internal
+            }
+        })
+    }
+}

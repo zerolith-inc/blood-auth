@@ -13,6 +13,7 @@ priv struct ProbeVector {
     pub pub_hex: str = "",
     pub n_hex: str = "",
     pub e_hex: str = "",
+    pub pkcs8_pem: str = "",
     pub msg_b64: str = "",
     pub sig_hex: str = "",
 }
@@ -32,6 +33,13 @@ priv struct ProbeAeadOut {
     pub ok: bool,
     @std.Json(omit_empty)
     pub plain_b64: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ProbeSignOut {
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub sig_hex: Option<str> = .None,
 }
 
 @derive(Copy, std.Json)
@@ -114,6 +122,23 @@ priv fn eval_probe_line(
         }
         let b64 = std.enc.base64_str(pt.view_of(), .UrlNoPad)
         return std.json.encode(ProbeAeadOut { ok: true, plain_b64: .Some(b64) })
+    }
+
+    if vec.op == "es256_sign_pkcs8" {
+        let msg_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.msg_b64).view_of(), .UrlNoPad)
+        let .Some(msg) = msg_opt else {
+            return std.json.encode(ProbeSignOut { ok: false })
+        }
+        return match try auth.AsymmetricVerifier.sign_es256_pkcs8(
+            std.bytes.of_str(vec.pkcs8_pem).view_of(),
+            msg.view_of(),
+        ) {
+            .Ok(sig64) => std.json.encode(ProbeSignOut {
+                ok: true,
+                sig_hex: .Some(std.enc.hex_str(sig64)),
+            }),
+            .Err(_) => std.json.encode(ProbeSignOut { ok: false }),
+        }
     }
 
     let msg_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.msg_b64).view_of(), .UrlNoPad)

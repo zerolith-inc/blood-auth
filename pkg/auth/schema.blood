@@ -364,6 +364,21 @@ pub fn core_schema() -> PluginSchema {
                     },
                 ],
             },
+            MigrationStep {
+                version: 2,
+                name: "add_users_disabled",
+                alter_columns: [
+                    AlterColumnDef {
+                        table: "auth_users",
+                        column: ColumnDef {
+                            name: "disabled",
+                            col_type: .Bool,
+                            nullable: false,
+                            default_bool: .Some(false),
+                        },
+                    },
+                ],
+            },
         ],
     }
 }

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <openssl/bio.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
@@ -23,6 +24,7 @@
 #include <openssl/opensslv.h>
 #include <openssl/param_build.h>
 #include <openssl/params.h>
+#include <openssl/pem.h>
 #include <openssl/provider.h>
 #include <openssl/rsa.h>
 
@@ -458,4 +460,73 @@ int32_t blood_auth_ossl_ps256_verify(
     const uint8_t *msg, size_t msg_len, const uint8_t *sig, size_t sig_len
 ) {
     return verify_rsa_sha256(ctx, n, n_len, e, e_len, msg, msg_len, sig, sig_len, 1);
+}
+
+static int no_pem_passphrase_cb(char *buf, int size, int rwflag, void *u) {
+    (void)buf;
+    (void)size;
+    (void)rwflag;
+    (void)u;
+    return 0;
+}
+
+int32_t blood_auth_ossl_es256_sign_pkcs8(
+    const blood_auth_ossl_ctx *ctx,
+    const uint8_t *pem, size_t pem_len,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t *out, size_t out_len
+) {
+    if (!ctx || !ctx->libctx) { cleanse_opt(out, out_len); return BA_ERR_BACKEND; }
+    ERR_clear_error();
+    int32_t rc = BA_ERR_BACKEND;
+    BIO *bio = NULL;
+    EVP_PKEY *pkey = NULL;
+    EVP_MD_CTX *mctx = NULL;
+    ECDSA_SIG *esig = NULL;
+    uint8_t der_sig[128] = {0};
+
+    if (!pem || pem_len == 0u || pem_len > (size_t)INT_MAX || !valid_buf(msg, msg_len) || !out || out_len != 64u) {
+        goto done;
+    }
+    bio = BIO_new_mem_buf(pem, (int)pem_len);
+    if (!bio) goto done;
+    pkey = PEM_read_bio_PrivateKey_ex(bio, NULL, no_pem_passphrase_cb, NULL, ctx->libctx, NULL);
+    if (!pkey || EVP_PKEY_is_a(pkey, "EC") != 1) goto done;
+
+    char group_name[64] = {0};
+    size_t group_len = 0;
+    if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME, group_name, sizeof(group_name), &group_len) != 1 ||
+        (strcmp(group_name, "prime256v1") != 0 && strcmp(group_name, "secp256r1") != 0 && strcmp(group_name, "P-256") != 0)) {
+        goto done;
+    }
+
+    mctx = EVP_MD_CTX_new();
+    size_t der_len = sizeof(der_sig);
+    if (!mctx ||
+        EVP_DigestSignInit_ex(mctx, NULL, "SHA256", ctx->libctx, NULL, pkey, NULL) != 1 ||
+        EVP_DigestSign(mctx, der_sig, &der_len, nonnull_ptr(msg, msg_len), msg_len) != 1 ||
+        der_len == 0u || der_len > sizeof(der_sig)) {
+        goto done;
+    }
+
+    const unsigned char *p = der_sig;
+    esig = d2i_ECDSA_SIG(NULL, &p, (long)der_len);
+    if (!esig || p != der_sig + der_len) goto done;
+    const BIGNUM *r = NULL;
+    const BIGNUM *s = NULL;
+    ECDSA_SIG_get0(esig, &r, &s);
+    if (!r || !s || BN_num_bytes(r) > 32 || BN_num_bytes(s) > 32) goto done;
+    if (BN_bn2binpad(r, out, 32) == 32 && BN_bn2binpad(s, out + 32, 32) == 32) {
+        rc = BA_OK;
+    }
+
+done:
+    OPENSSL_cleanse(der_sig, sizeof(der_sig));
+    if (rc != BA_OK) cleanse_opt(out, out_len);
+    ECDSA_SIG_free(esig);
+    EVP_MD_CTX_free(mctx);
+    EVP_PKEY_free(pkey);
+    BIO_free(bio);
+    finish_thread(ctx->libctx);
+    return rc;
 }

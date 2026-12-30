@@ -192,7 +192,7 @@ pub fn build_manifest_from_snapshot(base_path: str, snap: CatalogSnapshot) -> Ma
     }
 
     Manifest {
-        schema_version: 1,
+        schema_version: 2,
         base_path: base_path.clone(),
         plugins: snap.plugin_ids.clone(),
         session_extensions: ext_map,
@@ -210,9 +210,16 @@ priv fn ts_type_for(spec_type: str) -> str {
     if spec_type == "boolean" { return "boolean" }
     if spec_type == "string[]" { return "string[]" }
     if spec_type == "User" { return "AuthUser" }
+    if spec_type == "User[]" { return "AuthUser[]" }
     if spec_type == "Session" { return "AuthSession<GeneratedSessionExtensions>" }
+    if spec_type == "SessionInfo" { return "AuthSessionInfo" }
+    if spec_type == "SessionInfo[]" { return "AuthSessionInfo[]" }
+    if spec_type == "LinkedAccount" { return "AuthLinkedAccount" }
+    if spec_type == "LinkedAccount[]" { return "AuthLinkedAccount[]" }
     if spec_type == "Organization" { return "AuthOrganization" }
     if spec_type == "Organization[]" { return "AuthOrganization[]" }
+    if spec_type == "Invitation" { return "AuthInvitationMeta" }
+    if spec_type == "Invitation[]" { return "AuthInvitationMeta[]" }
     if spec_type == "Team" { return "AuthTeam" }
     if spec_type == "Team[]" { return "AuthTeam[]" }
     if spec_type == "Member[]" { return "AuthMember[]" }
@@ -222,6 +229,8 @@ priv fn ts_type_for(spec_type: str) -> str {
     if spec_type == "Passkey" { return "AuthPasskeyMeta" }
     if spec_type == "Passkey[]" { return "AuthPasskeyMeta[]" }
     if spec_type == "SsoProvider" { return "AuthSsoProviderMeta" }
+    if spec_type == "AdminUser" { return "AuthAdminUser" }
+    if spec_type == "AdminUser[]" { return "AuthAdminUser[]" }
     "string"
 }
 
@@ -283,13 +292,17 @@ pub fn generate_typescript_client(manifest: Manifest) -> str {
     out.push("  type AuthClientOptions,\n")
     out.push("  type AuthUser,\n")
     out.push("  type AuthSession,\n")
+    out.push("  type AuthSessionInfo,\n")
+    out.push("  type AuthLinkedAccount,\n")
     out.push("  type AuthOrganization,\n")
+    out.push("  type AuthInvitationMeta,\n")
     out.push("  type AuthTeam,\n")
     out.push("  type AuthMember,\n")
     out.push("  type AuthRole,\n")
     out.push("  type AuthApiKeyMeta,\n")
     out.push("  type AuthPasskeyMeta,\n")
     out.push("  type AuthSsoProviderMeta,\n")
+    out.push("  type AuthAdminUser,\n")
     out.push("} from \"blood-auth\";\n\n")
 
     out.push("export interface GeneratedSessionExtensions {\n")

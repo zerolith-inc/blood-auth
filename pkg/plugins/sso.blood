@@ -548,7 +548,7 @@ priv fn complete_sso_oidc_with_state(
     raw_state: str,
     st: SsoStoredOidcState,
     require_browser_cookie: bool,
-) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { OrgService, auth.Settings, auth.AuthHooks, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     if !prov.domain_verified || prov.kind != "oidc" {
         fail auth.Error.Forbidden
     }
@@ -614,7 +614,8 @@ priv fn complete_sso_oidc_with_state(
         tok_resp.scope,
     )?
     OrgService.ensure_member(prov.org_id, user.id, prov.default_role)?
-    let resp = issue_session_response_with_cookies(snap, 200, user, .None, .Some(prov.org_id.clone()), browser_flow)?
+    let meta = auth.extract_request_meta(config, req)
+    let resp = issue_session_response_with_cookies(snap, 200, user, .None, .Some(prov.org_id.clone()), browser_flow, meta)?
     if browser_flow {
         return auth.clear_oauth_state_cookie(move resp, config)
     }
@@ -624,7 +625,7 @@ priv fn complete_sso_oidc_with_state(
 pub fn handle_sso_oidc_callback(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { OrgService, auth.Settings, auth.AuthHooks, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let config = auth.Settings.get()
     require_json_post_csrf_safe(config, req)?
     let input = decode_body<SsoOidcCallbackInput>(req)?
@@ -649,7 +650,7 @@ pub fn handle_sso_oidc_callback(
 pub fn handle_sso_oidc_get_callback(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { OrgService, auth.Settings, auth.AuthHooks, auth.AsymmetricVerifier, crypto.Crypto, http.Client, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let .Some(code) = query_param(req, "code") else { fail auth.Error.BadRequest }
     let .Some(raw_state) = query_param(req, "state") else { fail auth.Error.BadRequest }
     let explicit_pid = query_param(req, "provider_id")
@@ -701,7 +702,7 @@ priv fn extract_saml_nameid_domain(xml_text: str) -> str fails { auth.Error } {
 pub fn handle_sso_saml_acs(
     snap: auth.CatalogSnapshot,
     req: http.Request,
-) -> http.Response needs { OrgService, auth.Settings, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
+) -> http.Response needs { OrgService, auth.Settings, auth.AuthHooks, auth.AsymmetricVerifier, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let raw_txt_opt: Option<str> = try std.bytes.to_str(req.body_bytes())
     let .Some(raw_txt) = raw_txt_opt else { fail auth.Error.BadRequest }
     let trimmed = raw_txt.trim()
@@ -751,7 +752,7 @@ pub fn handle_sso_saml_acs(
         SamlVerifyExpectations {
             issuer: expected_issuer,
             acs_url: expected_acs,
-            audience: config.base_url,
+            audience: config.base_url.clone(),
             domain: prov.domain,
         },
         now_ts,
@@ -772,11 +773,12 @@ pub fn handle_sso_saml_acs(
 
     let user = match existing_opt {
         .Some(u) => reclaim_unverified_user_on_verified_login(snap, u)?,
-        .None => create_user_record(email_norm, email_norm, true)?,
+        .None => create_user_record(email_norm, email_norm, true, "sso")?,
     }
     record_saml_sso_account(user.id, sso_prov_key, email_norm)?
     OrgService.ensure_member(prov.org_id, user.id, prov.default_role)?
-    issue_session_response(snap, 200, user, .None, .Some(prov.org_id.clone()))?
+    let meta = auth.extract_request_meta(config, req)
+    issue_session_response(snap, 200, user, .None, .Some(prov.org_id.clone()), meta)?
 }
 
 pub fn sso_schema() -> auth.PluginSchema {
@@ -839,6 +841,7 @@ pub layer SsoPlugin: auth.Catalog needs {
     OrgService,
     auth.Settings,
     auth.ApiKeyHook,
+    auth.AuthHooks,
     auth.AsymmetricVerifier,
     crypto.Crypto,
     http.Client,
