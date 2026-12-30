@@ -21,7 +21,7 @@ from lxml import etree
 from signxml import XMLSigner, XMLVerifier, methods
 from signxml.exceptions import InvalidInput, InvalidSignature
 
-from verification.common.db_harness import ephemeral_postgres18
+from verification.common.db_harness import audit_db_no_plaintext_secrets, ephemeral_postgres18
 from verification.common.server_harness import http_json, running_blood_auth_server
 
 SAML_NS = "urn:oasis:names:tc:SAML:2.0:assertion"
@@ -343,10 +343,21 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
 
         code, _, inv = http_json("POST", f"{base}/api/auth/organization/invite", {"org_id": org_id, "email": "bob@acme.test", "role": "member"}, headers=h_alice)
         assert code in (200, 201), inv
+        # Mallory (wrong recipient email!) MUST NOT be able to accept Bob's invitation token!
+        assert http_json("POST", f"{base}/api/auth/organization/accept-invite", {"token": inv["token"]}, headers=h_mallory)[0] == 403, (
+            "Invitation bound to bob@acme.test was accepted by mallory@other.test!"
+        )
         code, _, _ = http_json("POST", f"{base}/api/auth/organization/accept-invite", {"token": inv["token"]}, headers=h_bob)
         assert code == 200
         code, _, _ = http_json("POST", f"{base}/api/auth/team/add-member", {"org_id": org_id, "team_id": team_id, "user_id": bob["user"]["id"]}, headers=h_alice)
         assert code == 200
+
+        # Non-admin member Bob AND outsider Mallory MUST receive 403 on all org admin endpoints (invite, team/create, role/create, sso/register)!
+        for unpriv_hdr in (h_bob, h_mallory):
+            assert http_json("POST", f"{base}/api/auth/organization/invite", {"org_id": org_id, "email": "escalate@acme.test", "role": "owner"}, headers=unpriv_hdr)[0] == 403, "Unprivileged user invited owner!"
+            assert http_json("POST", f"{base}/api/auth/team/create", {"org_id": org_id, "name": "Rogue", "slug": "rogue"}, headers=unpriv_hdr)[0] == 403, "Unprivileged user created team!"
+            assert http_json("POST", f"{base}/api/auth/role/create", {"org_id": org_id, "name": "rogue_role", "permissions": ["projects:delete"]}, headers=unpriv_hdr)[0] == 403, "Unprivileged user created role!"
+            assert http_json("POST", f"{base}/api/auth/sso/register", {"org_id": org_id, "kind": "saml", "domain": "rogue.test", "default_role": "owner"}, headers=unpriv_hdr)[0] == 403, "Unprivileged user registered SSO!"
 
         assert http_json("GET", f"{base}/api/app/orgs/{org_id}/projects", headers=h_bob)[0] == 200
         assert http_json("DELETE", f"{base}/api/app/orgs/{org_id}/projects", headers=h_bob)[0] == 403
@@ -442,6 +453,13 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         )
         assert code_unver == 403, f"Unverified SSO domain accepted SAML login: {code_unver}"
 
+        code_bad_dom_tok, _, _ = http_json(
+            "POST", f"{base}/api/auth/sso/verify-domain",
+            {"provider_id": provider_id, "token": "wrong_domain_verification_token"},
+            headers=h_alice,
+        )
+        assert code_bad_dom_tok in (400, 401, 403), f"sso/verify-domain accepted wrong token: {code_bad_dom_tok}"
+
         code, _, _ = http_json(
             "POST", f"{base}/api/auth/sso/verify-domain",
             {"provider_id": provider_id, "token": domain_verify_token},
@@ -480,6 +498,20 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
             "https://app.example.test/api/auth/sso/saml/acs", "https://app.example.test",
             "intruder@other.test", now_sec - 60, now_sec + 300,
         )
+        bad_iss_xml, _ = build_signed_saml_assertion(
+            rsa_sk, cert_pem, "_assert_iss_1", "https://wrong-idp.acme.test",
+            "https://app.example.test/api/auth/sso/saml/acs", "https://app.example.test",
+            "employee@acme.test", now_sec - 60, now_sec + 300,
+        )
+        bad_rcp_xml, _ = build_signed_saml_assertion(
+            rsa_sk, cert_pem, "_assert_rcp_1", "https://idp.acme.test",
+            "https://other-sp.example.test/api/auth/sso/saml/acs", "https://app.example.test",
+            "employee@acme.test", now_sec - 60, now_sec + 300,
+        )
+        bad_dest_xml = good_xml.replace(
+            'Destination="https://app.example.test/api/auth/sso/saml/acs"',
+            'Destination="https://other-sp.example.test/api/auth/sso/saml/acs"',
+        )
         tampered_single_xml = good_xml.replace("employee@acme.test", "ceo@acme.test")
         for neg_label, neg_xml in (
             ("tampered_nameid_digest", tampered_single_xml),
@@ -487,6 +519,9 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
             ("expired_conditions", expired_xml),
             ("wrong_audience", bad_aud_xml),
             ("mismatched_email_domain", bad_dom_xml),
+            ("wrong_issuer", bad_iss_xml),
+            ("wrong_recipient", bad_rcp_xml),
+            ("wrong_destination", bad_dest_xml),
         ):
             neg_b64 = base64.b64encode(neg_xml.encode("utf-8")).decode("ascii")
             neg_code, _, neg_body = http_json(
@@ -510,6 +545,21 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
             headers=origin,
         )
         assert code_saml_replay in (400, 401, 403, 409), f"SAML AssertionID replay accepted: {code_saml_replay}"
+
+        # Full-database plaintext audit across all B2B / API-key / invitation / SSO tables!
+        audit_db_no_plaintext_secrets(
+            db_url,
+            [
+                alice["token"], bob["token"], mallory["token"], charlie["token"],
+                inv["token"], inv_c["token"],
+                raw_key, ak_charlie["key"],
+                domain_verify_token, saml_login["token"],
+            ],
+            required_hashes=[
+                ("auth_api_keys", "key_hash", raw_key),
+                ("auth_invitations", "token_hash", inv["token"]),
+            ],
+        )
 
 
 def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:

@@ -73,6 +73,111 @@ REQUIRED_FULL_TABLES = {
     "auth_sso_replay",
 }
 
+# Declarative (logical_type, not_null) contract for every DESIGN.md table (non-PK columns enforce NOT NULL when True)
+EXPECTED_SCHEMA_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
+    "auth_migrations": {
+        "plugin_id": ("Text", True), "version": ("Int64", True), "name": ("Text", True),
+        "checksum": ("Text", True), "applied_at_ms": ("Int64", True),
+    },
+    "auth_users": {
+        "id": ("Id", False), "email": ("Text", True), "email_normalized": ("Text", True),
+        "email_verified": ("Bool", True), "name": ("Text", True), "image": ("Text", False),
+        "created_at_ms": ("Int64", True), "updated_at_ms": ("Int64", True),
+    },
+    "auth_sessions": {
+        "id": ("Id", False), "user_id": ("Id", True), "token_hash": ("Text", True),
+        "expires_at_ms": ("Int64", True), "ip_address": ("Text", False), "user_agent": ("Text", False),
+        "mfa_verified_at_ms": ("Int64", False), "created_at_ms": ("Int64", True), "updated_at_ms": ("Int64", True),
+    },
+    "auth_accounts": {
+        "id": ("Id", False), "user_id": ("Id", True), "provider_id": ("Text", True), "account_id": ("Text", True),
+        "password_hash": ("Text", False), "access_token_enc": ("Text", False), "refresh_token_enc": ("Text", False),
+        "access_token_expires_at_ms": ("Int64", False), "scope": ("Text", False),
+        "created_at_ms": ("Int64", True), "updated_at_ms": ("Int64", True),
+    },
+    "auth_verifications": {
+        "id": ("Id", False), "identifier": ("Text", True), "kind": ("Text", True), "target_id": ("Id", False),
+        "token_hash": ("Text", True), "payload_json": ("Text", False), "expires_at_ms": ("Int64", True),
+        "consumed_at_ms": ("Int64", False), "created_at_ms": ("Int64", True),
+    },
+    "auth_two_factors": {
+        "user_id": ("Id", False), "secret_enc": ("Text", True), "last_totp_step": ("Int64", True), "enabled_at_ms": ("Int64", False),
+    },
+    "auth_recovery_codes": {
+        "id": ("Id", False), "user_id": ("Id", True), "code_hash": ("Text", True), "used_at_ms": ("Int64", False),
+    },
+    "auth_passkeys": {
+        "id": ("Id", False), "user_id": ("Id", True), "name": ("Text", True), "credential_id": ("Text", True),
+        "public_key_cose": ("Bytes", True), "alg": ("Int64", True), "sign_count": ("Int64", True),
+        "backed_up": ("Bool", True), "transports": ("Text", True), "created_at_ms": ("Int64", True), "last_used_at_ms": ("Int64", False),
+    },
+    "auth_organizations": {
+        "id": ("Id", False), "name": ("Text", True), "slug": ("Text", True), "created_at_ms": ("Int64", True),
+    },
+    "auth_members": {
+        "id": ("Id", False), "org_id": ("Id", True), "user_id": ("Id", True), "roles_json": ("Text", True), "created_at_ms": ("Int64", True),
+    },
+    "auth_invitations": {
+        "id": ("Id", False), "org_id": ("Id", True), "email_normalized": ("Text", True), "role": ("Text", True),
+        "token_hash": ("Text", True), "inviter_user_id": ("Id", True), "expires_at_ms": ("Int64", True),
+        "accepted_at_ms": ("Int64", False), "revoked_at_ms": ("Int64", False),
+    },
+    "auth_teams": {
+        "id": ("Id", False), "org_id": ("Id", True), "name": ("Text", True), "slug": ("Text", True), "created_at_ms": ("Int64", True),
+    },
+    "auth_team_members": {
+        "id": ("Id", False), "team_id": ("Id", True), "org_id": ("Id", True), "user_id": ("Id", True), "created_at_ms": ("Int64", True),
+    },
+    "auth_org_roles": {
+        "id": ("Id", False), "org_id": ("Id", True), "name": ("Text", True), "permissions_json": ("Text", True), "created_at_ms": ("Int64", True),
+    },
+    "auth_api_keys": {
+        "id": ("Id", False), "name": ("Text", True), "key_prefix": ("Text", True), "key_hash": ("Text", True),
+        "owner_user_id": ("Id", True), "org_id": ("Id", False), "scopes_json": ("Text", True),
+        "rate_limit_max": ("Int64", False), "rate_limit_window_ms": ("Int64", False), "expires_at_ms": ("Int64", False),
+        "revoked_at_ms": ("Int64", False), "last_used_at_ms": ("Int64", False), "created_at_ms": ("Int64", True),
+    },
+    "auth_sso_providers": {
+        "id": ("Id", False), "org_id": ("Id", True), "kind": ("Text", True), "domain": ("Text", True),
+        "domain_verified": ("Bool", True), "domain_token_hash": ("Text", False), "oidc_issuer": ("Text", False),
+        "oidc_client_id": ("Text", False), "oidc_client_secret_enc": ("Text", False), "oidc_jwks_json": ("Text", False),
+        "saml_entity_id": ("Text", False), "saml_sso_url": ("Text", False), "saml_idp_cert_pem": ("Text", False),
+        "saml_sp_acs_url": ("Text", False), "default_role": ("Text", True), "created_at_ms": ("Int64", True),
+    },
+    "auth_sso_replay": {
+        "assertion_id": ("Text", False), "provider_id": ("Id", True), "expires_at_ms": ("Int64", True),
+    },
+}
+
+
+def assert_column_types_and_not_null(query_fn, dialect: str, tables: set[str], full_extensions: bool, tag: str) -> None:
+    tmap = TYPE_MAP[dialect]
+    for tbl in sorted(tables):
+        expected = dict(EXPECTED_SCHEMA_COLUMNS[tbl])
+        if full_extensions and tbl == "auth_users":
+            expected["two_factor_enabled"] = ("Bool", True)
+        if full_extensions and tbl == "auth_sessions":
+            expected["org_active_id"] = ("Id", False)
+            expected["team_active_id"] = ("Id", False)
+        if dialect == "sqlite":
+            actual = {r[1]: (r[2].upper(), bool(r[3]) or bool(r[5])) for r in query_fn(f"PRAGMA table_info({tbl})")}
+        else:
+            rows = query_fn(
+                "SELECT column_name, UPPER(data_type), (is_nullable = 'NO') FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = %s",
+                (tbl,),
+            )
+            actual = {r[0]: (r[1], bool(r[2])) for r in rows}
+        for col_name, (logical_type, must_not_null) in expected.items():
+            if col_name not in actual:
+                raise AssertionError(f"Missing column {tbl}.{col_name} ({tag})")
+            got_type, got_nn = actual[col_name]
+            want_type = tmap[logical_type]
+            if got_type != want_type:
+                raise AssertionError(f"Column {tbl}.{col_name} type mismatch ({tag}): expected {want_type}, got {got_type}")
+            if must_not_null and not got_nn:
+                raise AssertionError(f"Column {tbl}.{col_name} missing NOT NULL constraint ({tag})")
+
 
 def topo_sort_plugins(specs: list[dict]) -> list[dict]:
     by_id = {s["id"]: s for s in specs}
@@ -766,6 +871,10 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
         tables = {r[0] for r in mem_core.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
         if tables != CORE_EP_TABLES:
             raise AssertionError(f"SQLite core_ep generate-sql unexpected tables: {sorted(tables)}")
+        assert_column_types_and_not_null(
+            lambda sql, params=(): mem_core.execute(sql.replace("%s", "?"), params).fetchall(),
+            "sqlite", CORE_EP_TABLES, False, "sq_core_ddl",
+        )
         assert_core_tables_and_constraints(
             lambda sql, params=(): mem_core.execute(sql.replace("%s", "?"), params),
             lambda sql, params=(): mem_core.execute(sql.replace("%s", "?"), params).fetchall(),
@@ -790,6 +899,10 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
         mem.execute("PRAGMA foreign_keys = ON")
         mem.executescript(sq_ddl)
         seed_stage1_rows(lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params), 1)
+        assert_column_types_and_not_null(
+            lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params).fetchall(),
+            "sqlite", REQUIRED_FULL_TABLES, True, "sq_full_ddl",
+        )
         assert_full_schema_and_constraints(
             lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params),
             lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params).fetchall(),
@@ -829,6 +942,10 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
             sq_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
             if missing_sq_plugins := (REQUIRED_MIGRATED_PLUGINS - sq_plugins):
                 raise AssertionError(f"SQLite auth_migrations missing migrated plugins: {sorted(missing_sq_plugins)}")
+            assert_column_types_and_not_null(
+                lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params).fetchall(),
+                "sqlite", REQUIRED_FULL_TABLES, True, "sq_full_mig",
+            )
             assert_full_schema_and_constraints(
                 lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params),
                 lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params).fetchall(),
@@ -879,6 +996,10 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
             with psycopg.connect(ddl_dsn, autocommit=True) as ddl_conn:
                 ddl_conn.execute(pg_ddl)
                 seed_stage1_rows(lambda sql, params=(): ddl_conn.execute(sql, params), True)
+                assert_column_types_and_not_null(
+                    lambda sql, params=(): ddl_conn.execute(sql, params).fetchall(),
+                    "postgres", REQUIRED_FULL_TABLES, True, "pg_full_ddl",
+                )
                 assert_full_schema_and_constraints(
                     lambda sql, params=(): ddl_conn.execute(sql, params),
                     lambda sql, params=(): ddl_conn.execute(sql, params).fetchall(),
@@ -913,6 +1034,10 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
                 pg_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
                 if missing_pg_plugins := (REQUIRED_MIGRATED_PLUGINS - pg_plugins):
                     raise AssertionError(f"PostgreSQL auth_migrations missing migrated plugins: {sorted(missing_pg_plugins)}")
+                assert_column_types_and_not_null(
+                    lambda sql, params=(): conn.execute(sql, params).fetchall(),
+                    "postgres", REQUIRED_FULL_TABLES, True, "pg_full_mig",
+                )
                 assert_full_schema_and_constraints(
                     lambda sql, params=(): conn.execute(sql, params),
                     lambda sql, params=(): conn.execute(sql, params).fetchall(),

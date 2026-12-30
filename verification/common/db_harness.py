@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import socket
@@ -13,6 +14,43 @@ import time
 from typing import Iterator
 
 import psycopg
+
+
+def audit_db_no_plaintext_secrets(
+    db_url: str,
+    raw_secrets: list[str],
+    required_hashes: list[tuple[str, str, str]] = (),
+) -> None:
+    non_empty_secrets = [s for s in raw_secrets if s]
+    cells: list[str] = []
+    if db_url.startswith("sqlite://"):
+        sq_path = Path(db_url.removeprefix("sqlite://"))
+        with sqlite3.connect(sq_path) as conn:
+            for tbl, col, raw_val in required_hashes:
+                want = hashlib.sha256(raw_val.encode()).hexdigest()
+                got = {r[0] for r in conn.execute(f"SELECT {col} FROM {tbl}").fetchall()}
+                if want not in got:
+                    raise AssertionError(f"Expected SHA-256 hash of secret missing from {tbl}.{col}")
+            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
+            for t in tables:
+                for row in conn.execute(f"SELECT * FROM {t}").fetchall():
+                    cells.extend(str(c) for c in row if c is not None)
+    else:
+        with psycopg.connect(db_url) as conn:
+            for tbl, col, raw_val in required_hashes:
+                want = hashlib.sha256(raw_val.encode()).hexdigest()
+                got = {r[0] for r in conn.execute(f"SELECT {col} FROM {tbl}").fetchall()}
+                if want not in got:
+                    raise AssertionError(f"Expected SHA-256 hash of secret missing from {tbl}.{col}")
+            tables = [r[0] for r in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()]
+            for t in tables:
+                for row in conn.execute(f"SELECT * FROM {t}").fetchall():
+                    cells.extend(str(c) for c in row if c is not None)
+
+    for secret in non_empty_secrets:
+        for cell in cells:
+            if secret in cell:
+                raise AssertionError(f"Plaintext secret leaked into database cell: {cell[:80]}")
 
 
 def free_tcp_port() -> int:

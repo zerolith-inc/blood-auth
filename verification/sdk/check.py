@@ -29,86 +29,81 @@ PLUGIN_TO_NAMESPACE = {
     "sso": "sso",
 }
 
-REQUIRED_PLUGIN_ENDPOINTS: dict[str, set[tuple[str, str]]] = {
+REQUIRED_PLUGIN_ENDPOINTS: dict[str, dict[tuple[str, str], set[str]]] = {
     "email-password": {
-        ("POST", "/email-password/sign-up"),
-        ("POST", "/email-password/sign-in"),
-        ("POST", "/email-password/send-verification"),
-        ("POST", "/email-password/verify-email"),
-        ("POST", "/email-password/forgot-password"),
-        ("POST", "/email-password/reset-password"),
-        ("POST", "/email-password/change-password"),
+        ("POST", "/email-password/sign-up"): {"email", "password", "name"},
+        ("POST", "/email-password/sign-in"): {"email", "password"},
+        ("POST", "/email-password/send-verification"): {"email"},
+        ("POST", "/email-password/verify-email"): {"token"},
+        ("POST", "/email-password/forgot-password"): {"email"},
+        ("POST", "/email-password/reset-password"): {"token", "new_password"},
+        ("POST", "/email-password/change-password"): {"current_password", "new_password"},
     },
     "oauth": {
-        ("POST", "/oauth/authorize"),
-        ("POST", "/oauth/callback"),
+        ("POST", "/oauth/authorize"): {"provider"},
+        ("POST", "/oauth/callback"): {"provider", "code", "state"},
     },
     "magic-link": {
-        ("POST", "/magic-link/send"),
-        ("POST", "/magic-link/verify"),
+        ("POST", "/magic-link/send"): {"email"},
+        ("POST", "/magic-link/verify"): {"token"},
     },
     "two-factor": {
-        ("POST", "/two-factor/setup"),
-        ("POST", "/two-factor/enable"),
-        ("POST", "/two-factor/verify-totp"),
-        ("POST", "/two-factor/verify-recovery"),
-        ("POST", "/two-factor/disable"),
+        ("POST", "/two-factor/setup"): set(),
+        ("POST", "/two-factor/enable"): {"code"},
+        ("POST", "/two-factor/verify-totp"): {"challenge_token", "code"},
+        ("POST", "/two-factor/verify-recovery"): {"challenge_token", "recovery_code"},
+        ("POST", "/two-factor/disable"): set(),
     },
     "passkey": {
-        ("POST", "/passkey/register/options"),
-        ("POST", "/passkey/register/verify"),
-        ("POST", "/passkey/authenticate/options"),
-        ("POST", "/passkey/authenticate/verify"),
-        ("GET", "/passkey/list"),
-        ("POST", "/passkey/delete"),
+        ("POST", "/passkey/register/options"): set(),
+        ("POST", "/passkey/register/verify"): {"credential_id", "client_data_json_b64", "attestation_object_b64"},
+        ("POST", "/passkey/authenticate/options"): set(),
+        ("POST", "/passkey/authenticate/verify"): {"credential_id", "client_data_json_b64", "authenticator_data_b64", "signature_b64"},
+        ("GET", "/passkey/list"): set(),
+        ("POST", "/passkey/delete"): {"id"},
     },
     "organization": {
-        ("POST", "/organization/create"),
-        ("GET", "/organization/list"),
-        ("POST", "/organization/set-active"),
-        ("POST", "/organization/invite"),
-        ("POST", "/organization/accept-invite"),
-        ("GET", "/organization/members"),
-        ("POST", "/organization/remove-member"),
+        ("POST", "/organization/create"): {"name", "slug"},
+        ("GET", "/organization/list"): set(),
+        ("POST", "/organization/set-active"): {"org_id"},
+        ("POST", "/organization/invite"): {"org_id", "email", "role"},
+        ("POST", "/organization/accept-invite"): {"token"},
+        ("GET", "/organization/members"): {"org_id"},
+        ("POST", "/organization/remove-member"): {"org_id", "user_id"},
     },
     "team": {
-        ("POST", "/team/create"),
-        ("GET", "/team/list"),
-        ("POST", "/team/add-member"),
-        ("POST", "/team/remove-member"),
-        ("POST", "/team/set-active"),
+        ("POST", "/team/create"): {"org_id", "name", "slug"},
+        ("GET", "/team/list"): {"org_id"},
+        ("POST", "/team/add-member"): {"org_id", "team_id", "user_id"},
+        ("POST", "/team/remove-member"): {"org_id", "team_id", "user_id"},
+        ("POST", "/team/set-active"): {"team_id"},
     },
     "role": {
-        ("POST", "/role/create"),
-        ("POST", "/role/update"),
-        ("POST", "/role/assign"),
-        ("POST", "/role/check"),
+        ("POST", "/role/create"): {"org_id", "name", "permissions"},
+        ("POST", "/role/update"): {"org_id", "name", "permissions"},
+        ("POST", "/role/assign"): {"org_id", "user_id", "role"},
+        ("POST", "/role/check"): {"org_id", "permission"},
     },
     "api-key": {
-        ("POST", "/api-key/create"),
-        ("GET", "/api-key/list"),
-        ("POST", "/api-key/revoke"),
-        ("POST", "/api-key/verify"),
+        ("POST", "/api-key/create"): {"name", "scopes"},
+        ("GET", "/api-key/list"): set(),
+        ("POST", "/api-key/revoke"): {"id"},
+        ("POST", "/api-key/verify"): {"key"},
     },
     "sso": {
-        ("POST", "/sso/register"),
-        ("POST", "/sso/verify-domain"),
-        ("POST", "/sso/authorize"),
-        ("POST", "/sso/oidc/callback"),
-        ("POST", "/sso/saml/acs"),
+        ("POST", "/sso/register"): {"org_id", "kind", "domain"},
+        ("POST", "/sso/verify-domain"): {"provider_id", "token"},
+        ("POST", "/sso/authorize"): set(),
+        ("POST", "/sso/oidc/callback"): {"provider_id", "code", "state"},
+        ("POST", "/sso/saml/acs"): {"provider_id", "saml_response_b64"},
     },
 }
 
 ZERO_INPUT_PATHS = {
-    "/two-factor/setup",
-    "/two-factor/disable",
-    "/passkey/register/options",
-    "/passkey/authenticate/options",
-    "/passkey/list",
-    "/organization/list",
-    "/organization/members",
-    "/team/list",
-    "/api-key/list",
+    path
+    for routes in REQUIRED_PLUGIN_ENDPOINTS.values()
+    for (_method, path), req_names in routes.items()
+    if not req_names
 }
 
 SAMPLE_LITERAL_FOR_TYPE = {
@@ -158,7 +153,7 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("empty_endpoints")
     seen_ids: set[str] = set()
     observed_namespaces: set[str] = set()
-    observed_routes: set[tuple[str, str]] = set()
+    observed_routes: dict[tuple[str, str], set[str]] = {}
     for ep in endpoints:
         eid = ep["id"]
         if eid in seen_ids:
@@ -170,20 +165,25 @@ def validate_manifest(manifest: dict) -> None:
         observed_namespaces.add(ns)
         if ep["method"] not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             raise ValueError(f"invalid_method:{ep['method']}")
-        observed_routes.add((ep["method"], ep["path"]))
         req_f = ep.get("request_fields")
         resp_f = ep.get("response_fields")
         if not isinstance(req_f, list) or (ep["path"] not in ZERO_INPUT_PATHS and not req_f):
             raise ValueError(f"missing_request_fields:{eid}")
         if not isinstance(resp_f, list) or not resp_f:
             raise ValueError(f"missing_response_fields:{eid}")
+        observed_routes[(ep["method"], ep["path"])] = {f["name"] for f in req_f}
     missing_ns = allowed_namespaces - observed_namespaces
     if missing_ns:
         raise ValueError(f"enabled_plugins_missing_endpoints:{sorted(missing_ns)}")
     for pid in enabled_set:
-        missing_routes = REQUIRED_PLUGIN_ENDPOINTS[pid] - observed_routes
+        req_map = REQUIRED_PLUGIN_ENDPOINTS[pid]
+        missing_routes = set(req_map.keys()) - set(observed_routes.keys())
         if missing_routes:
             raise ValueError(f"incomplete_plugin_routes:{pid}:{sorted(missing_routes)}")
+        for route_key, required_field_names in req_map.items():
+            missing_f = required_field_names - observed_routes[route_key]
+            if missing_f:
+                raise ValueError(f"missing_design_request_fields:{route_key}:{sorted(missing_f)}")
 
 
 def run_tsc_check(workdir: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -499,8 +499,19 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
 def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
     ts_dir = Path("ts/client").resolve()
     ts_src_dir = ts_dir / "src"
-    if not (ts_dir / "package.json").is_file():
+    pkg_json_path = ts_dir / "package.json"
+    if not pkg_json_path.is_file():
         raise AssertionError("Missing ts/client/package.json")
+    pkg_json = json.loads(pkg_json_path.read_text())
+    check_script = pkg_json.get("scripts", {}).get("check", "")
+    for required_gate in ("tsc", "oxlint", "oxfmt", "fallow", "vitest"):
+        if required_gate not in check_script:
+            raise AssertionError(f"ts/client/package.json scripts.check missing required gate `{required_gate}`: {check_script}")
+    for required_src in ("index.ts", "solid.ts", "react.ts"):
+        if not (ts_src_dir / required_src).is_file():
+            raise AssertionError(f"Missing ts/client/src/{required_src}")
+    if not list(ts_dir.rglob("*.test.ts")):
+        raise AssertionError("Missing Vitest unit test files (*.test.ts) under ts/client")
 
     subprocess.run(["pnpm", "--dir", str(ts_dir), "run", "check"], check=True, timeout=120)
 

@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
 import psycopg
 
-from verification.common.db_harness import ephemeral_postgres18, free_tcp_port
+from verification.common.db_harness import audit_db_no_plaintext_secrets, ephemeral_postgres18, free_tcp_port
 from verification.common.server_harness import http_json, running_blood_auth_server
 
 
@@ -81,10 +81,12 @@ def build_webauthn_assertion(
     sk: ec.EllipticCurvePrivateKey,
     sign_count: int,
     uv: bool = True,
+    up: bool = True,
+    ceremony_type: str = "webauthn.get",
 ) -> dict:
-    client_data = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": origin}, separators=(",", ":")).encode()
+    client_data = json.dumps({"type": ceremony_type, "challenge": challenge, "origin": origin}, separators=(",", ":")).encode()
     rp_hash = hashlib.sha256(rp_id.encode()).digest()
-    flags = 0x01 | (0x04 if uv else 0x00)
+    flags = (0x01 if up else 0x00) | (0x04 if uv else 0x00)
     auth_data = rp_hash + bytes([flags]) + struct.pack(">I", sign_count)
     signed_msg = auth_data + hashlib.sha256(client_data).digest()
     sig_der = sk.sign(signed_msg, ec.ECDSA(hashes.SHA256()))
@@ -206,11 +208,11 @@ def mock_oidc_idp() -> Iterator[dict]:
                 assert tamper is None or isinstance(tamper, str)
                 now = int(time.time())
                 idt = sign_id_token({
-                    "iss": issuer,
+                    "iss": "https://rogue-idp.example.test" if tamper == "bad_iss" else issuer,
                     "sub": u["sub"],
                     "aud": "wrong-audience" if tamper == "bad_aud" else "mock-client-id",
-                    "exp": now + 600,
-                    "iat": now,
+                    "exp": (now - 120) if tamper == "expired" else (now + 600),
+                    "iat": now - 180 if tamper == "expired" else now,
                     "nonce": "forged-nonce" if tamper == "bad_nonce" else state_store["nonce"],
                     "email": u["email"],
                     "email_verified": u["email_verified"],
@@ -282,6 +284,13 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
                 headers=origin,
             )
             assert code == 200
+            # Replaying the consumed password-reset token MUST fail!
+            code_reset_rep, _, _ = http_json(
+                "POST", f"{base}/api/auth/email-password/reset-password",
+                {"token": reset_tok, "new_password": "HijackedPass789!"},
+                headers=origin,
+            )
+            assert code_reset_rep in (400, 401), f"Password reset token was reusable: {code_reset_rep}"
             # Prior session MUST be revoked!
             code, _, _ = http_json("GET", f"{base}/api/app/me", headers={"Authorization": f"Bearer {old_tok}"})
             assert code == 401, "Old session survived password reset!"
@@ -329,8 +338,8 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
             )
             assert code in (400, 403, 409), f"Unverified OAuth email linked onto existing victim! {code} {cb_unverified}"
 
-            # Forged OIDC id_token signature, wrong nonce, and wrong aud MUST all be rejected!
-            for tamper_mode in ("bad_sig", "bad_nonce", "bad_aud"):
+            # Forged OIDC id_token signature, wrong nonce, wrong aud, wrong iss, and expired token MUST all be rejected!
+            for tamper_mode in ("bad_sig", "bad_nonce", "bad_aud", "bad_iss", "expired"):
                 _, _, authz_bad = http_json("POST", f"{base}/api/auth/oauth/authorize", {"provider": "mockoidc"}, headers=origin)
                 qs_bad = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(authz_bad["authorization_url"]).query))
                 idp["state"]["expected_challenge"] = qs_bad["code_challenge"]
@@ -372,7 +381,7 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
 
             code, _, tf_setup = http_json("POST", f"{base}/api/auth/two-factor/setup", {}, headers={"Authorization": f"Bearer {active_tok}"})
             assert code == 200, tf_setup
-            totp_secret = tf_setup["secret"]
+            totp_secret = tf_setup.get("secret") or urllib.parse.parse_qs(urllib.parse.urlparse(tf_setup["otpauth_uri"]).query)["secret"][0]
             recovery_codes = tf_setup["recovery_codes"]
             assert len(recovery_codes) >= 8
             base_step_sec = (int(time.time()) // 30) * 30
@@ -473,6 +482,17 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
             bad_rp_assert = build_webauthn_assertion("evil.example.test", "https://app.example.test", neg_opts3["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
             assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_rp_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted wrong rpIdHash"
 
+            bad_chal_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", "unissued_forged_challenge", cred_id, pk_sk, sign_count=2, uv=True)
+            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_chal_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted unissued challenge"
+
+            _, _, neg_opts4 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
+            no_up_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", neg_opts4["challenge"], cred_id, pk_sk, sign_count=2, uv=True, up=False)
+            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", no_up_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted missing UP flag"
+
+            _, _, neg_opts5 = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
+            bad_type_assert = build_webauthn_assertion("app.example.test", "https://app.example.test", neg_opts5["challenge"], cred_id, pk_sk, sign_count=2, uv=True, ceremony_type="webauthn.create")
+            assert http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", bad_type_assert, headers=origin)[0] in (400, 401, 403), "WebAuthn accepted webauthn.create type during authentication"
+
             # Authenticate with sign_count = 2 -> succeeds and grants StepUp
             code, _, auth_opts = http_json("POST", f"{base}/api/auth/passkey/authenticate/options", {}, headers=origin)
             assert code == 200, auth_opts
@@ -487,6 +507,19 @@ def verify_live_protocols(adapter: Path, db_url: str, query_totp_secret_enc_fn) 
             cloned_assertion = build_webauthn_assertion("app.example.test", "https://app.example.test", auth_opts2["challenge"], cred_id, pk_sk, sign_count=2, uv=True)
             code_clone, _, _ = http_json("POST", f"{base}/api/auth/passkey/authenticate/verify", cloned_assertion, headers=origin)
             assert code_clone in (401, 403), f"Cloned WebAuthn sign_count was accepted: {code_clone}"
+
+            # 5. Full-database plaintext secret audit across all protocol tables!
+            audit_db_no_plaintext_secrets(
+                db_url,
+                [
+                    old_tok, active_tok, reset_tok, ev_tok,
+                    authz["state"], authz2["state"], "idp_at_secret", "idp_rt_secret",
+                    totp_secret, *recovery_codes,
+                    chal["challenge_token"], chal2["challenge_token"], chal3["challenge_token"],
+                    totp_sess["token"], mfa_tok, pk_login["token"],
+                    reg_opts["challenge"], auth_opts["challenge"], auth_opts2["challenge"],
+                ],
+            )
 
 
 def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:

@@ -70,12 +70,13 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
   - `Authorization: Bearer <token>` が存在する場合は Bearer セッション（または OAuth / API トークン）のみを試行し、失敗時は Cookie へフォールバックせず `401` を返す。
 - **短命暗号化 Cookie キャッシュ（Core 標準仕様、`session_cookie_cache_ttl_ms` > 0 で有効、推奨既定 300,000ms = 5分）**:
   - Cookie 名: `__Host-auth.session_data`（開発 HTTP 時は `auth.session_data`）
+  - ワイヤ形式: `v1.<key_epoch>.<base64url_nopad(12B_nonce || ciphertext || 16B_tag)>`
   - 暗号形式: AES-256-GCM、`key = HMAC-SHA256(master_secret, "blood-auth.session-cache.key.v1|epoch:<key_epoch>")`。
   - **AAD**: `"blood-auth.session-cache.v1|<cookie_name>|<key_epoch>|<session_token_sha256>"`。これにより **`session_token` と対にならない `session_data` 単体奪取や別セッションとの組み合わせは必ず復号失敗する**。
   - ペイロード JSON: `{ "session": {...}, "user": {...}, "plugins": {...}, "cached_at_ms": i64, "cache_expires_at_ms": i64 }`（ただし `cache_expires_at_ms <= session.expires_at_ms`）。
   - **厳格失効境界**: `GET /session` 等の通常読み取りのみ有効期限内のキャッシュヒットで DB クエリを省略できる（`?fresh=1` 指定時は DB 強制参照）。一方、サインアウト、パスワード変更・リセット、セッション失効、2FA 設定・検証、Passkey 追加・削除、組織メンバー・ロール変更、API キー発行・失効、および `StepUp` 要求操作は **必ずキャッシュをバイパスして DB の最新行を検証** し、状態更新後にキャッシュ Cookie を再発行または破棄する。
 - **CSRF 保護**:
-  - `Actor.BrowserSession` かつ状態変更メソッド（`POST`, `PUT`, `PATCH`, `DELETE`）では、`Origin` ヘッダが `trusted_origins` に完全一致することを必須とする（`Origin` が欠落し `Sec-Fetch-Site` が他オリジンを示す場合や不一致時は `403 csrf_rejected`）。`Bearer` / `ApiKey` リクエストは Cookie を使わないため対象外。
+  - `Actor.BrowserSession` かつ状態変更メソッド（`POST`, `PUT`, `PATCH`, `DELETE`）では、`Origin` ヘッダが存在し、かつ `trusted_origins` のいずれかと完全一致することを必須とする（`Origin` 欠落時または不一致時は `403 csrf_rejected`）。`Bearer` / `ApiKey` リクエストは Cookie を使わないため対象外。
 
 ---
 
@@ -129,7 +130,7 @@ Blood には `dyn Trait` がなく保持クロージャ（`fn(T) -> R`）も環�
 4. **`two-factor`**
    - テーブル: `auth_two_factors (user_id TEXT PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE, secret_enc TEXT NOT NULL, last_totp_step BIGINT NOT NULL, enabled_at_ms BIGINT)`, `auth_recovery_codes (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, code_hash TEXT NOT NULL UNIQUE, used_at_ms BIGINT)`
    - Core 拡張: `auth_users.two_factor_enabled BOOL NOT NULL DEFAULT FALSE`
-   - `POST /two-factor/setup`: `SignedIn` 必須 → AES-256-GCM 暗号化 TOTP シークレット仮保存＋ `otpauth://` URI と10個の単一消費リカバリーコード平文（一度限り）を返却
+   - `POST /two-factor/setup`: `SignedIn` 必須 → AES-256-GCM 暗号化 TOTP シークレット仮保存＋ `{ secret, otpauth_uri, recovery_codes }`（Base32 `secret`、`otpauth://` URI、10個の単一消費リカバリーコード平文を一度限り）を返却
    - `POST /two-factor/enable`: `{ code }` → 初回 TOTP 検証成功で `two_factor_enabled = true` 化＋ `last_totp_step` 記録
    - `POST /two-factor/verify-totp`: `{ challenge_token, code }` → RFC 6238（30秒窓、`±1` step 許容）かつ **`step > last_totp_step` を原子的に更新して同一窓リプレイを拒否** し、`mfa_verified_at_ms = now` の本セッションを発行
    - `POST /two-factor/verify-recovery`: `{ challenge_token, recovery_code }` → 単一消費で本セッション発行

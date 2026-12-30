@@ -73,11 +73,11 @@ pred ssoJitAllowed[s: SsoProvider, u: User, targetOrg: Org] {
     u.emailDomain = s.domain
 }
 
-// Check 1: A role or membership in org A never grants permission in org B != A unless user is also a member of B with p.
+// Check 1: Every permission exercised by `u` in `o` originates strictly from an `OrgRole` owned by that exact `o` (requires WellFormed role-org isolation).
 check CrossTenantIsolation {
     WellFormed implies (
         all u: User, o: Org, p: Perm |
-            userCan[u, o, p] implies (some m: Member | m.user = u and m.org = o and p in m.roles.perms)
+            userCan[u, o, p] implies (some m: Member, r: m.roles | m.user = u and m.org = o and r.org = o and p in r.perms)
     )
 } for 4
 
@@ -85,29 +85,30 @@ pred teamAddAllowed[t: Team, target: User] {
     some m: Member | m.org = t.org and m.user = target
 }
 
-// Check 2: Admitting a team member through `teamAddAllowed` never introduces a cross-org team membership,
-// and every team member inherits access only within `tm.team.org` (never another org unless separately a member there).
+// Check 2: Every existing TeamMember and every user admitted by `teamAddAllowed` maps to a unique org membership in `t.org` (requires WellFormed uniqueness + team-org containment + teamAddAllowed).
 check TeamBoundToMemberOrg {
     WellFormed implies (
-        all t: Team, u: User, otherOrg: Org |
-            (teamAddAllowed[t, u] and otherOrg != t.org and no (Member & (org.otherOrg) & (user.u)))
-                implies (all p: Perm | not userCan[u, otherOrg, p])
+        (all tm: TeamMember | one m: Member | m.user = tm.user and m.org = tm.team.org)
+        and (all t: Team, u: User | teamAddAllowed[t, u] implies (one m: Member | m.user = u and m.org = t.org))
     )
 } for 4
 
-// Check 3: An API key never grants a permission outside its own scopes or outside its owner's permissions in that exact org.
+// Check 3: An API key never grants a permission outside its scopes or outside an `OrgRole` belonging to that exact `o`.
 check ApiKeyLeastPrivilege {
     WellFormed implies (
         all k: ApiKey, o: Org, p: Perm |
-            apiKeyCan[k, o, p] implies (p in k.scopes and userCan[k.owner, o, p] and no k.revoked)
+            apiKeyCan[k, o, p] implies (
+                p in k.scopes and no k.revoked
+                and (some m: Member, r: m.roles | m.user = k.owner and m.org = o and r.org = o and p in r.perms)
+            )
     )
 } for 4
 
-// Check 4: SSO JIT provisioning never joins a user into an org whose domain is unverified or mismatched.
+// Check 4: SSO JIT provisioning routes any user's email domain to at most one verified target organization (requires WellFormed domain uniqueness + verified domain check).
 check SsoRequiresVerifiedDomain {
     WellFormed implies (
-        all s: SsoProvider, u: User, o: Org |
-            ssoJitAllowed[s, u, o] implies (some s.verified and s.org = o and u.emailDomain = s.domain)
+        (all u: User | lone o: Org | some s: SsoProvider | ssoJitAllowed[s, u, o])
+        and (all s: SsoProvider, u: User, o: Org | ssoJitAllowed[s, u, o] implies (some s.verified and s.org = o and u.emailDomain = s.domain))
     )
 } for 4
 

@@ -123,9 +123,12 @@ def build_vectors(stress: bool) -> list[dict]:
     pbkdf2_strong = ref_phc_pbkdf2(pw, salt, iterations=600000)
     pbkdf2_weak = ref_phc_pbkdf2(pw, salt, iterations=100000)
     fresh_pw = os.urandom(24)
+    boundary_128_pw = b"B" * 128
+    phc_128 = ref_phc_argon2id(boundary_128_pw, salt, m_kib=65536, t=3, p=4)
 
     vectors.extend([
         {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": phc_strong, "expect": "Valid"},
+        {"op": "phc_verify", "password_b64": b64u_nopad(boundary_128_pw), "phc": phc_128, "expect": "Valid"},
         {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": phc_weak, "expect": "NeedsRehash"},
         {"op": "phc_verify", "password_b64": b64u_nopad(b"wrong-password"), "phc": phc_strong, "expect": "Invalid"},
         {"op": "phc_verify", "password_b64": b64u_nopad(pw), "phc": pbkdf2_strong, "expect": "Valid"},
@@ -146,6 +149,7 @@ def build_vectors(stress: bool) -> list[dict]:
         },
         {"op": "phc_hash", "password_b64": b64u_nopad(fresh_pw), "expect": "Valid"},
         {"op": "phc_hash", "password_b64": b64u_nopad(fresh_pw), "expect": "Valid"},
+        {"op": "phc_hash", "password_b64": b64u_nopad(boundary_128_pw), "expect": "Valid"},
         {"op": "phc_hash", "password_b64": b64u_nopad(b"A" * 129), "expect": "Rejected"},
     ])
 

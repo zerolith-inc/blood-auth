@@ -26,9 +26,12 @@ def entity_verifiers(text: str) -> dict[str, set[str]]:
 
 
 def is_product_path(path: str) -> bool:
+    if path.startswith((".ael/", "formal/", "verification/", "tools/", "nix/", ".github/")):
+        return False
     return (
         path.startswith(("pkg/", "ts/"))
-        or path in {"workspace.blood", "package.blood", "package.lock"}
+        or path in {"workspace.blood", "package.blood", "package.lock", "package.json", "pnpm-lock.yaml"}
+        or path.endswith((".blood", ".ts", ".tsx"))
     )
 
 
@@ -72,9 +75,14 @@ def check_against_base(base: str, by_entity: dict[str, set[str]], all_pinned_fil
 def auto_base() -> str | None:
     if try_git("rev-parse", "--verify", "HEAD") is None:
         return None
-    if try_git("rev-parse", "--verify", "origin/main") is not None:
+    has_origin = try_git("rev-parse", "--verify", "origin/main") is not None
+    has_local = try_git("rev-parse", "--verify", "main") is not None
+    if has_origin and has_local:
+        if subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", "main"]).returncode == 0:
+            return try_git("merge-base", "HEAD", "main")
+    if has_origin:
         return try_git("merge-base", "HEAD", "origin/main")
-    if try_git("rev-parse", "--verify", "main") is not None:
+    if has_local:
         return try_git("merge-base", "HEAD", "main")
     return try_git("rev-parse", "--verify", "HEAD~1")
 
