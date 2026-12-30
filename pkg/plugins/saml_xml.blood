@@ -1,7 +1,7 @@
 /// Pure-Blood X.509 PEM RSA public-key parser, `pkg/xml` tree builder (forbidding DTDs and
 /// duplicate `ID` attributes), and W3C Exclusive XML Canonicalization (`xml-exc-c14n#`) +
-/// XSW-hardened SAML 2.0 Response / Assertion verifier (`namespace plugins`).
-namespace plugins
+/// XSW-hardened SAML 2.0 Response / Assertion verifier (`namespace auth.plugins`).
+namespace auth.plugins
 
 pub const SAML_NS: str = "urn:oasis:names:tc:SAML:2.0:assertion"
 pub const SAMLP_NS: str = "urn:oasis:names:tc:SAML:2.0:protocol"

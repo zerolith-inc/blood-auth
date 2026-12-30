@@ -1,0 +1,371 @@
+/// CLI plugin selection (`--preset` / `--plugins`), dependency validation, and single-stack
+/// `SelectedCatalog` projection (`pkg/cli`).
+namespace cli
+
+/// Validates that `args[1..]` consists strictly of `--flag <value>` pairs from `allowed_flags`.
+pub fn validate_command_flags(args: [str], allowed_flags: [str]) fails { auth.Error } {
+    if args.len() <= 1 {
+        return
+    }
+    if ((args.len() - 1) % 2) != 0 {
+        fail auth.Error.BadRequest
+    }
+    let idx: u64 = 1
+    while idx < args.len() {
+        let fl = args[idx].clone()
+        if !fl.starts_with("--") || !list_contains(allowed_flags, fl) {
+            fail auth.Error.BadRequest
+        }
+        let val = args[idx + 1].clone()
+        if val.is_empty() || val.starts_with("--") {
+            fail auth.Error.BadRequest
+        }
+        idx += 2
+    }
+}
+
+pub fn flag_value_strict(args: [str], flag: str) -> Option<str> fails { auth.Error } {
+    let found: Option<str> = .None
+    for i in 1..args.len() {
+        if args[i] == flag {
+            if found.is_some() || (i + 1) >= args.len() {
+                fail auth.Error.BadRequest
+            }
+            let val = args[i + 1].clone()
+            if val.is_empty() || val.starts_with("--") {
+                fail auth.Error.BadRequest
+            }
+            found = .Some(val)
+        }
+    }
+    found
+}
+
+priv fn is_known_official_plugin(id: str) -> bool {
+    id == "email-password"
+        || id == "oauth"
+        || id == "magic-link"
+        || id == "two-factor"
+        || id == "passkey"
+        || id == "organization"
+        || id == "team"
+        || id == "role"
+        || id == "api-key"
+        || id == "sso"
+}
+
+priv fn plugin_id_for_namespace(ns: str) -> str {
+    if ns == "emailPassword" { return "email-password" }
+    if ns == "oauth" { return "oauth" }
+    if ns == "magicLink" { return "magic-link" }
+    if ns == "twoFactor" { return "two-factor" }
+    if ns == "passkey" { return "passkey" }
+    if ns == "organization" { return "organization" }
+    if ns == "team" { return "team" }
+    if ns == "role" { return "role" }
+    if ns == "apiKey" { return "api-key" }
+    if ns == "sso" { return "sso" }
+    ""
+}
+
+pub fn list_contains(items: [str], want: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `--preset <core_ep|b2b_only|full_10>` or `--plugins <comma-separated-ids>` into a
+/// validated list of official plugin IDs, enforcing plugin dependency closure (`organization`).
+pub fn resolve_selected_plugins(args: [str]) -> Vec<str> fails { auth.Error } {
+    let preset_opt = flag_value_strict(args, "--preset")?
+    let plugins_opt = flag_value_strict(args, "--plugins")?
+    if preset_opt.is_some() && plugins_opt.is_some() {
+        fail auth.Error.BadRequest
+    }
+    if plugins_opt is .Some(raw_csv) {
+        let parts = raw_csv.split(",")
+        let selected: Vec<str> = []
+        for i in 0..parts.len() {
+            let pid = parts[i].trim()
+            if pid.is_empty() || !is_known_official_plugin(pid) || list_contains(selected.view_of(), pid) {
+                fail auth.Error.BadRequest
+            }
+            selected.push(pid)
+        }
+        if selected.is_empty() {
+            fail auth.Error.BadRequest
+        }
+        let has_org = list_contains(selected.view_of(), "organization")
+        if (list_contains(selected.view_of(), "team")
+            || list_contains(selected.view_of(), "role")
+            || list_contains(selected.view_of(), "sso"))
+            && !has_org
+        {
+            fail auth.Error.BadRequest
+        }
+        return selected
+    }
+    let preset = preset_opt ?? "full_10"
+    if preset == "core_ep" {
+        return ["email-password"]
+    }
+    if preset == "b2b_only" {
+        return ["email-password", "organization", "team", "role", "api-key", "sso"]
+    }
+    if preset == "full_10" {
+        return [
+            "email-password",
+            "oauth",
+            "magic-link",
+            "two-factor",
+            "passkey",
+            "organization",
+            "team",
+            "role",
+            "api-key",
+            "sso",
+        ]
+    }
+    fail auth.Error.BadRequest
+}
+
+priv layer GatedApiKeyHook(enabled: bool): auth.ApiKeyHook needs { auth.ApiKeyHook } {
+    fn authenticate(raw_key: str, now_ms: i64) -> auth.Actor fails { auth.Error } {
+        if !enabled {
+            fail auth.Error.Unauthorized
+        }
+        auth.ApiKeyHook.authenticate(raw_key, now_ms)?
+    }
+}
+
+priv bundle CliCatalogStack = {
+    auth.plugins.OrgLive,
+    auth.Core,
+    auth.plugins.EmailPasswordPlugin,
+    auth.plugins.OAuthPlugin,
+    auth.plugins.MagicLinkPlugin,
+    auth.plugins.TwoFactorPlugin,
+    auth.plugins.PasskeyPlugin,
+    auth.plugins.OrganizationPlugin,
+    auth.plugins.TeamPlugin,
+    auth.plugins.RolePlugin,
+    auth.plugins.ApiKeyPlugin,
+    auth.plugins.SsoPlugin,
+}
+
+/// Projects `CliCatalogStack` down to `selected` plugin IDs in a single monomorphized layer stack.
+priv layer SelectedCatalog(selected: Vec<str>): auth.Catalog needs { auth.Catalog } {
+    fn plugin_ids() -> Vec<str> {
+        let all = auth.Catalog.plugin_ids()
+        let out: Vec<str> = []
+        let sel = selected.view_of()
+        for i in 0..all.len() {
+            if list_contains(sel, all[i].clone()) {
+                out.push(all[i].clone())
+            }
+        }
+        out
+    }
+
+    fn schemas() -> Vec<auth.PluginSchema> {
+        let all = auth.Catalog.schemas()
+        let out: Vec<auth.PluginSchema> = []
+        let sel = selected.view_of()
+        for i in 0..all.len() {
+            let sid = all[i].id.clone()
+            if sid == "core" || list_contains(sel, sid) {
+                out.push(all[i].clone())
+            }
+        }
+        out
+    }
+
+    fn endpoints() -> Vec<auth.PluginEndpoint> {
+        let all = auth.Catalog.endpoints()
+        let out: Vec<auth.PluginEndpoint> = []
+        let sel = selected.view_of()
+        for i in 0..all.len() {
+            let pid = plugin_id_for_namespace(all[i].spec.r#namespace.clone())
+            if list_contains(sel, pid) {
+                out.push(all[i].clone())
+            }
+        }
+        out
+    }
+
+    fn handoffs() -> Vec<auth.ChallengeHandoff> {
+        let all = auth.Catalog.handoffs()
+        let out: Vec<auth.ChallengeHandoff> = []
+        let has_2fa = list_contains(selected.view_of(), "two-factor")
+        for i in 0..all.len() {
+            if all[i].tag == "mfa_challenge" {
+                if has_2fa {
+                    out.push(all[i].clone())
+                }
+            } else {
+                out.push(all[i].clone())
+            }
+        }
+        out
+    }
+
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> {
+        let all = auth.Catalog.session_ext_columns()
+        let out: Vec<auth.SessionExtColumn> = []
+        let sel = selected.view_of()
+        for i in 0..all.len() {
+            if list_contains(sel, all[i].plugin_id.clone()) {
+                out.push(all[i].clone())
+            }
+        }
+        out
+    }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/auth/session", auth.route_key(.Get, "/api/auth/session"))?
+        b.add(.Post, "/api/auth/sign-out", auth.route_key(.Post, "/api/auth/sign-out"))?
+        b.add(.Get, "/api/auth/manifest", auth.route_key(.Get, "/api/auth/manifest"))?
+
+        let all_eps = auth.Catalog.endpoints()
+        let active_eps: Vec<auth.PluginEndpoint> = []
+        let sel = selected.view_of()
+        for i in 0..all_eps.len() {
+            let pid = plugin_id_for_namespace(all_eps[i].spec.r#namespace.clone())
+            if list_contains(sel, pid) {
+                active_eps.push(all_eps[i].clone())
+            }
+        }
+        auth.register_plugin_endpoints(mut b, "/api/auth", active_eps.view_of())?
+        if list_contains(sel, "oauth") {
+            b.add(.Get, "/api/auth/oauth/callback/{provider}", auth.route_key(.Get, "/api/auth/oauth/callback/{provider}"))?
+        }
+        if list_contains(sel, "sso") {
+            b.add(.Get, "/api/auth/sso/oidc/callback", auth.route_key(.Get, "/api/auth/sso/oidc/callback"))?
+        }
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}
+
+@derive(Copy)
+pub enum CatalogAction {
+    Schemas,
+    Manifest,
+    Serve(u16),
+}
+
+pub enum CatalogOutcome {
+    Schemas(Vec<auth.PluginSchema>),
+    Manifest(auth.Manifest),
+    Served,
+}
+
+pub fn run_with_selected_plugins(
+    selected: [str],
+    action: CatalogAction,
+) -> CatalogOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    auth.Settings,
+    auth.Mailer,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+    http.Client,
+    sql.Db,
+} fails { auth.Error } {
+    let has_ak = list_contains(selected, "api-key")
+    let sel_vec: Vec<str> = []
+    for i in 0..selected.len() {
+        sel_vec.push(selected[i].clone())
+    }
+    provide {
+        auth.plugins.LiveApiKeyHook,
+        GatedApiKeyHook(has_ak),
+        CliCatalogStack,
+        SelectedCatalog(sel_vec),
+    } {
+        match action {
+            .Schemas => .Schemas(auth.catalog_schemas()),
+            .Manifest => .Manifest(auth.catalog_manifest("/api/auth")?),
+            .Serve(port) => {
+                let ok_opt: Option<()> = try {
+                    provide { DemoProtectedAppRoutes, auth.CatalogApp } { http.serve(port)? }
+                }
+                if ok_opt.is_none() {
+                    fail auth.Error.Internal
+                }
+                .Served
+            },
+        }
+    }
+}
+
+pub fn selected_catalog_schemas(
+    selected: [str],
+) -> Vec<auth.PluginSchema> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+} fails { auth.Error } {
+    let res: Option<CatalogOutcome> = try {
+        provide {
+            auth.FileMailer(""),
+            auth.StaticConfig(auth.Config {}),
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {}),
+            sql.sqlite.Memory,
+        } {
+            run_with_selected_plugins(selected, .Schemas)?
+        }
+    }
+    match res {
+        .Some(.Schemas(schemas)) => schemas,
+        _ => fail auth.Error.BadRequest,
+    }
+}
+
+pub fn selected_catalog_manifest(
+    selected: [str],
+) -> auth.Manifest needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+} fails { auth.Error } {
+    let res: Option<CatalogOutcome> = try {
+        provide {
+            auth.FileMailer(""),
+            auth.StaticConfig(auth.Config {}),
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {}),
+            sql.sqlite.Memory,
+        } {
+            run_with_selected_plugins(selected, .Manifest)?
+        }
+    }
+    match res {
+        .Some(.Manifest(m)) => m,
+        _ => fail auth.Error.BadRequest,
+    }
+}

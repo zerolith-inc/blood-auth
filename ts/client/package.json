@@ -1,15 +1,38 @@
 {
   "name": "@zerolith/blood-auth-client",
   "version": "0.1.0",
-  "private": true,
+  "description": "Manifest-driven TypeScript client and reactive SolidJS/React session stores for blood-auth",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zerolith-inc/blood-auth.git",
+    "directory": "ts/client"
+  },
+  "files": [
+    "dist"
+  ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./solid": "./src/solid.ts",
-    "./react": "./src/react.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./solid": {
+      "types": "./dist/solid.d.ts",
+      "default": "./dist/solid.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
-    "check": "tsc --noEmit && oxlint --deny-warnings && oxfmt --check && fallow dead-code --no-cache && vitest run --passWithNoTests=false",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build",
+    "check": "pnpm run build && tsc --noEmit && oxlint --deny-warnings && oxfmt --check && fallow dead-code --no-cache && vitest run --passWithNoTests=false",
     "fmt": "oxfmt",
     "test": "vitest run --passWithNoTests=false"
   },

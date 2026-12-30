@@ -1,4 +1,40 @@
-namespace plugins
+namespace auth.plugins
+
+@derive(Copy, std.Json)
+priv struct TestActorOk {
+    pub ok: bool,
+}
+
+priv layer TestActorProbe: auth.Catalog needs {
+    auth.Catalog,
+    auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
+    sql.Db,
+    std.sys.Clock,
+} {
+    fn plugin_ids() -> Vec<str> { auth.Catalog.plugin_ids() }
+    fn schemas() -> Vec<auth.PluginSchema> { auth.Catalog.schemas() }
+    fn endpoints() -> Vec<auth.PluginEndpoint> { auth.Catalog.endpoints() }
+    fn handoffs() -> Vec<auth.ChallengeHandoff> { auth.Catalog.handoffs() }
+    fn session_ext_columns() -> Vec<auth.SessionExtColumn> { auth.Catalog.session_ext_columns() }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        auth.Catalog.routes(mut b)?
+        b.add(.Get, "/test/me", auth.route_key(.Get, "/test/me"))?
+    }
+
+    fn dispatch(snap: auth.CatalogSnapshot, route_id: u32, req: http.Request) -> Option<http.Response> fails { auth.Error } {
+        if route_id == auth.route_key(.Get, "/test/me") {
+            let verified = auth.authenticate_verified_actor(snap, req, true)?
+            if verified.actor() is .Anonymous {
+                fail auth.Error.Unauthorized
+            }
+            return .Some(http.Response.json(200, TestActorOk { ok: true }))
+        }
+        auth.Catalog.dispatch(snap, route_id, req)?
+    }
+}
 
 priv fn assert_catalog_consumer() -> Vec<str> needs { auth.Catalog } {
     auth.Catalog.plugin_ids()
@@ -31,13 +67,13 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         let now_ts = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
         let saml_url = build_saml_authn_request_url(
             SamlAuthnRequestParams {
-                sso_url: "https://idp.example.test/sso?tenant=日本&mode=1",
+                sso_url: "https://idp.example.test/sso?tenant=Zürich&mode=1",
                 acs_url: "https://app.example.test/api/auth/sso/saml/acs",
-                sp_issuer: "https://認証.example.test/テナント&1",
+                sp_issuer: "https://auth.example.test/tenänt&1",
             },
             now_ts,
         )?
-        let prefix = "https://idp.example.test/sso?tenant=日本&mode=1&SAMLRequest="
+        let prefix = "https://idp.example.test/sso?tenant=Zürich&mode=1&SAMLRequest="
         assert saml_url.starts_with(prefix)
         let raw_param = saml_url[prefix.len()..saml_url.len()]
         let pct_decoded = ""
@@ -47,11 +83,11 @@ test "totp rfc6238 watermark, wire api-key splitting, exclusive c14n, saml authn
         let inflated_xml = std.text.from_utf8(inflated_bytes)?
         let authn_tree = parse_saml_xml(inflated_xml)?
         assert authn_tree.nodes[authn_tree.root].local == "AuthnRequest"
-        assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "Destination") == .Some("https://idp.example.test/sso?tenant=日本&mode=1")
+        assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "Destination") == .Some("https://idp.example.test/sso?tenant=Zürich&mode=1")
         assert elem_attr(authn_tree.nodes[authn_tree.root].clone(), "AssertionConsumerServiceURL") == .Some("https://app.example.test/api/auth/sso/saml/acs")
         let authn_issuers = find_direct_children(authn_tree, authn_tree.root, SAML_NS, "Issuer")
         assert authn_issuers.len() == 1
-        assert elem_text(authn_tree, authn_issuers[0]) == "https://認証.example.test/テナント&1"
+        assert elem_text(authn_tree, authn_issuers[0]) == "https://auth.example.test/tenänt&1"
     }
 
     // Composable `CoreEpBundle` exposes `auth.Catalog` directly to consumer functions
@@ -169,6 +205,7 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
     }
 
     let cfg = auth.Config {
+        master_secret_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         trusted_origins: ["https://app.example.test"],
         oauth_providers: [
             auth.OAuthProviderConfig {
@@ -204,8 +241,10 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         auth.StaticConfig(cfg),
         sql.sqlite.Memory,
         Full10Bundle,
+        TestActorProbe,
         auth.CatalogApp,
     } {
+        assert http.call(.Get, "/api/app/public").status == 404u16
         let _ = auth.run_migrations(auth.Catalog.schemas(), .Sqlite, 1000)?
         let snap = auth.catalog_snapshot()
 
@@ -233,8 +272,8 @@ test "reclaim purges pre-verification credentials, browser/non-browser OAuth cal
         assert ml_body.contains("\"token\":")
         assert !ml_body.contains("two_factor_required")
 
-        assert http.call(.Get, "/api/app/me", "Authorization: Bearer $atk_sess_tok\r\n").status == 401u16
-        assert http.call(.Get, "/api/app/me", "X-API-Key: zrl_live_ak_0123456789abcdef01234567_atk_secret_part\r\n").status == 401u16
+        assert http.call(.Get, "/test/me", "Authorization: Bearer $atk_sess_tok\r\n").status == 401u16
+        assert http.call(.Get, "/test/me", "X-API-Key: zrl_live_ak_0123456789abcdef01234567_atk_secret_part\r\n").status == 401u16
         assert http.call(.Post, "/api/auth/email-password/sign-in", json_hdrs, "{\"email\":\"victim@example.test\",\"password\":\"AttackerPw123!\"}").status == 401u16
         let rem_pk: Option<SsoLinkedAccountRow> = sql"SELECT id FROM auth_passkeys WHERE user_id = $uid".query_opt<SsoLinkedAccountRow>()?
         assert rem_pk.is_none()

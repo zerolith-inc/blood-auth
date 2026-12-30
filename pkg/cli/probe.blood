@@ -1,0 +1,181 @@
+/// JSON Lines `crypto-probe` evaluator exercising `auth.PasswordHasher`, `auth.AsymmetricVerifier`,
+/// and `crypto.Crypto` against external cryptographic verification vectors (`DESIGN.md` §7).
+namespace cli
+
+@derive(std.Json)
+priv struct ProbeVector {
+    pub op: str,
+    pub password_b64: str = "",
+    pub phc: str = "",
+    pub key_hex: str = "",
+    pub aad: str = "",
+    pub sealed_b64: str = "",
+    pub pub_hex: str = "",
+    pub n_hex: str = "",
+    pub e_hex: str = "",
+    pub msg_b64: str = "",
+    pub sig_hex: str = "",
+}
+
+@derive(std.Json)
+priv struct ProbeResultOut {
+    pub result: str,
+}
+
+@derive(std.Json)
+priv struct ProbePhcOut {
+    pub phc: str,
+}
+
+@derive(std.Json)
+priv struct ProbeAeadOut {
+    pub ok: bool,
+    @std.Json(omit_empty)
+    pub plain_b64: Option<str> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct ProbeValidOut {
+    pub valid: bool,
+}
+
+pub fn read_stdin_text() -> str needs { std.sys.Stdio } fails { auth.Error } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut buf)
+        let .Some(n) = n_opt else { fail auth.Error.Internal }
+        if n == 0 {
+            break
+        }
+    }
+    let s_opt: Option<str> = try buf.to_str()
+    match s_opt {
+        .Some(s) => s,
+        .None => fail auth.Error.BadRequest,
+    }
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } fails { auth.Error } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())).is_err() {
+        fail auth.Error.Internal
+    }
+}
+
+priv fn eval_probe_line(
+    line: str,
+) -> str needs { auth.PasswordHasher, auth.AsymmetricVerifier, crypto.Crypto } fails { auth.Error } {
+    let v_opt: Option<ProbeVector> = try std.json.decode<ProbeVector>(line)
+    let .Some(vec) = v_opt else { fail auth.Error.BadRequest }
+
+    if vec.op == "phc_verify" {
+        let pw_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.password_b64).view_of(), .UrlNoPad)
+        let .Some(pw) = pw_opt else {
+            return std.json.encode(ProbeResultOut { result: "Rejected" })
+        }
+        let label = match try auth.PasswordHasher.verify(pw.view_of(), vec.phc) {
+            .Ok(.Valid) => "Valid",
+            .Ok(.NeedsRehash) => "NeedsRehash",
+            .Ok(.Invalid) => "Invalid",
+            .Err(_) => "Rejected",
+        }
+        return std.json.encode(ProbeResultOut { result: label })
+    }
+
+    if vec.op == "phc_hash" {
+        let pw_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.password_b64).view_of(), .UrlNoPad)
+        let .Some(pw) = pw_opt else {
+            return std.json.encode(ProbeResultOut { result: "Rejected" })
+        }
+        return match try auth.PasswordHasher.hash(pw.view_of()) {
+            .Ok(phc) => std.json.encode(ProbePhcOut { phc }),
+            .Err(_) => std.json.encode(ProbeResultOut { result: "Rejected" }),
+        }
+    }
+
+    if vec.op == "aead_open" {
+        let key_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.key_hex)
+        let blob_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.sealed_b64).view_of(), .UrlNoPad)
+        let .Some(key) = key_opt else { return std.json.encode(ProbeAeadOut { ok: false }) }
+        let .Some(blob) = blob_opt else { return std.json.encode(ProbeAeadOut { ok: false }) }
+        if blob.len() < 28 {
+            return std.json.encode(ProbeAeadOut { ok: false })
+        }
+        let nonce: [u8; 12] = [0u8; 12]
+        for i in 0..12 { nonce[i] = blob[i] }
+        let pt: Vec<u8> = []
+        if (try crypto.Crypto.aes_gcm_open_into(
+            key.view_of(),
+            nonce,
+            std.bytes.of_str(vec.aad).view_of(),
+            blob.view_of()[12..blob.len()],
+            mut pt,
+        )).is_err() {
+            return std.json.encode(ProbeAeadOut { ok: false })
+        }
+        let b64 = std.enc.base64_str(pt.view_of(), .UrlNoPad)
+        return std.json.encode(ProbeAeadOut { ok: true, plain_b64: .Some(b64) })
+    }
+
+    let msg_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.msg_b64).view_of(), .UrlNoPad)
+    let sig_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.sig_hex)
+    let .Some(msg) = msg_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
+    let .Some(sig) = sig_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
+    if sig.is_empty() {
+        return std.json.encode(ProbeValidOut { valid: false })
+    }
+
+    if vec.op == "ed25519_verify" {
+        let pub_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.pub_hex)
+        let .Some(pk) = pub_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
+        if pk.len() != 32 || sig.len() != 64 {
+            return std.json.encode(ProbeValidOut { valid: false })
+        }
+        let pk32: [u8; 32] = [0u8; 32]
+        let sig64: [u8; 64] = [0u8; 64]
+        for i in 0..32 { pk32[i] = pk[i] }
+        for i in 0..64 { sig64[i] = sig[i] }
+        let valid = crypto.Crypto.ed25519_verify(pk32, msg.view_of(), sig64)
+        return std.json.encode(ProbeValidOut { valid })
+    }
+
+    if vec.op == "es256_verify" {
+        let pub_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.pub_hex)
+        let .Some(pk) = pub_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
+        let valid = auth.AsymmetricVerifier.verify_es256(pk.view_of(), msg.view_of(), sig.view_of())
+        return std.json.encode(ProbeValidOut { valid })
+    }
+
+    if vec.op == "rs256_verify" || vec.op == "ps256_verify" {
+        let n_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.n_hex)
+        let e_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.e_hex)
+        let .Some(n) = n_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
+        let .Some(e) = e_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
+        let valid = if vec.op == "rs256_verify" {
+            auth.AsymmetricVerifier.verify_rs256(n.view_of(), e.view_of(), msg.view_of(), sig.view_of())
+        } else {
+            auth.AsymmetricVerifier.verify_ps256(n.view_of(), e.view_of(), msg.view_of(), sig.view_of())
+        }
+        return std.json.encode(ProbeValidOut { valid })
+    }
+
+    fail auth.Error.BadRequest
+}
+
+pub fn run_crypto_probe() needs {
+    std.sys.Stdio,
+    auth.PasswordHasher,
+    auth.AsymmetricVerifier,
+    crypto.Crypto,
+} fails { auth.Error } {
+    let input = read_stdin_text()?
+    let lines = input.lines()
+    let out = ""
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() {
+            out.push(eval_probe_line(trimmed)?)
+            out.push("\n")
+        }
+    }
+    write_stdout(out)?
+}

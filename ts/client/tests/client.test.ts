@@ -7,9 +7,9 @@ import {
   serializeWebAuthnRegistration,
   type AuthSession,
   type AuthUser,
-} from "../src/index.ts";
-import { createAuthReact } from "../src/react.ts";
-import { createAuthSolid } from "../src/solid.ts";
+} from "../src/index.js";
+import { createAuthReact } from "../src/react.js";
+import { createAuthSolid } from "../src/solid.js";
 
 describe("@zerolith/blood-auth-client", () => {
   it("round-trips base64url and WebAuthn registration buffers without padding", () => {

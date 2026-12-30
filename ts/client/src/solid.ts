@@ -1,4 +1,4 @@
-import { createSessionStore, type AuthSessionClient, type AuthStoreSnapshot } from "./store.ts";
+import { createSessionStore, type AuthSessionClient, type AuthStoreSnapshot } from "./store.js";
 
 export interface SolidAuthStore<TPlugins> {
   state(): AuthStoreSnapshot<TPlugins>;

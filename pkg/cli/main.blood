@@ -1,6 +1,6 @@
-/// `blood-auth` CLI & HTTP server composition root (`pkg/cli`), wiring `auth.openssl` (OpenSSL 3.2+
-/// `crypto.Crypto` + `Asymmetric`), `auth.Argon2idHasher`, `sql.sqlite` / `sql.pg`, and `auth.Catalog`
-/// plugin bundles without exposing FFI to `pkg/auth` or `pkg/plugins`.
+/// `blood-auth` CLI entrypoint (`pkg/cli`), wiring `auth.openssl` (OpenSSL 3.2+ `crypto.Crypto` +
+/// `Asymmetric`), `auth.Argon2idHasher`, `sql.sqlite` / `sql.pg`, and `auth.Catalog` plugin
+/// selections (`--preset` or `--plugins`) without exposing FFI to `pkg/auth` or `pkg/plugins`.
 namespace cli
 
 pub layer OpenSslAsymmetric: auth.AsymmetricVerifier needs { auth.openssl.Asymmetric } {
@@ -15,308 +15,8 @@ pub layer OpenSslAsymmetric: auth.AsymmetricVerifier needs { auth.openssl.Asymme
     }
 }
 
-@derive(std.Json)
-priv struct ProbeVector {
-    pub op: str,
-    pub password_b64: str = "",
-    pub phc: str = "",
-    pub key_hex: str = "",
-    pub aad: str = "",
-    pub sealed_b64: str = "",
-    pub pub_hex: str = "",
-    pub n_hex: str = "",
-    pub e_hex: str = "",
-    pub msg_b64: str = "",
-    pub sig_hex: str = "",
-}
-
-@derive(std.Json)
-priv struct ProbeResultOut {
-    pub result: str,
-}
-
-@derive(std.Json)
-priv struct ProbePhcOut {
-    pub phc: str,
-}
-
-@derive(std.Json)
-priv struct ProbeAeadOut {
-    pub ok: bool,
-    @std.Json(omit_empty)
-    pub plain_b64: Option<str> = .None,
-}
-
-@derive(Copy, std.Json)
-priv struct ProbeValidOut {
-    pub valid: bool,
-}
-
-priv fn flag_value(args: [str], flag: str) -> Option<str> {
-    if args.len() < 2 {
-        return .None
-    }
-    for i in 0..(args.len() - 1) {
-        if args[i] == flag {
-            return .Some(args[i + 1].clone())
-        }
-    }
-    .None
-}
-
-priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { auth.Error } {
-    let buf = std.bytes.Bytes.new()
-    loop {
-        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut buf)
-        let .Some(n) = n_opt else { fail auth.Error.Internal }
-        if n == 0 {
-            break
-        }
-    }
-    let s_opt: Option<str> = try buf.to_str()
-    match s_opt {
-        .Some(s) => s,
-        .None => fail auth.Error.BadRequest,
-    }
-}
-
-priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { auth.Error } {
-    if (try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())).is_err() {
-        fail auth.Error.Internal
-    }
-}
-
-priv fn eval_probe_line(
-    line: str,
-) -> str needs { auth.PasswordHasher, auth.AsymmetricVerifier, crypto.Crypto } fails { auth.Error } {
-    let v_opt: Option<ProbeVector> = try std.json.decode<ProbeVector>(line)
-    let .Some(vec) = v_opt else { fail auth.Error.BadRequest }
-
-    if vec.op == "phc_verify" {
-        let pw_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.password_b64).view_of(), .UrlNoPad)
-        let .Some(pw) = pw_opt else {
-            return std.json.encode(ProbeResultOut { result: "Rejected" })
-        }
-        let label = match try auth.PasswordHasher.verify(pw.view_of(), vec.phc) {
-            .Ok(.Valid) => "Valid",
-            .Ok(.NeedsRehash) => "NeedsRehash",
-            .Ok(.Invalid) => "Invalid",
-            .Err(_) => "Rejected",
-        }
-        return std.json.encode(ProbeResultOut { result: label })
-    }
-
-    if vec.op == "phc_hash" {
-        let pw_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.password_b64).view_of(), .UrlNoPad)
-        let .Some(pw) = pw_opt else {
-            return std.json.encode(ProbeResultOut { result: "Rejected" })
-        }
-        return match try auth.PasswordHasher.hash(pw.view_of()) {
-            .Ok(phc) => std.json.encode(ProbePhcOut { phc }),
-            .Err(_) => std.json.encode(ProbeResultOut { result: "Rejected" }),
-        }
-    }
-
-    if vec.op == "aead_open" {
-        let key_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.key_hex)
-        let blob_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.sealed_b64).view_of(), .UrlNoPad)
-        let .Some(key) = key_opt else { return std.json.encode(ProbeAeadOut { ok: false }) }
-        let .Some(blob) = blob_opt else { return std.json.encode(ProbeAeadOut { ok: false }) }
-        if blob.len() < 28 {
-            return std.json.encode(ProbeAeadOut { ok: false })
-        }
-        let nonce: [u8; 12] = [0u8; 12]
-        for i in 0..12 { nonce[i] = blob[i] }
-        let pt: Vec<u8> = []
-        if (try crypto.Crypto.aes_gcm_open_into(
-            key.view_of(),
-            nonce,
-            std.bytes.of_str(vec.aad).view_of(),
-            blob.view_of()[12..blob.len()],
-            mut pt,
-        )).is_err() {
-            return std.json.encode(ProbeAeadOut { ok: false })
-        }
-        let b64 = std.enc.base64_str(pt.view_of(), .UrlNoPad)
-        return std.json.encode(ProbeAeadOut { ok: true, plain_b64: .Some(b64) })
-    }
-
-    let msg_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(vec.msg_b64).view_of(), .UrlNoPad)
-    let sig_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.sig_hex)
-    let .Some(msg) = msg_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
-    let .Some(sig) = sig_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
-    if sig.is_empty() {
-        return std.json.encode(ProbeValidOut { valid: false })
-    }
-
-    if vec.op == "ed25519_verify" {
-        let pub_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.pub_hex)
-        let .Some(pk) = pub_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
-        if pk.len() != 32 || sig.len() != 64 {
-            return std.json.encode(ProbeValidOut { valid: false })
-        }
-        let pk32: [u8; 32] = [0u8; 32]
-        let sig64: [u8; 64] = [0u8; 64]
-        for i in 0..32 { pk32[i] = pk[i] }
-        for i in 0..64 { sig64[i] = sig[i] }
-        let valid = crypto.Crypto.ed25519_verify(pk32, msg.view_of(), sig64)
-        return std.json.encode(ProbeValidOut { valid })
-    }
-
-    if vec.op == "es256_verify" {
-        let pub_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.pub_hex)
-        let .Some(pk) = pub_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
-        let valid = auth.AsymmetricVerifier.verify_es256(pk.view_of(), msg.view_of(), sig.view_of())
-        return std.json.encode(ProbeValidOut { valid })
-    }
-
-    if vec.op == "rs256_verify" || vec.op == "ps256_verify" {
-        let n_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.n_hex)
-        let e_opt: Option<Vec<u8>> = try std.enc.hex_decode_vec(vec.e_hex)
-        let .Some(n) = n_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
-        let .Some(e) = e_opt else { return std.json.encode(ProbeValidOut { valid: false }) }
-        let valid = if vec.op == "rs256_verify" {
-            auth.AsymmetricVerifier.verify_rs256(n.view_of(), e.view_of(), msg.view_of(), sig.view_of())
-        } else {
-            auth.AsymmetricVerifier.verify_ps256(n.view_of(), e.view_of(), msg.view_of(), sig.view_of())
-        }
-        return std.json.encode(ProbeValidOut { valid })
-    }
-
-    fail auth.Error.BadRequest
-}
-
-priv fn run_crypto_probe() needs {
-    std.sys.Stdio,
-    auth.PasswordHasher,
-    auth.AsymmetricVerifier,
-    crypto.Crypto,
-} fails { auth.Error } {
-    let input = read_stdin_text()?
-    let lines = input.lines()
-    let out = ""
-    for i in 0..lines.len() {
-        let trimmed = lines[i].trim()
-        if !trimmed.is_empty() {
-            out.push(eval_probe_line(trimmed)?)
-            out.push("\n")
-        }
-    }
-    write_stdout(out)?
-}
-
-priv fn preset_catalog_schemas(
-    preset: str,
-) -> Vec<auth.PluginSchema> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    auth.PasswordHasher,
-    auth.AsymmetricVerifier,
-    crypto.Crypto,
-} fails { auth.Error } {
-    let res: Option<Vec<auth.PluginSchema>> = try {
-        provide {
-            auth.FileMailer(""),
-            auth.StaticConfig(auth.Config {}),
-            http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig {}),
-            sql.sqlite.Memory,
-        } {
-            if preset == "core_ep" {
-                provide { plugins.CoreEpBundle } { auth.catalog_schemas() }
-            } else if preset == "b2b_only" {
-                provide { plugins.B2bOnlyBundle } { auth.catalog_schemas() }
-            } else if preset == "full_10" {
-                provide { plugins.Full10Bundle } { auth.catalog_schemas() }
-            } else {
-                fail auth.Error.BadRequest
-            }
-        }
-    }
-    match res {
-        .Some(schemas) => schemas,
-        .None => fail auth.Error.BadRequest,
-    }
-}
-
-priv fn preset_catalog_manifest(
-    preset: str,
-) -> auth.Manifest needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    auth.PasswordHasher,
-    auth.AsymmetricVerifier,
-    crypto.Crypto,
-} fails { auth.Error } {
-    let res: Option<auth.Manifest> = try {
-        provide {
-            auth.FileMailer(""),
-            auth.StaticConfig(auth.Config {}),
-            http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig {}),
-            sql.sqlite.Memory,
-        } {
-            if preset == "core_ep" {
-                provide { plugins.CoreEpBundle } { auth.catalog_manifest("/api/auth")? }
-            } else if preset == "b2b_only" {
-                provide { plugins.B2bOnlyBundle } { auth.catalog_manifest("/api/auth")? }
-            } else if preset == "full_10" {
-                provide { plugins.Full10Bundle } { auth.catalog_manifest("/api/auth")? }
-            } else {
-                fail auth.Error.BadRequest
-            }
-        }
-    }
-    match res {
-        .Some(m) => m,
-        .None => fail auth.Error.BadRequest,
-    }
-}
-
-priv fn serve_preset_on_db(
-    preset: str,
-    port: u16,
-) needs {
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    auth.Settings,
-    auth.Mailer,
-    auth.PasswordHasher,
-    auth.AsymmetricVerifier,
-    crypto.Crypto,
-    http.Client,
-    sql.Db,
-} fails { auth.Error } {
-    let ok_opt: Option<()> = try {
-        if preset == "core_ep" {
-            provide { plugins.CoreEpBundle, auth.CatalogApp } { http.serve(port)? }
-        } else if preset == "b2b_only" {
-            provide { plugins.B2bOnlyBundle, auth.CatalogApp } { http.serve(port)? }
-        } else if preset == "full_10" {
-            provide { plugins.Full10Bundle, auth.CatalogApp } { http.serve(port)? }
-        } else {
-            fail auth.Error.BadRequest
-        }
-    }
-    if ok_opt.is_none() {
-        fail auth.Error.Internal
-    }
-}
-
 priv fn run_migrate_cmd(
-    preset: str,
+    selected: [str],
     db_url: str,
 ) needs {
     std.sys.Fs,
@@ -330,7 +30,7 @@ priv fn run_migrate_cmd(
     auth.AsymmetricVerifier,
     crypto.Crypto,
 } fails { auth.Error } {
-    let schemas = preset_catalog_schemas(preset)?
+    let schemas = selected_catalog_schemas(selected)?
     let ts = auth.now_ms()
     if db_url.starts_with("sqlite://") {
         let sq_path: str = db_url[9..db_url.len()].clone()
@@ -351,7 +51,7 @@ priv fn run_migrate_cmd(
 }
 
 priv fn run_serve_cmd(
-    preset: str,
+    selected: [str],
     db_url: str,
     port: u16,
     config_path: str,
@@ -371,6 +71,7 @@ priv fn run_serve_cmd(
     let .Some(cfg_txt) = cfg_txt_opt else { fail auth.Error.BadRequest }
     let cfg_opt: Option<auth.Config> = try std.json.decode<auth.Config>(cfg_txt)
     let .Some(config) = cfg_opt else { fail auth.Error.BadRequest }
+    auth.validate_config(config)?
     let fetch_cfg = http.ClientFetchConfig {
         allow_http: config.allow_loopback_http_idp,
         allow_private_ips: config.allow_loopback_http_idp,
@@ -385,9 +86,9 @@ priv fn run_serve_cmd(
     } {
         if db_url.starts_with("sqlite://") {
             let sq_path: str = db_url[9..db_url.len()].clone()
-            let ok_opt: Option<()> = try {
+            let ok_opt: Option<CatalogOutcome> = try {
                 provide { sql.sqlite.Open(sq_path, sql.sqlite.OpenOptions {}) } {
-                    serve_preset_on_db(preset, port)?
+                    run_with_selected_plugins(selected, .Serve(port))?
                 }
             }
             if ok_opt.is_none() { fail auth.Error.Internal }
@@ -397,9 +98,13 @@ priv fn run_serve_cmd(
         let .Some(pool) = pool_opt else { fail auth.Error.Internal }
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
-            serve_preset_on_db(preset, port)?
+            let _ = run_with_selected_plugins(selected, .Serve(port))?
         }
     }
+}
+
+priv fn usage_text() -> str {
+    "Usage: blood-auth <command> [options]\n\nCommands:\n  manifest          [--preset <core_ep|b2b_only|full_10> | --plugins <id,...>]\n  generate-sql      [--preset <...> | --plugins <id,...>] [--dialect <postgres|sqlite>]\n  migrate           [--preset <...> | --plugins <id,...>] --db <postgres://...|sqlite://...>\n  generate-client   [--preset <...> | --plugins <id,...>] --out <path.ts>\n  serve             [--preset <...> | --plugins <id,...>] --db <url> --port <port> --config <config.json>\n  crypto-probe\n"
 }
 
 priv fn dispatch_cli() needs {
@@ -421,23 +126,30 @@ priv fn dispatch_cli() needs {
         fail auth.Error.BadRequest
     }
     let cmd = args[0].clone()
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        write_stdout(usage_text())?
+        return
+    }
     let args_view = args.view_of()
 
     if cmd == "crypto-probe" {
+        validate_command_flags(args_view, [])?
         run_crypto_probe()?
         return
     }
     if cmd == "manifest" {
-        let preset = flag_value(args_view, "--preset") ?? "full_10"
-        let manifest = preset_catalog_manifest(preset)?
+        validate_command_flags(args_view, ["--preset", "--plugins"])?
+        let selected = resolve_selected_plugins(args_view)?
+        let manifest = selected_catalog_manifest(selected.view_of())?
         let out = std.json.encode(manifest)
         out.push("\n")
         write_stdout(out)?
         return
     }
     if cmd == "generate-sql" {
-        let preset = flag_value(args_view, "--preset") ?? "full_10"
-        let dialect_str = flag_value(args_view, "--dialect") ?? "postgres"
+        validate_command_flags(args_view, ["--preset", "--plugins", "--dialect"])?
+        let selected = resolve_selected_plugins(args_view)?
+        let dialect_str = flag_value_strict(args_view, "--dialect")? ?? "postgres"
         let dialect: auth.Dialect = if dialect_str == "sqlite" {
             .Sqlite
         } else if dialect_str == "postgres" {
@@ -445,21 +157,23 @@ priv fn dispatch_cli() needs {
         } else {
             fail auth.Error.BadRequest
         }
-        let schemas = preset_catalog_schemas(preset)?
+        let schemas = selected_catalog_schemas(selected.view_of())?
         let ddl = auth.generate_sql(schemas, dialect)?
         write_stdout(ddl)?
         return
     }
     if cmd == "migrate" {
-        let preset = flag_value(args_view, "--preset") ?? "full_10"
-        let .Some(db_url) = flag_value(args_view, "--db") else { fail auth.Error.BadRequest }
-        run_migrate_cmd(preset, db_url)?
+        validate_command_flags(args_view, ["--preset", "--plugins", "--db"])?
+        let selected = resolve_selected_plugins(args_view)?
+        let .Some(db_url) = flag_value_strict(args_view, "--db")? else { fail auth.Error.BadRequest }
+        run_migrate_cmd(selected.view_of(), db_url)?
         return
     }
     if cmd == "generate-client" {
-        let preset = flag_value(args_view, "--preset") ?? "full_10"
-        let .Some(out_path) = flag_value(args_view, "--out") else { fail auth.Error.BadRequest }
-        let manifest = preset_catalog_manifest(preset)?
+        validate_command_flags(args_view, ["--preset", "--plugins", "--out"])?
+        let selected = resolve_selected_plugins(args_view)?
+        let .Some(out_path) = flag_value_strict(args_view, "--out")? else { fail auth.Error.BadRequest }
+        let manifest = selected_catalog_manifest(selected.view_of())?
         let ts_code = auth.generate_typescript_client(manifest)
         if (try std.sys.write_text(out_path, ts_code)).is_err() {
             fail auth.Error.Internal
@@ -467,14 +181,15 @@ priv fn dispatch_cli() needs {
         return
     }
     if cmd == "serve" {
-        let preset = flag_value(args_view, "--preset") ?? "full_10"
-        let .Some(db_url) = flag_value(args_view, "--db") else { fail auth.Error.BadRequest }
-        let .Some(port_str) = flag_value(args_view, "--port") else { fail auth.Error.BadRequest }
-        let .Some(cfg_path) = flag_value(args_view, "--config") else { fail auth.Error.BadRequest }
+        validate_command_flags(args_view, ["--preset", "--plugins", "--db", "--port", "--config"])?
+        let selected = resolve_selected_plugins(args_view)?
+        let .Some(db_url) = flag_value_strict(args_view, "--db")? else { fail auth.Error.BadRequest }
+        let .Some(port_str) = flag_value_strict(args_view, "--port")? else { fail auth.Error.BadRequest }
+        let .Some(cfg_path) = flag_value_strict(args_view, "--config")? else { fail auth.Error.BadRequest }
         let port_opt: Option<u64> = try std.num.parse_u64(port_str)
         let .Some(port_u64) = port_opt else { fail auth.Error.BadRequest }
         if port_u64 == 0 || port_u64 > 65535 { fail auth.Error.BadRequest }
-        run_serve_cmd(preset, db_url, port_u64.to_u16(), cfg_path)?
+        run_serve_cmd(selected.view_of(), db_url, port_u64.to_u16(), cfg_path)?
         return
     }
     fail auth.Error.BadRequest
@@ -494,6 +209,61 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("blood-auth error: ${auth.error_code(err)}")
                 1u8
             },
+        }
+    }
+}
+
+test "cli plugin selection validates presets, custom plugin lists, dangling flags, dependency closure, and exact bundle parity" {
+    assert resolve_selected_plugins(["manifest", "--preset", "core_ep"])? == ["email-password"]
+    assert resolve_selected_plugins(["manifest", "--plugins", "email-password, passkey, two-factor"])?
+        == ["email-password", "passkey", "two-factor"]
+    assert resolve_selected_plugins(["manifest", "--plugins", "organization,team,role"])?
+        == ["organization", "team", "role"]
+
+    // Reject unknown plugins, duplicates, dangling/malformed flags, simultaneous --preset/--plugins, and missing organization dependency
+    assert (try validate_command_flags(["manifest", "--plguins", "oauth"], ["--preset", "--plugins"])).is_err()
+    assert (try validate_command_flags(["manifest", "extra"], ["--preset", "--plugins"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--plugins", "unknown"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--plugins", "oauth,oauth"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--plugins"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--preset"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--plugins", "--dialect", "sqlite"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--preset", "core_ep", "--preset", "full_10"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--preset", "core_ep", "--plugins", "oauth"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--plugins", "team"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--plugins", "role"])).is_err()
+    assert (try resolve_selected_plugins(["manifest", "--plugins", "sso"])).is_err()
+
+    provide {
+        std.sys.Host,
+        auth.openssl.Sys,
+        auth.openssl.Live,
+        OpenSslAsymmetric,
+        auth.Argon2idHasher,
+    } {
+        let custom = ["email-password", "passkey", "two-factor"]
+        let m = selected_catalog_manifest(custom)?
+        assert m.plugins == ["email-password", "two-factor", "passkey"]
+        let ts_code = auth.generate_typescript_client(m)
+        assert ts_code.contains("readonly emailPassword: {")
+        assert ts_code.contains("readonly twoFactor: {")
+        assert ts_code.contains("readonly passkey: {")
+        assert !ts_code.contains("readonly organization: {")
+
+        // Verify exact parity with static bundles (`CoreEpBundle`, `B2bOnlyBundle`, `Full10Bundle`)
+        provide {
+            auth.FileMailer(""),
+            auth.StaticConfig(auth.Config {}),
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {}),
+            sql.sqlite.Memory,
+        } {
+            let static_ep = provide { auth.plugins.CoreEpBundle } { auth.catalog_manifest("/api/auth")? }
+            let static_b2b = provide { auth.plugins.B2bOnlyBundle } { auth.catalog_manifest("/api/auth")? }
+            let static_full = provide { auth.plugins.Full10Bundle } { auth.catalog_manifest("/api/auth")? }
+            assert selected_catalog_manifest(resolve_selected_plugins(["manifest", "--preset", "core_ep"])?.view_of())? == static_ep
+            assert selected_catalog_manifest(resolve_selected_plugins(["manifest", "--preset", "b2b_only"])?.view_of())? == static_b2b
+            assert selected_catalog_manifest(resolve_selected_plugins(["manifest", "--preset", "full_10"])?.view_of())? == static_full
         }
     }
 }

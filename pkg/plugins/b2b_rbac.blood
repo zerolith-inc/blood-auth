@@ -1,6 +1,6 @@
 /// Official B2B multi-tenancy & RBAC wrapping `Catalog` plugins (`organization`, `team`, `role`)
 /// and inter-plugin `OrgService` (`DESIGN.md` §§2.1, 2.2, 5.6–5.8).
-namespace plugins
+namespace auth.plugins
 
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct Organization {

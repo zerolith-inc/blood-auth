@@ -156,4 +156,30 @@ test "core schema topological sort, migration checksum tamper rejection, and cus
         let norm_only = normalize_session_extensions(legacy_raw, snap.session_ext_columns.view_of())
         assert (norm_only.lookup("audit_log") ?? Map.new<str, Option<str>>()).lookup("tag") == .Some(.None)
     }
+
+    // `Config {}` omits `master_secret_hex` and fails closed on secret validation, session issuance, and HTTP dispatch
+    assert (try validate_config(Config {})).is_err()
+    assert (try validate_config(Config { master_secret_hex: "short" })).is_err()
+    assert (try validate_config(Config {
+        master_secret_hex: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    })).is_err()
+    assert (try validate_config(Config {
+        master_secret_hex: "0000000000000000000000000000000000000000000000000000000000000000",
+    })).is_err()
+    assert (try validate_config(Config {
+        master_secret_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    })).is_ok()
+
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        sql.sqlite.Memory,
+        StaticConfig(Config {}),
+        NoApiKeyHook,
+        Core,
+        CatalogApp,
+    } {
+        let _ = run_migrations(Catalog.schemas(), .Sqlite, 1000)?
+        assert http.call(.Get, "/api/auth/session").status == 500u16
+    }
 }

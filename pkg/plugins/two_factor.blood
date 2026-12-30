@@ -2,7 +2,7 @@
 /// (`±1` step skew + strict `last_totp_step` replay watermark), AES-256-GCM `enc:v1:` secret
 /// storage bound to user ID, 10 single-use SHA-256 hashed recovery codes, and `StepUp`-guarded
 /// disablement.
-namespace plugins
+namespace auth.plugins
 
 pub fn totp_code_for_step(secret_bytes: [u8], step: i64) -> str {
     let counter = if step < 0 { 0u64 } else { step.to_u64() }
@@ -99,7 +99,7 @@ priv struct RecoveryIdRow {
 }
 
 /// Stages a freshly generated TOTP secret (`enc:v1:` AES-256-GCM) and 10 recovery-code SHA-256 digests
-/// in `auth_verifications` (`DESIGN.md` §5.4 仮保存) without overwriting any currently active
+/// in `auth_verifications` (`DESIGN.md` §5.4 staging) without overwriting any currently active
 /// `auth_two_factors` or `auth_recovery_codes` rows until `/two-factor/enable` confirms the code.
 priv fn eval_two_factor_setup() -> http.Response needs { auth.SignedIn, auth.Settings, crypto.Crypto, sql.Db, std.sys.Clock, std.sys.Random } fails { auth.Error } {
     let proof = auth.SignedIn.current()
