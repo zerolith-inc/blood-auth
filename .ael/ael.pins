@@ -3,20 +3,23 @@
     "invariant.authn_protocols": {
       "verifier_files": {
         "formal/smt/TokenSecurity.smt2": {
-          "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
+          "content_hash": "874f34cd03d229f3c35544dfda1f742b1479f38e5b38d1f32fd9bc0032221875"
         },
         "verification/protocols/check.py": {
-          "content_hash": "45c21c2306718d8e879a0949541e48dd2dfb936b1aec9ef994e26b67ffcc55b6"
+          "content_hash": "c1127c028331e31107d8aac1c31f13c05f99eaf2c4a9dd1e624321f862c19845"
+        },
+        "verification/protocols/v02_ceremonies.py": {
+          "content_hash": "8abeb67e5f928a54d570778d15f4db46d00310f5e48062e7ccc6d4715680d5fe"
         }
       }
     },
     "invariant.crypto_and_secrets": {
       "verifier_files": {
         "formal/smt/TokenSecurity.smt2": {
-          "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
+          "content_hash": "874f34cd03d229f3c35544dfda1f742b1479f38e5b38d1f32fd9bc0032221875"
         },
         "verification/crypto/check.py": {
-          "content_hash": "7fc725d9fbf34ab0a8dc0181dd70b96ebf9029c562320ebe586ac09a3b1991a0"
+          "content_hash": "b967be6c5aa74b89be0f50dc615ac3459ffcdfa1ebb47f5afbb1de09a183c514"
         }
       }
     },
@@ -32,7 +35,7 @@
           "content_hash": "b3eaec4350c14b5eb57dd6ab00d7e8ec4879e50824dd830c41d40c3e343acdd6"
         },
         "formal/laws.sh": {
-          "content_hash": "cb8f5bd8be8a651e9a5214fb2eacddc8d5669a85d7ef99600a8b4215bc972ce1"
+          "content_hash": "97039ae52e5b775f22f1be6273fe16b005d68d48bb239e9015c008e67de17e2f"
         },
         "nix/blood.nix": {
           "content_hash": "f0aa684f2de1a3c8bd632c0260f3753287905ec86fb297a7514ce1d38cc80a7a"
@@ -41,32 +44,38 @@
           "content_hash": "454a81f0b765d79744e0eb5266674bceb28fcf4e75cefda60f86ef43a9abf9fb"
         },
         "tools/verify": {
-          "content_hash": "e0cf5f00de1960c77884e968e6454acdbe480ed555a42c8e967026fd4597b3c0"
+          "content_hash": "8e99f222e94ae9ddedc67292213bff5b525069fcb2bf02c47909202bf5250157"
         },
         "verification/check_obligations.py": {
-          "content_hash": "9cbf29afa82cb2c4d6dcdb89ee2c6b381c5ac9fd73bbec6ba4a9d867802d9590"
+          "content_hash": "7bf9dc841152984886f108154c0311849cf90615aff7e449a73543ad67b54b39"
+        },
+        "verification/common/contracts.py": {
+          "content_hash": "1bc11c60a55c6939e33855b957b8307bae5f98adf181f8a0328f139a355cd5e3"
         },
         "verification/common/db_harness.py": {
           "content_hash": "3b685c568660600763c3a19e5699bfad48efacabb6f284b238907b23d0397a32"
         },
         "verification/common/server_harness.py": {
-          "content_hash": "d6c7888d886e435e8dd027cc0a42402657c0f61d3784d02d49f89f8268d59530"
+          "content_hash": "6caf3a1b3f4dfbd0ce6f029f2b7bc6f3734d32ec3ec503213e73fc10938aaa6e"
         },
         "verification/obligations.json": {
-          "content_hash": "90b9645dd25cb4bafcb02456ffb97ee8b8a325bba459b1e3a586c9287af29331"
+          "content_hash": "ec8fac37518153658a7d1cf1f4386eb4a28d8ad31b6e30f86a82c2d499d2ec3d"
         }
       }
     },
     "invariant.multitenant_rbac_and_enterprise": {
       "verifier_files": {
         "formal/alloy/MultiTenantRbac.als": {
-          "content_hash": "022e62ec3e71dad9700569d3bd4571ac352e7355324d499900b68b1905c267bd"
+          "content_hash": "1ea8f6b6b66b6d6ceff096b1254593116096d966b94db449465ebb8016945a39"
         },
         "formal/lean/Capabilities.lean": {
-          "content_hash": "8627b75c93ce7fac246a2c0a0badd3b9c7c891939eb68852c9ea81d4414c249a"
+          "content_hash": "88e1944a9734c45ac30d948d1a94a29587c96e90359ffda55721cfae1d143dfb"
         },
         "verification/tenancy/check.py": {
-          "content_hash": "ec96fc0b38f9696a8091049913fdd8538ddf8a957543c49ee96980ce7dd2b2f6"
+          "content_hash": "5125160493788e1a9ac44a271998e1b5e6c486dd61d133b92815bac228ef3504"
+        },
+        "verification/tenancy/v02_org_admin.py": {
+          "content_hash": "c2dd993ff94e0277bb748460c0c6ffbb5f67c93a1cf59bbe30a269a04ec8e725"
         }
       }
     },
@@ -76,27 +85,27 @@
           "content_hash": "d72bf13c23932772c773c045895a33f1d4029864fa1861248e94c6d16e8e4112"
         },
         "verification/schema/check.py": {
-          "content_hash": "454bb0f6ee85c82413bb66eaaeb3250cb182096502b91fd62a568aa18860bdbd"
+          "content_hash": "e2f59a6937a57ae8ff9ef77587bb0bac565aa1916a174b67dac034bfe6505409"
         }
       }
     },
     "invariant.sdk_and_codegen": {
       "verifier_files": {
         "verification/sdk/check.py": {
-          "content_hash": "0b7567bbb9c4b0bd17c03a495c9827ba6de3b1ade90e76baee2e04272ac39999"
+          "content_hash": "8be9c790c83143bea28b53f943f38794eb92f4cfd0fc3ad1871077586fa7509f"
         }
       }
     },
     "invariant.session_cache_and_csrf": {
       "verifier_files": {
         "formal/smt/TokenSecurity.smt2": {
-          "content_hash": "2356ef84a3ee3686edf7259a55f265863a94d7a1ad914a5ec9633b3432f33640"
+          "content_hash": "874f34cd03d229f3c35544dfda1f742b1479f38e5b38d1f32fd9bc0032221875"
         },
         "formal/tla/SessionLifecycle.tla": {
           "content_hash": "055d190610c0371b265521481a922f59b0e1b2f79d615cda1f64da68341d8125"
         },
         "verification/session/check.py": {
-          "content_hash": "992a00f0e74c94b8ddc9c5c57980a75d0bd38c1a1ef2d9226b05ac0713f8f46f"
+          "content_hash": "c0fe31405eb96d8b8fe80147bd18241bb10c4ebf93910460707eb39d3c8b838a"
         }
       }
     }

@@ -15,6 +15,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import psycopg
 
+from verification.common.contracts import detect_contract_generation, full_preset_name
 from verification.common.db_harness import ephemeral_postgres18, sqlite_conn
 
 TYPE_MAP = {
@@ -42,7 +43,10 @@ B2B_ONLY_TABLES = CORE_EP_TABLES | {
     "auth_sso_replay",
 }
 
-REQUIRED_MIGRATED_PLUGINS = {
+CONTRACT_GEN = "0.2"
+FULL_PRESET = "full_14"
+
+BASE_MIGRATED_PLUGINS = {
     "core",
     "two-factor",
     "passkey",
@@ -53,7 +57,7 @@ REQUIRED_MIGRATED_PLUGINS = {
     "sso",
 }
 
-REQUIRED_FULL_TABLES = {
+BASE_FULL_TABLES = {
     "auth_migrations",
     "auth_users",
     "auth_sessions",
@@ -72,6 +76,17 @@ REQUIRED_FULL_TABLES = {
     "auth_sso_providers",
     "auth_sso_replay",
 }
+
+REQUIRED_MIGRATED_PLUGINS = BASE_MIGRATED_PLUGINS | {"email-otp", "admin", "anonymous"}
+REQUIRED_FULL_TABLES = BASE_FULL_TABLES | {"auth_email_otps"}
+
+
+def configure_generation(gen: str) -> None:
+    global CONTRACT_GEN, FULL_PRESET, REQUIRED_MIGRATED_PLUGINS, REQUIRED_FULL_TABLES
+    CONTRACT_GEN = gen
+    FULL_PRESET = full_preset_name(gen)
+    REQUIRED_MIGRATED_PLUGINS = BASE_MIGRATED_PLUGINS | ({"email-otp", "admin", "anonymous"} if gen != "0.1" else set())
+    REQUIRED_FULL_TABLES = BASE_FULL_TABLES | ({"auth_email_otps"} if gen != "0.1" else set())
 
 # Declarative (logical_type, not_null) contract for every DESIGN.md table (non-PK columns enforce NOT NULL when True)
 EXPECTED_SCHEMA_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
@@ -147,6 +162,11 @@ EXPECTED_SCHEMA_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
     "auth_sso_replay": {
         "assertion_id": ("Text", False), "provider_id": ("Id", True), "expires_at_ms": ("Int64", True),
     },
+    "auth_email_otps": {
+        "id": ("Id", False), "email_normalized": ("Text", True), "purpose": ("Text", True),
+        "code_hash": ("Text", True), "attempts": ("Int64", True), "max_attempts": ("Int64", True),
+        "expires_at_ms": ("Int64", True), "consumed_at_ms": ("Int64", False), "created_at_ms": ("Int64", True),
+    },
 }
 
 
@@ -154,11 +174,20 @@ def assert_column_types_and_not_null(query_fn, dialect: str, tables: set[str], f
     tmap = TYPE_MAP[dialect]
     for tbl in sorted(tables):
         expected = dict(EXPECTED_SCHEMA_COLUMNS[tbl])
+        if CONTRACT_GEN != "0.1" and tbl == "auth_users":
+            expected["disabled"] = ("Bool", True)
         if full_extensions and tbl == "auth_users":
             expected["two_factor_enabled"] = ("Bool", True)
+            if CONTRACT_GEN != "0.1":
+                expected["is_admin"] = ("Bool", True)
+                expected["banned_at_ms"] = ("Int64", False)
+                expected["ban_reason"] = ("Text", False)
+                expected["is_anonymous"] = ("Bool", True)
         if full_extensions and tbl == "auth_sessions":
             expected["org_active_id"] = ("Id", False)
             expected["team_active_id"] = ("Id", False)
+            if CONTRACT_GEN != "0.1":
+                expected["impersonated_by"] = ("Id", False)
         if dialect == "sqlite":
             actual = {r[1]: (r[2].upper(), bool(r[3]) or bool(r[5])) for r in query_fn(f"PRAGMA table_info({tbl})")}
         else:
@@ -799,6 +828,20 @@ def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_t
         ("_assert_1", "sso_1", 999999),
         "PRIMARY KEY(auth_sso_replay.assertion_id)",
     )
+    if CONTRACT_GEN != "0.1":
+        exec_fn(
+            "INSERT INTO auth_email_otps(id, email_normalized, purpose, code_hash, attempts, max_attempts, expires_at_ms, consumed_at_ms, created_at_ms) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            ("otp_1", "stage1@example.test", "sign_in", "a" * 64, 0, 5, 999999, None, 2000),
+        )
+        expect_integrity_error(
+            exec_fn, integrity_exc,
+            "INSERT INTO auth_email_otps(id, email_normalized, purpose, code_hash, attempts, max_attempts, expires_at_ms, created_at_ms) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            ("otp_1", "stage1@example.test", "sign_in", "b" * 64, 0, 5, 999999, 2001),
+            "PRIMARY KEY(auth_email_otps.id)",
+        )
+        exec_fn("DELETE FROM auth_email_otps WHERE id = %s", ("otp_1",))
 
     # 1. Cascade checks from auth_users deletion (usr_stage1 deleted while usr_stage2 & org_1 remain)
     exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_stage1",))
@@ -884,7 +927,7 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
             1, sqlite3.IntegrityError, "sq_b2b_ddl",
         )
 
-    sq_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "sqlite"], text=True, timeout=30)
+    sq_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", FULL_PRESET, "--dialect", "sqlite"], text=True, timeout=30)
     with sqlite3.connect(":memory:") as mem:
         mem.execute("PRAGMA foreign_keys = ON")
         mem.executescript(sq_ddl)
@@ -900,7 +943,7 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
             1, b"\xa5\x01\x02", sqlite3.IntegrityError, "sq_full_ddl",
         )
 
-    # 2. Staged SQLite migrate: core_ep -> full_10 -> idempotency -> tamper rejection
+    # 2. Staged SQLite migrate: core_ep -> full preset -> idempotency -> tamper rejection
     with tempfile.TemporaryDirectory(prefix="blood-auth-prod-mig-") as tmp:
         sq_file = Path(tmp) / "prod.sqlite"
         sq_url = f"sqlite://{sq_file}"
@@ -925,8 +968,8 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
             if b2b_mig_tables != B2B_ONLY_TABLES:
                 raise AssertionError(f"SQLite b2b_only migrate unexpected tables: {sorted(b2b_mig_tables ^ B2B_ONLY_TABLES)}")
 
-        subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
-        subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
+        subprocess.run([str(adapter), "migrate", "--preset", FULL_PRESET, "--db", sq_url], check=True, timeout=30)
+        subprocess.run([str(adapter), "migrate", "--preset", FULL_PRESET, "--db", sq_url], check=True, timeout=30)
 
         with sqlite_conn(sq_file) as conn:
             sq_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
@@ -944,14 +987,14 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
             )
             conn.execute("UPDATE auth_migrations SET checksum = 'corrupted_hash' WHERE plugin_id = 'core'")
 
-        if subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], capture_output=True, text=True).returncode == 0:
+        if subprocess.run([str(adapter), "migrate", "--preset", FULL_PRESET, "--db", sq_url], capture_output=True, text=True).returncode == 0:
             raise AssertionError("blood-auth migrate failed to reject tampered checksum on SQLite")
         checked["sqlite"] = True
 
     if run_postgres:
         pg_core_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "core_ep", "--dialect", "postgres"], text=True, timeout=30)
         pg_b2b_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "b2b_only", "--dialect", "postgres"], text=True, timeout=30)
-        pg_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "postgres"], text=True, timeout=30)
+        pg_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", FULL_PRESET, "--dialect", "postgres"], text=True, timeout=30)
         with ephemeral_postgres18() as dsn:
             with psycopg.connect(dsn, autocommit=True) as admin:
                 admin.execute("CREATE DATABASE ddl_core_probe")
@@ -1018,8 +1061,8 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
                 if pg_b2b_mig_tables != B2B_ONLY_TABLES:
                     raise AssertionError(f"Postgres b2b_only migrate unexpected tables: {sorted(pg_b2b_mig_tables ^ B2B_ONLY_TABLES)}")
 
-            subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], check=True, timeout=30)
-            subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], check=True, timeout=30)
+            subprocess.run([str(adapter), "migrate", "--preset", FULL_PRESET, "--db", dsn], check=True, timeout=30)
+            subprocess.run([str(adapter), "migrate", "--preset", FULL_PRESET, "--db", dsn], check=True, timeout=30)
             with psycopg.connect(dsn, autocommit=True) as conn:
                 pg_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
                 if missing_pg_plugins := (REQUIRED_MIGRATED_PLUGINS - pg_plugins):
@@ -1036,7 +1079,7 @@ def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]
                 )
                 conn.execute("UPDATE auth_migrations SET checksum = 'corrupted_hash' WHERE plugin_id = 'core'")
 
-            if subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], capture_output=True, text=True).returncode == 0:
+            if subprocess.run([str(adapter), "migrate", "--preset", FULL_PRESET, "--db", dsn], capture_output=True, text=True).returncode == 0:
                 raise AssertionError("blood-auth migrate failed to reject tampered checksum on PostgreSQL 18")
             checked["postgres"] = True
     return checked
@@ -1049,6 +1092,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/schema.json"))
     args = ap.parse_args()
 
+    configure_generation(detect_contract_generation(args.adapter))
     run_pg = not args.quick
     mutations = verify_mutations_and_reference(run_pg)
     prod = {"sqlite": False, "postgres": False}
@@ -1058,12 +1102,13 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
         "suite": "schema",
+        "contract_generation": CONTRACT_GEN,
         "postgres18_exercised": run_pg,
         "mutations": mutations,
         "product_engines": prod,
         "product_status": "verified" if args.adapter else "unassessed",
     }, indent=2) + "\n")
-    print(f"V5 schema: sqlite+pg18={run_pg}, {len(mutations)} mutations caught, product={prod}")
+    print(f"V5 schema (gen={CONTRACT_GEN}): sqlite+pg18={run_pg}, {len(mutations)} mutations caught, product={prod}")
 
 
 if __name__ == "__main__":

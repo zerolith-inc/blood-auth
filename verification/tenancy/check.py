@@ -21,8 +21,10 @@ from lxml import etree
 from signxml import XMLSigner, XMLVerifier, methods
 from signxml.exceptions import InvalidInput, InvalidSignature
 
+from verification.common.contracts import detect_contract_generation
 from verification.common.db_harness import audit_db_no_plaintext_secrets, ephemeral_postgres18
 from verification.common.server_harness import http_json, running_blood_auth_server
+from verification.tenancy.v02_org_admin import verify_live_v02_tenancy, verify_v02_tenancy_mutations
 
 SAML_NS = "urn:oasis:names:tc:SAML:2.0:assertion"
 SAMLP_NS = "urn:oasis:names:tc:SAML:2.0:protocol"
@@ -591,14 +593,22 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         )
 
 
-def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:
+def run_product_checks(adapter: Path, run_pg: bool, contract_gen: str) -> dict[str, bool]:
     engines = {"sqlite": False, "postgres": False}
     with tempfile.TemporaryDirectory(prefix="blood-auth-tenancy-sq-") as tmp:
         verify_live_tenancy(adapter, f"sqlite://{Path(tmp) / 'tenancy.sqlite'}")
+        if contract_gen != "0.1":
+            verify_live_v02_tenancy(adapter, f"sqlite://{Path(tmp) / 'tenancy_v02.sqlite'}")
         engines["sqlite"] = True
     if run_pg:
         with ephemeral_postgres18() as dsn:
             verify_live_tenancy(adapter, dsn)
+            if contract_gen != "0.1":
+                import psycopg
+
+                with psycopg.connect(dsn, autocommit=True) as adm:
+                    adm.execute("CREATE DATABASE tenancy_v02")
+                verify_live_v02_tenancy(adapter, dsn.rsplit("/", 1)[0] + "/tenancy_v02")
             engines["postgres"] = True
     return engines
 
@@ -610,19 +620,21 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/tenancy.json"))
     args = ap.parse_args()
 
-    mutations = verify_reference_and_mutations()
+    contract_gen = detect_contract_generation(args.adapter)
+    mutations = {**verify_reference_and_mutations(), **verify_v02_tenancy_mutations()}
     engines = {"sqlite": False, "postgres": False}
     if args.adapter:
-        engines = run_product_checks(args.adapter, run_pg=not args.quick)
+        engines = run_product_checks(args.adapter, run_pg=not args.quick, contract_gen=contract_gen)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
         "suite": "tenancy",
+        "contract_generation": contract_gen,
         "mutations": mutations,
         "product_engines": engines,
         "product_status": "verified" if args.adapter else "unassessed",
     }, indent=2) + "\n")
-    print(f"V4 tenancy: {len(mutations)} mutations caught, product={engines}")
+    print(f"V4 tenancy (gen={contract_gen}): {len(mutations)} mutations caught, product={engines}")
 
 
 if __name__ == "__main__":

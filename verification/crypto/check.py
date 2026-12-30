@@ -11,13 +11,17 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from cryptography.exceptions import InvalidKey, InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, utils
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+from verification.common.contracts import detect_contract_generation
 
 
 def b64u_nopad(data: bytes) -> str:
@@ -114,7 +118,7 @@ def ref_verify_asymmetric(vec: dict) -> bool:
     raise ValueError(f"Unknown asymmetric op: {op}")
 
 
-def build_vectors(stress: bool) -> list[dict]:
+def build_vectors(stress: bool, contract_gen: str) -> list[dict]:
     vectors: list[dict] = []
     salt = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
     pw = b"correct-horse-battery-staple"
@@ -210,6 +214,39 @@ def build_vectors(stress: bool) -> list[dict]:
         {"op": "ps256_verify", "n_hex": n_bytes.hex(), "e_hex": e_bytes.hex(), "msg_b64": b64u_nopad(msg), "sig_hex": (ps256_sig[:-1] + bytes([ps256_sig[-1] ^ 1])).hex(), "expect": False},
     ])
 
+    if contract_gen != "0.1":
+        ec_p8_pem = ec_sk.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii")
+        rsa_p8_pem = rsa_sk.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii")
+        vectors.extend([
+            {
+                "op": "es256_sign_pkcs8",
+                "pkcs8_pem": ec_p8_pem,
+                "msg_b64": b64u_nopad(msg),
+                "expect_ok": True,
+                "expect_pub_hex": sec1_uncompressed.hex(),
+            },
+            {
+                "op": "es256_sign_pkcs8",
+                "pkcs8_pem": rsa_p8_pem,
+                "msg_b64": b64u_nopad(msg),
+                "expect_ok": False,
+            },
+            {
+                "op": "es256_sign_pkcs8",
+                "pkcs8_pem": "-----BEGIN PRIVATE KEY-----\nINVALID\n-----END PRIVATE KEY-----\n",
+                "msg_b64": b64u_nopad(msg),
+                "expect_ok": False,
+            },
+        ])
+
     if stress:
         for i in range(16):
             extra_msg = os.urandom(64 + i)
@@ -266,6 +303,23 @@ def verify_reference_and_mutations(vectors: list[dict]) -> dict[str, str]:
             except InvalidTag:
                 assert not vec["expect_ok"]
                 aad_swap_rejected = True
+        elif op == "es256_sign_pkcs8":
+            try:
+                loaded_sk = serialization.load_pem_private_key(vec["pkcs8_pem"].encode("ascii"), password=None)
+                if not isinstance(loaded_sk, ec.EllipticCurvePrivateKey) or not isinstance(loaded_sk.curve, ec.SECP256R1):
+                    raise ValueError("not_p256")
+                der_out = loaded_sk.sign(b64u_decode(vec["msg_b64"]), ec.ECDSA(hashes.SHA256()))
+                r_v, s_v = utils.decode_dss_signature(der_out)
+                p1363_out = r_v.to_bytes(32, "big") + s_v.to_bytes(32, "big")
+                assert vec["expect_ok"] is True
+                assert ref_verify_asymmetric({
+                    "op": "es256_verify",
+                    "pub_hex": vec["expect_pub_hex"],
+                    "msg_b64": vec["msg_b64"],
+                    "sig_hex": p1363_out.hex(),
+                }) is True
+            except ValueError:
+                assert vec["expect_ok"] is False
         else:
             asym_checked += 1
             actual_sig_ok = ref_verify_asymmetric(vec)
@@ -277,6 +331,25 @@ def verify_reference_and_mutations(vectors: list[dict]) -> dict[str, str]:
     if asym_checked < 8 or not asym_empty_rejected:
         raise AssertionError("Asymmetric signature oracle failed sanity check")
 
+    # Unconditional reference + negative mutation check for PKCS#8 ES256 JWS P1363 signing (Apple .p8 client_secret)
+    ref_ec_sk = ec.generate_private_key(ec.SECP256R1())
+    ref_other_ec = ec.generate_private_key(ec.SECP256R1())
+    ref_p8 = ref_ec_sk.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    loaded_p8 = serialization.load_pem_private_key(ref_p8, password=None)
+    assert isinstance(loaded_p8, ec.EllipticCurvePrivateKey)
+    jwt_input = b"eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJ0ZWFtMSIsInN1YiI6ImNsaWVudDEifQ"
+    der_s = loaded_p8.sign(jwt_input, ec.ECDSA(hashes.SHA256()))
+    rr, ss = utils.decode_dss_signature(der_s)
+    p1363_s = rr.to_bytes(32, "big") + ss.to_bytes(32, "big")
+    other_nums = ref_other_ec.public_key().public_numbers()
+    other_sec1 = (b"\x04" + other_nums.x.to_bytes(32, "big") + other_nums.y.to_bytes(32, "big")).hex()
+    good_nums = ref_ec_sk.public_key().public_numbers()
+    good_sec1 = (b"\x04" + good_nums.x.to_bytes(32, "big") + good_nums.y.to_bytes(32, "big")).hex()
+    assert ref_verify_asymmetric({"op": "es256_verify", "pub_hex": good_sec1, "msg_b64": b64u_nopad(jwt_input), "sig_hex": p1363_s.hex()}) is True
+    wrong_key_rejected = not ref_verify_asymmetric({"op": "es256_verify", "pub_hex": other_sec1, "msg_b64": b64u_nopad(jwt_input), "sig_hex": p1363_s.hex()})
+    tampered_p1363 = (bytes([p1363_s[0] ^ 0x01]) + p1363_s[1:]).hex()
+    tamper_p1363_rejected = not ref_verify_asymmetric({"op": "es256_verify", "pub_hex": good_sec1, "msg_b64": b64u_nopad(jwt_input), "sig_hex": tampered_p1363})
+
     raw_tok = "ses_tok_secretValue1234567890"
     hashed_tok = hashlib.sha256(raw_tok.encode()).hexdigest()
     assert audit_stored_token_hashes([raw_tok], [hashed_tok]) is True
@@ -286,6 +359,7 @@ def verify_reference_and_mutations(vectors: list[dict]) -> dict[str, str]:
         "mut_weak_argon2_flagged_rehash": {"argon2id", "pbkdf2-sha256"} <= rehashed_algs,
         "mut_overlong_password_rejected": False,
         "mut_asymmetric_sig_tamper_rejected": asym_empty_rejected,
+        "mut_es256_wrong_key_or_tampered_sig_rejected": wrong_key_rejected and tamper_p1363_rejected,
     }
     try:
         ref_phc_verify(b"A" * 129, vectors[0]["phc"])
@@ -374,6 +448,20 @@ def run_product_adapter(adapter: Path, vectors: list[dict]) -> int:
                 raise AssertionError(f"Vector {idx} ({op}): expected ok={vec['expect_ok']}, got {got}")
             if vec["expect_ok"] and got.get("plain_b64") != vec["expect_plain_b64"]:
                 raise AssertionError(f"Vector {idx} ({op}) plaintext mismatch: {got}")
+        elif op == "es256_sign_pkcs8":
+            if bool(got.get("ok")) != vec["expect_ok"]:
+                raise AssertionError(f"Vector {idx} ({op}): expected ok={vec['expect_ok']}, got {got}")
+            if vec["expect_ok"]:
+                sig_hex = got.get("sig_hex", "")
+                if len(sig_hex) != 128:
+                    raise AssertionError(f"Vector {idx} ({op}): expected 64-byte P1363 hex signature, got {got}")
+                if not ref_verify_asymmetric({
+                    "op": "es256_verify",
+                    "pub_hex": vec["expect_pub_hex"],
+                    "msg_b64": vec["msg_b64"],
+                    "sig_hex": sig_hex,
+                }):
+                    raise AssertionError(f"Vector {idx} ({op}): ES256 signature failed independent P-256 verification: {got}")
         else:
             if bool(got.get("valid")) != vec["expect"]:
                 raise AssertionError(f"Vector {idx} ({op}): expected {vec['expect']}, got {got}")
@@ -387,7 +475,8 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/crypto.json"))
     args = ap.parse_args()
 
-    vectors = build_vectors(args.stress)
+    contract_gen = detect_contract_generation(args.adapter)
+    vectors = build_vectors(args.stress, contract_gen)
     mutations = verify_reference_and_mutations(vectors)
     product_checked = 0
     if args.adapter:
@@ -396,12 +485,13 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
         "suite": "crypto",
+        "contract_generation": contract_gen,
         "oracle_vectors": len(vectors),
         "mutations": mutations,
         "product_vectors_verified": product_checked,
         "product_status": "verified" if args.adapter else "unassessed",
     }, indent=2) + "\n")
-    print(f"V1 crypto: {len(vectors)} oracle vectors, {len(mutations)} mutations caught, product={product_checked}")
+    print(f"V1 crypto (gen={contract_gen}): {len(vectors)} oracle vectors, {len(mutations)} mutations caught, product={product_checked}")
 
 
 if __name__ == "__main__":

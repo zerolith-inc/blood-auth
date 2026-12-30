@@ -7,9 +7,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
-os.chdir(Path(__file__).resolve().parents[1])
+ROOT = Path(__file__).resolve().parents[1]
+os.chdir(ROOT)
+sys.path.insert(0, str(ROOT))
+from verification.common.contracts import detect_contract_generation
 
 
 def main() -> None:
@@ -28,6 +32,7 @@ def main() -> None:
     record: dict = {
         "commit": commit,
         "suite": args.suite,
+        "contract_generation": "0.2",
         "product": "unassessed",
         "steps": [],
         "complete": False,
@@ -62,6 +67,8 @@ def main() -> None:
             step("blood_test", "blood", "test", "--all-reaching")
             step("blood_test_release", "blood", "test", "--release", "--all-reaching")
             step("blood_build", "blood", "build", "--release", "pkg/cli", "-o", adapter_bin)
+            record["contract_generation"] = detect_contract_generation(adapter_bin)
+            save()
             adapter_args = ["--adapter", str(adapter_bin)]
 
         quick_flag = ["--quick"] if args.suite == "quick" else []

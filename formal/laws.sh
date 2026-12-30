@@ -44,6 +44,12 @@ required = {
     "REFUTE:webauthn_non_strict_counter",
     "PROOF:totp_monotonic_watermark",
     "REFUTE:totp_missing_watermark",
+    "PROOF:open_redirect_guard",
+    "REFUTE:open_redirect_protocol_relative",
+    "PROOF:email_otp_attempt_ceiling",
+    "REFUTE:email_otp_unbounded_attempts",
+    "PROOF:oauth_form_post_cookie_security",
+    "REFUTE:samesite_none_without_secure",
 }
 missing = required - observed.keys()
 if missing:
@@ -58,9 +64,12 @@ jq -e '.commands |
     (.TeamBoundToMemberOrg.type == "check" and (.TeamBoundToMemberOrg.solution | length) == 0) and
     (.ApiKeyLeastPrivilege.type == "check" and (.ApiKeyLeastPrivilege.solution | length) == 0) and
     (.SsoRequiresVerifiedDomain.type == "check" and (.SsoRequiresVerifiedDomain.solution | length) == 0) and
+    (.BannedUserAndApiKeyDenied.type == "check" and (.BannedUserAndApiKeyDenied.solution | length) == 0) and
+    (.SoleOwnerLeavePreservesOwner.type == "check" and (.SoleOwnerLeavePreservesOwner.solution | length) == 0) and
     (.WitnessUnverifiedSsoHijack.type == "run" and (.WitnessUnverifiedSsoHijack.solution | length) >= 1) and
     (.WitnessCrossOrgTeamBug.type == "run" and (.WitnessCrossOrgTeamBug.solution | length) >= 1) and
-    (.WitnessApiKeyScopeEscalation.type == "run" and (.WitnessApiKeyScopeEscalation.solution | length) >= 1)' \
+    (.WitnessApiKeyScopeEscalation.type == "run" and (.WitnessApiKeyScopeEscalation.solution | length) >= 1) and
+    (.WitnessSoleOwnerOrphanBug.type == "run" and (.WitnessSoleOwnerOrphanBug.solution | length) >= 1)' \
     "$work/alloy/receipt.json" >/dev/null
 echo "Alloy: multi-tenant RBAC, team org-containment, API key scope, and SSO domain checks passed (negative witnesses >= 1)"
 

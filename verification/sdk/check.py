@@ -13,115 +13,32 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import psycopg
 
+from verification.common.contracts import (
+    detect_contract_generation,
+    full_preset_name,
+    sdk_contract,
+)
 from verification.common.db_harness import ephemeral_postgres18
 from verification.common.server_harness import http_json, running_blood_auth_server
 
-PLUGIN_TO_NAMESPACE = {
-    "email-password": "emailPassword",
-    "oauth": "oauth",
-    "magic-link": "magicLink",
-    "two-factor": "twoFactor",
-    "passkey": "passkey",
-    "organization": "organization",
-    "team": "team",
-    "role": "role",
-    "api-key": "apiKey",
-    "sso": "sso",
-}
-
-# Per-plugin normative endpoint contract: (method, path) -> (required_fields_type_map, optional_fields_type_map)
-REQUIRED_PLUGIN_ENDPOINTS: dict[str, dict[tuple[str, str], tuple[dict[str, str], dict[str, str]]]] = {
-    "email-password": {
-        ("POST", "/email-password/sign-up"): ({"email": "string", "password": "string", "name": "string"}, {}),
-        ("POST", "/email-password/sign-in"): ({"email": "string", "password": "string"}, {}),
-        ("POST", "/email-password/send-verification"): ({"email": "string"}, {}),
-        ("POST", "/email-password/verify-email"): ({"token": "string"}, {}),
-        ("POST", "/email-password/forgot-password"): ({"email": "string"}, {}),
-        ("POST", "/email-password/reset-password"): ({"token": "string", "new_password": "string"}, {}),
-        ("POST", "/email-password/change-password"): ({"current_password": "string", "new_password": "string"}, {}),
-    },
-    "oauth": {
-        ("POST", "/oauth/authorize"): ({"provider": "string"}, {"redirect_uri": "string", "scopes": "string[]"}),
-        ("POST", "/oauth/callback"): ({"provider": "string", "code": "string", "state": "string"}, {}),
-    },
-    "magic-link": {
-        ("POST", "/magic-link/send"): ({"email": "string"}, {"redirect_uri": "string"}),
-        ("POST", "/magic-link/verify"): ({"token": "string"}, {}),
-    },
-    "two-factor": {
-        ("POST", "/two-factor/setup"): ({}, {}),
-        ("POST", "/two-factor/enable"): ({"code": "string"}, {}),
-        ("POST", "/two-factor/verify-totp"): ({"challenge_token": "string", "code": "string"}, {}),
-        ("POST", "/two-factor/verify-recovery"): ({"challenge_token": "string", "recovery_code": "string"}, {}),
-        ("POST", "/two-factor/disable"): ({}, {}),
-    },
-    "passkey": {
-        ("POST", "/passkey/register/options"): ({}, {"name": "string"}),
-        ("POST", "/passkey/register/verify"): (
-            {"credential_id": "string", "client_data_json_b64": "string", "attestation_object_b64": "string"},
-            {"name": "string", "transports": "string[]"},
-        ),
-        ("POST", "/passkey/authenticate/options"): ({}, {}),
-        ("POST", "/passkey/authenticate/verify"): (
-            {"credential_id": "string", "client_data_json_b64": "string", "authenticator_data_b64": "string", "signature_b64": "string"},
-            {},
-        ),
-        ("GET", "/passkey/list"): ({}, {}),
-        ("POST", "/passkey/delete"): ({"id": "string"}, {}),
-    },
-    "organization": {
-        ("POST", "/organization/create"): ({"name": "string", "slug": "string"}, {}),
-        ("GET", "/organization/list"): ({}, {}),
-        ("POST", "/organization/set-active"): ({"org_id": "string"}, {}),
-        ("POST", "/organization/invite"): ({"org_id": "string", "email": "string", "role": "string"}, {}),
-        ("POST", "/organization/accept-invite"): ({"token": "string"}, {}),
-        ("GET", "/organization/members"): ({"org_id": "string"}, {}),
-        ("POST", "/organization/remove-member"): ({"org_id": "string", "user_id": "string"}, {}),
-    },
-    "team": {
-        ("POST", "/team/create"): ({"org_id": "string", "name": "string", "slug": "string"}, {}),
-        ("GET", "/team/list"): ({"org_id": "string"}, {}),
-        ("POST", "/team/add-member"): ({"org_id": "string", "team_id": "string", "user_id": "string"}, {}),
-        ("POST", "/team/remove-member"): ({"org_id": "string", "team_id": "string", "user_id": "string"}, {}),
-        ("POST", "/team/set-active"): ({"team_id": "string"}, {"org_id": "string"}),
-    },
-    "role": {
-        ("POST", "/role/create"): ({"org_id": "string", "name": "string", "permissions": "string[]"}, {}),
-        ("POST", "/role/update"): ({"org_id": "string", "name": "string", "permissions": "string[]"}, {}),
-        ("POST", "/role/assign"): ({"org_id": "string", "user_id": "string", "role": "string"}, {}),
-        ("POST", "/role/check"): ({"org_id": "string", "permission": "string"}, {}),
-    },
-    "api-key": {
-        ("POST", "/api-key/create"): (
-            {"name": "string", "scopes": "string[]"},
-            {"org_id": "string", "rate_limit_max": "number", "rate_limit_window_ms": "number", "expires_at_ms": "number"},
-        ),
-        ("GET", "/api-key/list"): ({}, {}),
-        ("POST", "/api-key/revoke"): ({"id": "string"}, {}),
-        ("POST", "/api-key/verify"): ({"key": "string"}, {}),
-    },
-    "sso": {
-        ("POST", "/sso/register"): (
-            {"org_id": "string", "kind": "string", "domain": "string"},
-            {
-                "default_role": "string", "saml_entity_id": "string", "saml_sso_url": "string",
-                "saml_sp_acs_url": "string", "saml_idp_cert_pem": "string", "saml_idp_rsa_n_hex": "string",
-                "saml_idp_rsa_e_hex": "string", "oidc_issuer": "string", "oidc_client_id": "string", "oidc_client_secret": "string",
-            },
-        ),
-        ("POST", "/sso/verify-domain"): ({"provider_id": "string", "token": "string"}, {}),
-        ("POST", "/sso/authorize"): ({}, {"email": "string", "domain": "string"}),
-        ("POST", "/sso/oidc/callback"): ({"provider_id": "string", "code": "string", "state": "string"}, {}),
-        ("POST", "/sso/saml/acs"): ({"provider_id": "string", "saml_response_b64": "string"}, {}),
-    },
-}
-
+PLUGIN_TO_NAMESPACE, REQUIRED_PLUGIN_ENDPOINTS = sdk_contract("0.2")
 ZERO_INPUT_PATHS = {
     path
     for routes in REQUIRED_PLUGIN_ENDPOINTS.values()
     for (_method, path), (req_map, _opt_map) in routes.items()
     if not req_map
 }
+
+
+def configure_sdk_generation(gen: str) -> None:
+    global PLUGIN_TO_NAMESPACE, REQUIRED_PLUGIN_ENDPOINTS, ZERO_INPUT_PATHS
+    PLUGIN_TO_NAMESPACE, REQUIRED_PLUGIN_ENDPOINTS = sdk_contract(gen)
+    ZERO_INPUT_PATHS = {
+        path
+        for routes in REQUIRED_PLUGIN_ENDPOINTS.values()
+        for (_method, path), (req_map, _opt_map) in routes.items()
+        if not req_map
+    }
 
 SAMPLE_LITERAL_FOR_TYPE = {
     "string": '"sample"',
@@ -145,9 +62,9 @@ export declare function createGeneratedClient(baseUrl: string): GeneratedAuthCli
 """
 
 
-def validate_manifest(manifest: dict) -> None:
-    if manifest.get("schema_version") != 1:
-        raise ValueError("invalid_schema_version")
+def validate_manifest(manifest: dict, expected_schema_version: int = 1) -> None:
+    if manifest.get("schema_version") != expected_schema_version:
+        raise ValueError(f"invalid_schema_version:got={manifest.get('schema_version')}:expected={expected_schema_version}")
     if not isinstance(manifest.get("base_path"), str) or not manifest["base_path"].startswith("/"):
         raise ValueError("invalid_base_path")
     plugins = manifest.get("plugins")
@@ -471,9 +388,26 @@ def assert_generated_preset_types(
         raise AssertionError(f"{preset_name} generated TypeScript surface check failed:\n{res.stdout}\n{res.stderr}")
 
 
-def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: Path, db_url: str, query_db_fn) -> None:
+def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: Path, db_url: str, query_db_fn, contract_gen: str) -> None:
     with running_blood_auth_server(adapter, db_url) as srv, tempfile.TemporaryDirectory(prefix="blood-auth-bun-live-") as work:
         wdir = Path(work)
+        v02_lines = (
+            'const sessions = await client.account.listSessions();\n'
+            'if (!sessions.sessions.length) throw new Error("expected active session in listSessions");\n'
+            'const prof = await client.account.updateProfile({ name: "TS Updated" });\n'
+            'if (prof.user.name !== "TS Updated") throw new Error("updateProfile failed");\n'
+            'const linked = await client.account.listAccounts();\n'
+            'if (!linked.accounts.some((a) => a.provider_id === "credential")) throw new Error("missing credential account");\n'
+            'const orgGet = await client.organization.get({ org_id: org.organization.id });\n'
+            'if (orgGet.organization.slug !== "ts-org") throw new Error("organization.get mismatch");\n'
+            'const impBy: string | null | undefined = solidAuth.state().session?.plugins.admin?.impersonated_by;\n'
+            'void impBy;\n'
+            'const guestClient = createAuthClient({ baseUrl: "' + srv["base_url"] + '/api/auth", origin: "https://app.example.test" });\n'
+            'const guest = await guestClient.anonymous.signIn({ name: "Guest" });\n'
+            'guestClient.setBearerToken(guest.token);\n'
+            'const upgraded = await guestClient.anonymous.linkEmail({ email: "upgraded-ts@example.test", password: "TsUpgradePassword123!", name: "Upgraded TS" });\n'
+            'if (upgraded.user.id !== guest.user.id) throw new Error("anonymous upgrade did not preserve user.id");\n'
+        ) if contract_gen != "0.1" else ""
         live_script = (
             'import { createAuthClient } from "./full_client.ts";\n'
             f'import {{ createAuthSolid }} from "{ts_src_dir / "solid.ts"}";\n'
@@ -489,6 +423,7 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
             'if (solidAuth.state().user?.email !== "ts-e2e@example.test") throw new Error("solid store out of sync");\n'
             'if (reactAuth.getSnapshot().user?.email !== "ts-e2e@example.test") throw new Error("react store out of sync");\n'
             'const activeOrg: string | null | undefined = solidAuth.state().session?.plugins.organization?.active_org_id;\n'
+            + v02_lines +
             'console.log(JSON.stringify({ token: signedUp.token, user_id: signedUp.user.id, org_id: org.organization.id, active_org: activeOrg ?? null }));\n'
         )
         pos_res = run_tsc_check(wdir, {
@@ -496,7 +431,7 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
             "live_e2e.ts": live_script,
         })
         if pos_res.returncode != 0:
-            raise AssertionError(f"full_10 TS client failed typecheck:\n{pos_res.stdout}\n{pos_res.stderr}")
+            raise AssertionError(f"Full TS client failed typecheck:\n{pos_res.stdout}\n{pos_res.stderr}")
 
         stdout_text = subprocess.check_output(["bun", str(wdir / "live_e2e.ts")], text=True, timeout=30)
         sdk_out = json.loads(stdout_text.strip().splitlines()[-1])
@@ -530,7 +465,10 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
             raise AssertionError(f"TS SDK signOut() did not revoke session on live Blood server (got {post_code})")
 
 
-def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
+def verify_product_sdk(adapter: Path, run_pg: bool, contract_gen: str) -> dict[str, bool]:
+    full_preset = full_preset_name(contract_gen)
+    expected_full_count = 10 if contract_gen == "0.1" else 14
+    expected_schema_ver = 1 if contract_gen == "0.1" else 2
     ts_dir = Path("ts/client").resolve()
     ts_src_dir = ts_dir / "src"
     if not (ts_dir / "package.json").is_file():
@@ -560,10 +498,10 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
         root = Path(tmp)
         presets: dict[str, dict] = {}
         generated_code: dict[str, str] = {}
-        for preset in ("core_ep", "b2b_only", "full_10"):
+        for preset in ("core_ep", "b2b_only", full_preset):
             raw_m = subprocess.check_output([str(adapter), "manifest", "--preset", preset], text=True, timeout=30)
             parsed_m = json.loads(raw_m)
-            validate_manifest(parsed_m)
+            validate_manifest(parsed_m, expected_schema_ver)
             presets[preset] = parsed_m
             out_ts = root / f"{preset}_client.ts"
             subprocess.run(
@@ -583,35 +521,37 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
             raise AssertionError(f"Unexpected core_ep plugins: {presets['core_ep']['plugins']}")
         if "organization" not in presets["b2b_only"]["plugins"] or "passkey" in presets["b2b_only"]["plugins"]:
             raise AssertionError(f"Unexpected b2b_only plugins: {presets['b2b_only']['plugins']}")
-        if len(presets["full_10"]["plugins"]) != 10:
-            raise AssertionError(f"Expected 10 plugins in full_10, got {presets['full_10']['plugins']}")
+        if len(presets[full_preset]["plugins"]) != expected_full_count:
+            raise AssertionError(f"Expected {expected_full_count} plugins in {full_preset}, got {presets[full_preset]['plugins']}")
 
-        for preset in ("core_ep", "b2b_only", "full_10"):
+        for preset in ("core_ep", "b2b_only", full_preset):
             assert_generated_preset_types(root, preset, generated_code[preset], presets[preset])
 
         sq_file = root / "sdk_live.sqlite"
         run_live_sdk_against_engine(
             adapter,
-            generated_code["full_10"],
+            generated_code[full_preset],
             ts_src_dir,
             f"sqlite://{sq_file}",
             lambda: (
                 sqlite3.connect(sq_file).execute("SELECT email FROM auth_users").fetchall(),
                 sqlite3.connect(sq_file).execute("SELECT id, slug FROM auth_organizations").fetchall(),
             ),
+            contract_gen,
         )
         pg_verified = False
         if run_pg:
             with ephemeral_postgres18() as dsn:
                 run_live_sdk_against_engine(
                     adapter,
-                    generated_code["full_10"],
+                    generated_code[full_preset],
                     ts_src_dir,
                     dsn,
                     lambda: (
                         psycopg.connect(dsn).execute("SELECT email FROM auth_users").fetchall(),
                         psycopg.connect(dsn).execute("SELECT id, slug FROM auth_organizations").fetchall(),
                     ),
+                    contract_gen,
                 )
                 pg_verified = True
 
@@ -630,19 +570,22 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("target/evidence/sdk.json"))
     args = ap.parse_args()
 
+    contract_gen = detect_contract_generation(args.adapter)
+    configure_sdk_generation(contract_gen)
     mutations = verify_reference_and_mutations()
     prod: dict[str, bool] = {}
     if args.adapter:
-        prod = verify_product_sdk(args.adapter, run_pg=not args.quick)
+        prod = verify_product_sdk(args.adapter, run_pg=not args.quick, contract_gen=contract_gen)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({
         "suite": "sdk",
+        "contract_generation": contract_gen,
         "mutations": mutations,
         "product_checks": prod,
         "product_status": "verified" if args.adapter else "unassessed",
     }, indent=2) + "\n")
-    print(f"V6 sdk: {len(mutations)} mutations caught, product={prod}")
+    print(f"V6 sdk (gen={contract_gen}): {len(mutations)} mutations caught, product={prod}")
 
 
 if __name__ == "__main__":

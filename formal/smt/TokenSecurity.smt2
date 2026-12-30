@@ -152,3 +152,99 @@
 (echo "REFUTE:totp_missing_watermark")
 (check-sat)
 (pop 1)
+
+; 5. OAuth Return-To Open Redirect Guard (single-leading-slash relative path or exact trusted origin)
+(push 1)
+(declare-const starts_with_slash Bool)
+(declare-const second_is_slash Bool)
+(declare-const has_backslash Bool)
+(declare-const has_ctrl_char Bool)
+(declare-const matches_trusted_origin Bool)
+
+(define-fun safe_relative_path () Bool
+  (and starts_with_slash
+       (not second_is_slash)
+       (not has_backslash)
+       (not has_ctrl_char)))
+
+(define-fun safe_return_to () Bool
+  (and (not has_ctrl_char)
+       (not has_backslash)
+       (or safe_relative_path matches_trusted_origin)))
+
+(assert (and safe_return_to
+             (or has_ctrl_char
+                 has_backslash
+                 (and (not matches_trusted_origin)
+                      (or (not starts_with_slash) second_is_slash)))))
+(echo "PROOF:open_redirect_guard")
+(check-sat)
+(pop 1)
+
+(push 1)
+(declare-const starts_slash_bad Bool)
+(declare-const second_slash_bad Bool)
+(define-fun naive_relative_check () Bool starts_slash_bad)
+(assert (and naive_relative_check second_slash_bad))
+(echo "REFUTE:open_redirect_protocol_relative")
+(check-sat)
+(pop 1)
+
+; 6. Email OTP 5-Attempt Brute-Force Ceiling
+(push 1)
+(declare-const attempts_used (_ BitVec 8))
+(declare-const max_attempts (_ BitVec 8))
+(declare-const is_consumed Bool)
+(declare-const code_matches Bool)
+
+(assert (= max_attempts #x05))
+
+(define-fun otp_verify_allowed () Bool
+  (and (not is_consumed)
+       (bvult attempts_used max_attempts)
+       code_matches))
+
+(assert (and otp_verify_allowed (bvuge attempts_used #x05)))
+(echo "PROOF:email_otp_attempt_ceiling")
+(check-sat)
+(pop 1)
+
+(push 1)
+(declare-const attempts_bad (_ BitVec 8))
+(declare-const consumed_bad Bool)
+(declare-const match_bad Bool)
+(define-fun otp_no_attempt_cap () Bool
+  (and (not consumed_bad) match_bad))
+(assert (and otp_no_attempt_cap (bvuge attempts_bad #x05)))
+(echo "REFUTE:email_otp_unbounded_attempts")
+(check-sat)
+(pop 1)
+
+; 7. Cross-Site `form_post` OAuth State Cookie (`SameSite=None` strictly requires `Secure` & `__Host-` in HTTPS mode)
+(push 1)
+(declare-const https_mode Bool)
+(declare-const is_form_post Bool)
+(declare-const cookie_samesite_none Bool)
+(declare-const cookie_secure Bool)
+(declare-const cookie_host_pfx Bool)
+
+(assert (= cookie_secure https_mode))
+(assert (= cookie_host_pfx https_mode))
+(assert (= cookie_samesite_none (and https_mode is_form_post)))
+
+(assert (and cookie_samesite_none (or (not cookie_secure) (not cookie_host_pfx))))
+(echo "PROOF:oauth_form_post_cookie_security")
+(check-sat)
+(pop 1)
+
+(push 1)
+(declare-const https_bad Bool)
+(declare-const form_post_bad Bool)
+(declare-const ss_none_bad Bool)
+(declare-const sec_bad Bool)
+(assert (= sec_bad https_bad))
+(assert (= ss_none_bad form_post_bad))
+(assert (and ss_none_bad (not sec_bad)))
+(echo "REFUTE:samesite_none_without_secure")
+(check-sat)
+(pop 1)
