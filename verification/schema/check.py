@@ -228,17 +228,7 @@ def compile_ddl(plugin: dict, dialect: str) -> list[tuple[int, str, str, str]]:
             stmts.append(f"CREATE TABLE {tbl['name']} ({', '.join(cols)});")
         for patch in mig.get("alter_columns", []):
             c = patch["column"]
-            line = f"ALTER TABLE {patch['table']} ADD COLUMN {c['name']} {tmap[c['type']]}"
-            if "default" in c:
-                val = c["default"]
-                if c["type"] == "Bool":
-                    lit = ("TRUE" if val else "FALSE") if dialect == "postgres" else ("1" if val else "0")
-                else:
-                    lit = str(val)
-                line += f" DEFAULT {lit}"
-            if not c.get("nullable", True):
-                line += " NOT NULL"
-            stmts.append(line + ";")
+            stmts.append(f"ALTER TABLE {patch['table']} ADD COLUMN {c['name']} {tmap[c['type']]};")
         sql_text = "\n".join(stmts)
         checksum = hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
         steps.append((mig["version"], mig["name"], sql_text, checksum))

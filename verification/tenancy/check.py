@@ -417,9 +417,16 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         assert http_json("GET", f"{base}/api/app/orgs/{org_b_id}/projects", headers=h_ck)[0] == 403, (
             "API key bound to org A authorized access on org B!"
         )
-        # 3. Revoked API key MUST fail with 401!
+        # 3. Valid API key ID paired with a forged secret MUST fail with 401, and revoked API key MUST fail with 401!
         ck_id = ak_charlie.get("id") or ak_charlie.get("api_key", {}).get("id")
-        assert ck_id, f"Missing API key id in create response: {ak_charlie}"
+        assert ck_id and f"{ck_id}_" in ak_charlie["key"], f"API key does not follow <prefix><id>_<secret> format: {ak_charlie}"
+        ck_head, charlie_key_secret = ak_charlie["key"].split(f"{ck_id}_", 1)
+        assert charlie_key_secret, f"Empty API key secret: {ak_charlie}"
+        forged_ck_secret = ("1" if charlie_key_secret[0] == "0" else "0") + charlie_key_secret[1:]
+        assert http_json(
+            "GET", f"{base}/api/app/orgs/{org_id}/projects",
+            headers={"X-API-Key": f"{ck_head}{ck_id}_{forged_ck_secret}"},
+        )[0] == 401, "API key with valid id and forged secret was accepted!"
         assert http_json("POST", f"{base}/api/auth/api-key/revoke", {"id": ck_id}, headers=h_charlie)[0] == 200
         assert http_json("GET", f"{base}/api/app/orgs/{org_id}/projects", headers=h_ck)[0] == 401, "Revoked API key still accepted!"
 
@@ -570,8 +577,6 @@ def verify_live_tenancy(adapter: Path, db_url: str) -> None:
         ak_id = ak.get("id") or ak.get("api_key", {}).get("id")
         assert ak_id and f"{ak_id}_" in raw_key, f"API key does not follow <prefix><id>_<secret> format: {ak}"
         raw_key_secret = raw_key.split(f"{ak_id}_", 1)[1]
-        assert f"{ck_id}_" in ak_charlie["key"], f"API key does not follow <prefix><id>_<secret> format: {ak_charlie}"
-        charlie_key_secret = ak_charlie["key"].split(f"{ck_id}_", 1)[1]
         audit_db_no_plaintext_secrets(
             db_url,
             [

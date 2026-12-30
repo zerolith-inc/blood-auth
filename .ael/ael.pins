@@ -66,7 +66,7 @@
           "content_hash": "8627b75c93ce7fac246a2c0a0badd3b9c7c891939eb68852c9ea81d4414c249a"
         },
         "verification/tenancy/check.py": {
-          "content_hash": "0248a5492aadd41fc73849b6bd5ec4191fc177d7ba03ded02d419c8a866ec520"
+          "content_hash": "ec96fc0b38f9696a8091049913fdd8538ddf8a957543c49ee96980ce7dd2b2f6"
         }
       }
     },
@@ -76,7 +76,7 @@
           "content_hash": "d72bf13c23932772c773c045895a33f1d4029864fa1861248e94c6d16e8e4112"
         },
         "verification/schema/check.py": {
-          "content_hash": "cf91ec635e52f883d624eb111bedc68efc525764142de967c1b097a53bdabc92"
+          "content_hash": "454bb0f6ee85c82413bb66eaaeb3250cb182096502b91fd62a568aa18860bdbd"
         }
       }
     },
