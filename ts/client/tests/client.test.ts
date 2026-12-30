@@ -11,7 +11,7 @@ import {
 import { createAuthReact } from "../src/react.js";
 import { createAuthSolid } from "../src/solid.js";
 
-describe("@zerolith/blood-auth-client", () => {
+describe("blood-auth", () => {
   it("round-trips base64url and WebAuthn registration buffers without padding", () => {
     const raw = new Uint8Array([0, 255, 254, 1, 2, 3, 63, 62]);
     const encoded = base64UrlEncode(raw);

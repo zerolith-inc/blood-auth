@@ -16,7 +16,7 @@ The repository is organized as a single Blood workspace (`workspace.blood`, `too
 | `auth_plugins` | `auth.plugins` (`pkg/plugins`) | Forbidden | Ten official plugins (`email-password`, `oauth`, `magic-link`, `two-factor`, `passkey`, `organization`, `team`, `role`, `api-key`, `sso`). Depends exclusively on `pkg/auth` `pub` APIs and official Blood packages (`http`, `sql`, `crypto`, `jwt`, `ratelimit`, `cbor`, `xml`) without accessing `priv` internals of `pkg/auth`. |
 | `auth_openssl` | `auth.openssl` (`pkg/openssl`) | `allow_ffi: true` | Capability-free (`caps: []`, zero `std.Unsafe`) C11 bindings to OpenSSL 3.2+ (`libcrypto`) including native RFC 9106 `ARGON2ID` on Linux and macOS. Provides production `crypto.Crypto` and `auth.openssl.Asymmetric` layers. |
 | `auth_cli` | `auth.cli` (`pkg/cli`) | None (root `provide` only) | `blood-auth` CLI (`manifest`, `generate-sql`, `migrate`, `generate-client`, `crypto-probe`, `serve`). |
-| `ts_client` | `@zerolith/blood-auth-client` (`ts/client`) | — | Zero-heavy-dependency `fetch` client transport, `AuthManifest`-driven TypeScript client targets, WebAuthn binary helpers, and reactive session stores for SolidJS (`./solid`) and React (`./react`). |
+| `ts_client` | `blood-auth` (`ts/client`) | — | Zero-heavy-dependency `fetch` client transport, `AuthManifest`-driven TypeScript client targets, WebAuthn binary helpers, and reactive session stores for SolidJS (`./solid`) and React (`./react`). |
 
 ---
 
@@ -221,7 +221,7 @@ Blood exports an `AuthManifest` JSON (`schema_version: 1`) directly from the com
 
 - `blood-auth generate-client` (`auth.generate_typescript_client`) takes `AuthManifest` as its single source of truth and emits **strictly the namespace methods, discriminated-union challenge handoff return types, and `Session.plugins` fields belonging to enabled plugins**.
 - Referencing any disabled plugin namespace or disabled session extension property fails at compile time under `tsc --noEmit`.
-- `@zerolith/blood-auth-client/solid` (`createAuthSolid`) and `@zerolith/blood-auth-client/react` (`createAuthReact`) provide framework-light reactive session stores with stale-refresh cancellation across `signOut()`.
+- `blood-auth/solid` (`createAuthSolid`) and `blood-auth/react` (`createAuthReact`) provide framework-light reactive session stores with stale-refresh cancellation across `signOut()`.
 
 ---
 

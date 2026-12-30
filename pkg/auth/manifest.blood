@@ -290,7 +290,7 @@ pub fn generate_typescript_client(manifest: Manifest) -> str {
     out.push("  type AuthApiKeyMeta,\n")
     out.push("  type AuthPasskeyMeta,\n")
     out.push("  type AuthSsoProviderMeta,\n")
-    out.push("} from \"@zerolith/blood-auth-client\";\n\n")
+    out.push("} from \"blood-auth\";\n\n")
 
     out.push("export interface GeneratedSessionExtensions {\n")
     let ext_pids = manifest.session_extensions.keys_view()
