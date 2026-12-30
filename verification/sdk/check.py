@@ -29,6 +29,13 @@ PLUGIN_TO_NAMESPACE = {
     "sso": "sso",
 }
 
+SAMPLE_LITERAL_FOR_TYPE = {
+    "string": '"sample"',
+    "number": "1",
+    "boolean": "true",
+    "string[]": '["sample"]',
+}
+
 REFERENCE_MINIMAL_DTS = """\
 export interface AuthUser { id: string; email: string; email_verified: boolean; name: string; }
 export interface AuthSession<TExt = Record<string, never>> { id: string; user_id: string; expires_at_ms: number; plugins: TExt; }
@@ -53,7 +60,9 @@ def validate_manifest(manifest: dict) -> None:
     if not isinstance(plugins, list) or len(plugins) != len(set(plugins)):
         raise ValueError("invalid_plugins_list")
     enabled_set = set(plugins)
-    allowed_namespaces = {PLUGIN_TO_NAMESPACE.get(p, p) for p in enabled_set}
+    if not enabled_set <= set(PLUGIN_TO_NAMESPACE):
+        raise ValueError(f"unknown_plugins:{sorted(enabled_set - set(PLUGIN_TO_NAMESPACE))}")
+    allowed_namespaces = {PLUGIN_TO_NAMESPACE[p] for p in enabled_set}
 
     session_exts = manifest.get("session_extensions", {})
     if not isinstance(session_exts, dict):
@@ -66,15 +75,21 @@ def validate_manifest(manifest: dict) -> None:
     if not isinstance(endpoints, list) or not endpoints:
         raise ValueError("empty_endpoints")
     seen_ids: set[str] = set()
+    observed_namespaces: set[str] = set()
     for ep in endpoints:
         eid = ep["id"]
         if eid in seen_ids:
             raise ValueError(f"duplicate_endpoint_id:{eid}")
         seen_ids.add(eid)
-        if ep.get("namespace") not in allowed_namespaces:
-            raise ValueError(f"disabled_plugin_endpoint_namespace:{ep.get('namespace')}")
+        ns = ep.get("namespace")
+        if ns not in allowed_namespaces:
+            raise ValueError(f"disabled_plugin_endpoint_namespace:{ns}")
+        observed_namespaces.add(ns)
         if ep["method"] not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             raise ValueError(f"invalid_method:{ep['method']}")
+    missing_ns = allowed_namespaces - observed_namespaces
+    if missing_ns:
+        raise ValueError(f"enabled_plugins_missing_endpoints:{sorted(missing_ns)}")
 
 
 def run_tsc_check(workdir: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -115,50 +130,37 @@ def verify_reference_and_mutations() -> dict[str, str]:
     }
     validate_manifest(minimal_manifest)
 
-    with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-pos-") as pos_dir:
-        pos_res = run_tsc_check(Path(pos_dir), {
+    # Combined positive + exact `@ts-expect-error` negative check on reference minimal client
+    with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-ref-") as ref_dir:
+        combined_res = run_tsc_check(Path(ref_dir), {
             "generated.ts": REFERENCE_MINIMAL_DTS,
             "consumer.ts": (
                 'import { createGeneratedClient } from "./generated.ts";\n'
                 'export async function run() {\n'
                 '  const auth = createGeneratedClient("https://app.example.test");\n'
                 '  const res = await auth.emailPassword.signIn({ email: "a@b.c", password: "pw" });\n'
-                '  console.log(JSON.stringify({ uid: res.user.id }));\n'
+                '  // @ts-expect-error disabled organization namespace\n'
+                '  void auth.organization;\n'
+                '  const sess = (await auth.getSession()).session;\n'
+                '  // @ts-expect-error disabled organization session extension\n'
+                '  void sess?.plugins.organization;\n'
+                '  // @ts-expect-error missing required password field\n'
+                '  void auth.emailPassword.signIn({ email: "a@b.c" });\n'
                 '  return res.user.id;\n'
                 '}\n'
             ),
         })
-        if pos_res.returncode != 0:
-            raise AssertionError(f"Positive TS compilation failed:\n{pos_res.stdout}\n{pos_res.stderr}")
+        if combined_res.returncode != 0:
+            raise AssertionError(f"Reference TS compile check failed:\n{combined_res.stdout}\n{combined_res.stderr}")
 
-    with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-neg1-") as neg1_dir:
-        neg_disabled = run_tsc_check(Path(neg1_dir), {
-            "generated.ts": REFERENCE_MINIMAL_DTS,
-            "bad_plugin.ts": (
-                'import { createGeneratedClient } from "./generated.ts";\n'
-                'const auth = createGeneratedClient("https://app.example.test");\n'
-                'void auth.organization.create({ name: "Acme", slug: "acme" });\n'
-            ),
-        })
-
-    with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-neg-ext-") as neg_ext_dir:
-        neg_ext = run_tsc_check(Path(neg_ext_dir), {
-            "generated.ts": REFERENCE_MINIMAL_DTS,
-            "bad_ext.ts": (
-                'import { createGeneratedClient } from "./generated.ts";\n'
-                'const auth = createGeneratedClient("https://app.example.test");\n'
-                'export async function bad() { return (await auth.getSession()).session?.plugins.organization?.active_org_id; }\n'
-            ),
-        })
-
-    with tempfile.TemporaryDirectory(prefix="blood-auth-tsc-neg2-") as neg2_dir:
-        neg_field = run_tsc_check(Path(neg2_dir), {
-            "generated.ts": REFERENCE_MINIMAL_DTS,
-            "bad_payload.ts": (
-                'import { createGeneratedClient } from "./generated.ts";\n'
-                'const auth = createGeneratedClient("https://app.example.test");\n'
-                'void auth.emailPassword.signIn({ email: "a@b.c" });\n'
-            ),
+        # Mutated reference client exposing disabled `organization` on only one side MUST fail `@ts-expect-error` (TS2578)!
+        leaked_dts = REFERENCE_MINIMAL_DTS.replace(
+            "export interface GeneratedSessionExt {}",
+            "export interface GeneratedSessionExt { organization?: { active_org_id: string | null }; }",
+        )
+        leak_res = run_tsc_check(Path(ref_dir) / "leak", {
+            "generated.ts": leaked_dts,
+            "consumer.ts": (Path(ref_dir) / "consumer.ts").read_text(),
         })
 
     dup_rejected = False
@@ -176,23 +178,9 @@ def verify_reference_and_mutations() -> dict[str, str]:
     except ValueError:
         disabled_ext_rejected = True
 
-    neg1_out = neg_disabled.stdout + neg_disabled.stderr
-    neg_ext_out = neg_ext.stdout + neg_ext.stderr
-    neg2_out = neg_field.stdout + neg_field.stderr
     mutations = {
-        "mut_disabled_plugin_rejected_by_tsc": (
-            neg_disabled.returncode != 0
-            and "TS2339" in neg1_out
-            and "'organization'" in neg1_out
-            and neg_ext.returncode != 0
-            and "TS2339" in neg_ext_out
-            and "'organization'" in neg_ext_out
-        ),
-        "mut_missing_required_field_rejected_by_tsc": (
-            neg_field.returncode != 0
-            and ("TS2741" in neg2_out or "TS2345" in neg2_out)
-            and "'password'" in neg2_out
-        ),
+        "mut_disabled_plugin_rejected_by_tsc": combined_res.returncode == 0 and leak_res.returncode != 0,
+        "mut_missing_required_field_rejected_by_tsc": combined_res.returncode == 0,
         "mut_duplicate_manifest_endpoint_rejected": dup_rejected,
         "mut_disabled_session_ext_rejected": disabled_ext_rejected,
     }
@@ -200,6 +188,103 @@ def verify_reference_and_mutations() -> dict[str, str]:
     if uncaught:
         raise AssertionError(f"Uncaught SDK mutations: {uncaught}")
     return {k: "caught" for k in mutations}
+
+
+def assert_generated_preset_types(
+    root: Path,
+    preset_name: str,
+    client_code: str,
+    enabled_plugins: list[str],
+    manifest: dict | None = None,
+) -> None:
+    enabled = set(enabled_plugins)
+    disabled = sorted(set(PLUGIN_TO_NAMESPACE.keys()) - enabled)
+
+    # Build one unified TypeScript verification program using `// @ts-expect-error` on every negative line:
+    # - Every enabled plugin namespace, manifest endpoint, and manifest session_extension MUST compile with 0 errors.
+    # - Every disabled plugin namespace AND every disabled session_extension key MUST trigger a TS error (if either side is exposed, TS2578 Unused '@ts-expect-error' fails compilation!).
+    # - Every required request field MUST trigger a TS error when omitted (if optional, TS2578 fails compilation!).
+    lines = [
+        'import { createAuthClient } from "./client.ts";',
+        'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });',
+        'export async function verifyGeneratedSurface() {',
+        '  const s = await c.emailPassword.signUp({ email: "a@b.c", password: "pw", name: "Ada" });',
+        '  await c.emailPassword.signIn({ email: "a@b.c", password: "pw" });',
+        '  const uid: string = s.user.id;',
+        '  const sess = (await c.getSession()).session;',
+    ]
+
+    # 1. Require every enabled plugin namespace to exist on `c` and reject loose `any`/index signatures
+    for idx, pid in enumerate(sorted(enabled)):
+        ns = PLUGIN_TO_NAMESPACE[pid]
+        lines.append(f"  const _en_ns_{idx}: object = c.{ns}; void _en_ns_{idx};")
+        lines.append(f"  // @ts-expect-error nonexistent action on {ns}")
+        lines.append(f"  void c.{ns}.__nonexistent_action__;")
+    lines.append("  // @ts-expect-error nonexistent plugin key on session.plugins")
+    lines.append("  void sess?.plugins.__nonexistent_plugin__;")
+
+    # 2. If manifest is supplied, check every declared endpoint + every required field omission + wrong field type + every declared session extension
+    if manifest is not None:
+        for e_idx, ep in enumerate(manifest.get("endpoints", [])):
+            ns = ep["namespace"]
+            act = ep["action"]
+            req_fields = ep.get("request_fields", [])
+            full_args = ", ".join(
+                f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
+                for f in req_fields
+            )
+            call_expr = f"c.{ns}.{act}({{ {full_args} }})" if req_fields else f"c.{ns}.{act}({{}})"
+            lines.append(f"  const _ep_{e_idx} = () => {call_expr}; void _ep_{e_idx};")
+            for f_idx, rf in enumerate(req_fields):
+                wrong_args = ", ".join(
+                    f"{f['name']}: {'Symbol(\"bad\")' if f['name'] == rf['name'] else SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
+                    for f in req_fields
+                )
+                lines.append(f"  // @ts-expect-error wrong type for {ns}.{act}.{rf['name']}")
+                lines.append(f"  const _wt_{e_idx}_{f_idx} = () => c.{ns}.{act}({{ {wrong_args} }}); void _wt_{e_idx}_{f_idx};")
+                if rf.get("required", True):
+                    omitted_args = ", ".join(
+                        f"{f['name']}: {SAMPLE_LITERAL_FOR_TYPE.get(f['type'], '\"sample\"')}"
+                        for f in req_fields
+                        if f["name"] != rf["name"]
+                    )
+                    lines.append(f"  // @ts-expect-error omitting required field {ns}.{act}.{rf['name']}")
+                    lines.append(f"  const _om_{e_idx}_{f_idx} = () => c.{ns}.{act}({{ {omitted_args} }}); void _om_{e_idx}_{f_idx};")
+        for ext_idx, (ext_pid, ext_meta) in enumerate(manifest.get("session_extensions", {}).items()):
+            ext_key = ext_pid.replace("-", "_")
+            for fld_idx, fname in enumerate(ext_meta.get("fields", {})):
+                lines.append(f"  const _se_{ext_idx}_{fld_idx} = sess?.plugins.{ext_key}?.{fname}; void _se_{ext_idx}_{fld_idx};")
+    else:
+        lines.extend([
+            '  // @ts-expect-error missing required password',
+            '  const _req_pw = () => c.emailPassword.signIn({ email: "a@b.c" }); void _req_pw;',
+            '  // @ts-expect-error missing required name',
+            '  const _req_nm = () => c.emailPassword.signUp({ email: "a@b.c", password: "pw" }); void _req_nm;',
+        ])
+        if "organization" in enabled:
+            lines.extend([
+                '  const _org_pos = () => c.organization.create({ name: "Acme", slug: "acme" }); void _org_pos;',
+                '  const _org_ext = sess?.plugins.organization?.active_org_id; void _org_ext;',
+                '  // @ts-expect-error missing required slug',
+                '  const _req_slug = () => c.organization.create({ name: "Acme" }); void _req_slug;',
+            ])
+
+    # 3. Independently assert BOTH namespace absence AND session-extension absence for every disabled plugin
+    for idx, pid in enumerate(disabled):
+        ns = PLUGIN_TO_NAMESPACE[pid]
+        ext_key = pid.replace("-", "_")
+        lines.append(f"  // @ts-expect-error disabled plugin namespace {ns}")
+        lines.append(f"  void c.{ns};")
+        lines.append(f"  // @ts-expect-error disabled plugin session extension {ext_key}")
+        lines.append(f"  void sess?.plugins.{ext_key};")
+
+    lines.extend(["  return uid;", "}"])
+    res = run_tsc_check(root / f"{preset_name}_surface", {
+        "client.ts": client_code,
+        "surface.ts": "\n".join(lines) + "\n",
+    })
+    if res.returncode != 0:
+        raise AssertionError(f"{preset_name} generated TypeScript surface check failed:\n{res.stdout}\n{res.stderr}")
 
 
 def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: Path, db_url: str, query_db_fn) -> None:
@@ -261,82 +346,6 @@ def run_live_sdk_against_engine(adapter: Path, full_gen_code: str, ts_src_dir: P
             raise AssertionError(f"TS SDK signOut() did not revoke session on live Blood server (got {post_code})")
 
 
-def assert_generated_preset_types(root: Path, preset_name: str, client_code: str, enabled_plugins: list[str]) -> None:
-    enabled = set(enabled_plugins)
-    disabled = sorted(set(PLUGIN_TO_NAMESPACE.keys()) - enabled)
-
-    # 1. Positive compilation check
-    pos_lines = [
-        'import { createAuthClient } from "./client.ts";',
-        'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });',
-        'export async function pos() {',
-        '  const s = await c.emailPassword.signUp({ email: "a@b.c", password: "pw", name: "Ada" });',
-        '  await c.emailPassword.signIn({ email: "a@b.c", password: "pw" });',
-        '  const uid: string = s.user.id;',
-    ]
-    if "organization" in enabled:
-        pos_lines.append('  await c.organization.create({ name: "Acme", slug: "acme" });')
-        pos_lines.append('  const activeOrg: string | null | undefined = (await c.getSession()).session?.plugins.organization?.active_org_id;')
-        pos_lines.append('  void activeOrg;')
-    pos_lines.extend(['  return uid;', '}'])
-    pos_res = run_tsc_check(root / f"{preset_name}_pos", {
-        "client.ts": client_code,
-        "pos.ts": "\n".join(pos_lines) + "\n",
-    })
-    if pos_res.returncode != 0:
-        raise AssertionError(f"{preset_name} positive tsc check failed:\n{pos_res.stdout}\n{pos_res.stderr}")
-
-    # 2. Every disabled plugin namespace AND every disabled session extension key MUST fail with TS2339!
-    if disabled:
-        neg_lines = [
-            'import { createAuthClient } from "./client.ts";',
-            'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });',
-            'export async function checkDisabled() {',
-            '  const sess = (await c.getSession()).session;',
-        ]
-        for idx, pid in enumerate(disabled):
-            ns = PLUGIN_TO_NAMESPACE[pid]
-            ext_key = pid.replace("-", "_")
-            neg_lines.append(f"  const _ns_{idx} = c.{ns}; void _ns_{idx};")
-            neg_lines.append(f"  const _ext_{idx} = sess?.plugins.{ext_key}; void _ext_{idx};")
-        neg_lines.append("}")
-        neg_res = run_tsc_check(root / f"{preset_name}_neg_disabled", {
-            "client.ts": client_code,
-            "neg_disabled.ts": "\n".join(neg_lines) + "\n",
-        })
-        neg_out = neg_res.stdout + neg_res.stderr
-        if neg_res.returncode == 0:
-            raise AssertionError(f"{preset_name} allowed disabled plugin access without error")
-        for pid in disabled:
-            ns = PLUGIN_TO_NAMESPACE[pid]
-            ext_key = pid.replace("-", "_")
-            if f"Property '{ns}' does not exist" not in neg_out:
-                raise AssertionError(f"{preset_name} exposed disabled namespace '{ns}':\n{neg_out}")
-            if f"Property '{ext_key}' does not exist" not in neg_out:
-                raise AssertionError(f"{preset_name} exposed disabled session extension '{ext_key}':\n{neg_out}")
-
-    # 3. Required request fields on generated client MUST NOT be optional (omitting required fields MUST fail tsc!)
-    req_checks = [
-        ("missing_pw", 'void c.emailPassword.signIn({ email: "a@b.c" });', "'password'"),
-        ("missing_name", 'void c.emailPassword.signUp({ email: "a@b.c", password: "pw" });', "'name'"),
-    ]
-    if "organization" in enabled:
-        req_checks.append(("missing_slug", 'void c.organization.create({ name: "Acme" });', "'slug'"))
-
-    for tag, call_line, expected_prop in req_checks:
-        req_res = run_tsc_check(root / f"{preset_name}_req_{tag}", {
-            "client.ts": client_code,
-            "req_neg.ts": (
-                'import { createAuthClient } from "./client.ts";\n'
-                'const c = createAuthClient({ baseUrl: "http://127.0.0.1:1" });\n'
-                f"{call_line}\n"
-            ),
-        })
-        req_out = req_res.stdout + req_res.stderr
-        if req_res.returncode == 0 or expected_prop not in req_out or not ("TS2741" in req_out or "TS2345" in req_out):
-            raise AssertionError(f"{preset_name} generated client failed to enforce required field {expected_prop}:\n{req_out}")
-
-
 def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
     ts_dir = Path("ts/client").resolve()
     ts_src_dir = ts_dir / "src"
@@ -373,9 +382,8 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
             raise AssertionError(f"Expected 10 plugins in full_10, got {presets['full_10']['plugins']}")
 
         for preset in ("core_ep", "b2b_only", "full_10"):
-            assert_generated_preset_types(root, preset, generated_code[preset], presets[preset]["plugins"])
+            assert_generated_preset_types(root, preset, generated_code[preset], presets[preset]["plugins"], presets[preset])
 
-        # 3. Live HTTP + DB E2E on SQLite and (in all/stress) PostgreSQL 18
         sq_file = root / "sdk_live.sqlite"
         run_live_sdk_against_engine(
             adapter,
@@ -389,8 +397,7 @@ def verify_product_sdk(adapter: Path, run_pg: bool) -> dict[str, bool]:
         )
         pg_verified = False
         if run_pg:
-            with ephemeral_postgres18() as pg:
-                dsn = str(pg["dsn"])
+            with ephemeral_postgres18() as dsn:
                 run_live_sdk_against_engine(
                     adapter,
                     generated_code["full_10"],

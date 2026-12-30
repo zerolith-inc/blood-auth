@@ -317,8 +317,7 @@ def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:
         engines["sqlite"] = True
 
     if run_pg:
-        with ephemeral_postgres18() as pg:
-            dsn = str(pg["dsn"])
+        with ephemeral_postgres18() as dsn:
             verify_live_server(
                 adapter,
                 dsn,

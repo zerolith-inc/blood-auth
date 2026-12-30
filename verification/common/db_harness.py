@@ -33,7 +33,7 @@ def sqlite_conn(db_path: Path) -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
-def ephemeral_postgres18() -> Iterator[dict[str, str | int]]:
+def ephemeral_postgres18() -> Iterator[str]:
     with tempfile.TemporaryDirectory(prefix="blood-auth-pg18-") as tmp:
         root = Path(tmp)
         pgdata = root / "data"
@@ -70,7 +70,7 @@ def ephemeral_postgres18() -> Iterator[dict[str, str | int]]:
                     break
                 except psycopg.OperationalError:
                     time.sleep(0.05)
-            yield {"dsn": dsn}
+            yield dsn
         finally:
             subprocess.run(
                 ["pg_ctl", "-D", str(pgdata), "-m", "immediate", "stop"],

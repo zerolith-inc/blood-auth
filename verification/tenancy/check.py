@@ -26,7 +26,6 @@ from verification.common.server_harness import http_json, running_blood_auth_ser
 
 SAML_NS = "urn:oasis:names:tc:SAML:2.0:assertion"
 SAMLP_NS = "urn:oasis:names:tc:SAML:2.0:protocol"
-DS_NS = "http://www.w3.org/2000/09/xmldsig#"
 
 
 def generate_idp_credentials() -> tuple[rsa.RSAPrivateKey, bytes, bytes]:
@@ -428,8 +427,8 @@ def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:
         verify_live_tenancy(adapter, f"sqlite://{Path(tmp) / 'tenancy.sqlite'}")
         engines["sqlite"] = True
     if run_pg:
-        with ephemeral_postgres18() as pg:
-            verify_live_tenancy(adapter, str(pg["dsn"]))
+        with ephemeral_postgres18() as dsn:
+            verify_live_tenancy(adapter, dsn)
             engines["postgres"] = True
     return engines
 

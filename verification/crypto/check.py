@@ -283,8 +283,8 @@ def check_ffi_boundaries() -> None:
     openssl_dir = Path("pkg/openssl")
     if openssl_dir.exists():
         ossl_manifest = (openssl_dir / "package.blood").read_text()
-        if "caps: []" not in ossl_manifest:
-            raise AssertionError("pkg/openssl/package.blood must declare caps: []")
+        if not re.search(r"\bcaps\s*:\s*\[\s*\]", ossl_manifest):
+            raise AssertionError("pkg/openssl/package.blood must declare empty caps: []")
         for f in openssl_dir.rglob("*.blood"):
             if "std.Unsafe" in f.read_text():
                 raise AssertionError(f"std.Unsafe forbidden even in {f}")

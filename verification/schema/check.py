@@ -30,6 +30,18 @@ CORE_EP_TABLES = {
     "auth_verifications",
 }
 
+B2B_ONLY_TABLES = CORE_EP_TABLES | {
+    "auth_organizations",
+    "auth_members",
+    "auth_invitations",
+    "auth_teams",
+    "auth_team_members",
+    "auth_org_roles",
+    "auth_api_keys",
+    "auth_sso_providers",
+    "auth_sso_replay",
+}
+
 REQUIRED_MIGRATED_PLUGINS = {
     "core",
     "two-factor",
@@ -290,8 +302,8 @@ def verify_mutations_and_reference(run_postgres: bool) -> dict[str, str]:
                     mutations["mut_checksum_tamper_rejected"] = True
 
     if run_postgres:
-        with ephemeral_postgres18() as pg:
-            with psycopg.connect(str(pg["dsn"]), autocommit=True) as conn:
+        with ephemeral_postgres18() as dsn:
+            with psycopg.connect(dsn, autocommit=True) as conn:
                 def pg_exec(sql: str, params: tuple = ()) -> None:
                     conn.execute(sql, params)
 
@@ -306,11 +318,327 @@ def verify_mutations_and_reference(run_postgres: bool) -> dict[str, str]:
     return {k: "caught" for k in mutations}
 
 
-def assert_core_ep_schema(exec_fn, query_fn, list_tables_fn, bool_true, integrity_exc, keep_seed_row: bool) -> None:
-    tables = set(list_tables_fn())
-    if tables != CORE_EP_TABLES:
-        raise AssertionError(f"core_ep schema created unexpected table set: {sorted(tables)}")
+def expect_integrity_error(exec_fn, integrity_exc, sql: str, params: tuple, label: str) -> None:
+    try:
+        exec_fn(sql, params)
+    except integrity_exc:
+        return
+    raise AssertionError(f"Database constraint was not enforced: {label}")
 
+
+def assert_core_tables_and_constraints(exec_fn, query_fn, bool_true, integrity_exc, tag: str) -> None:
+    # 1. Full column coverage + PK/UNIQUE/FK checks across all 5 core tables (auth_migrations, auth_users, auth_sessions, auth_accounts, auth_verifications)
+    exec_fn(
+        "INSERT INTO auth_migrations(plugin_id, version, name, checksum, applied_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        (f"probe_{tag}", 99, "probe_mig", "0" * 64, 1000),
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_migrations(plugin_id, version, name, checksum, applied_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        (f"probe_{tag}", 99, "probe_dup", "1" * 64, 1001),
+        "PRIMARY KEY(auth_migrations.plugin_id, version)",
+    )
+    exec_fn("DELETE FROM auth_migrations WHERE plugin_id = %s", (f"probe_{tag}",))
+
+    uid = f"usr_probe_{tag}"
+    sid = f"ses_probe_{tag}"
+    aid = f"acc_probe_{tag}"
+    vid = f"ver_probe_{tag}"
+    email_norm = f"probe_{tag}@example.test"
+    ses_hash = hashlib.sha256(f"ses_{tag}".encode()).hexdigest()
+    ver_hash = hashlib.sha256(f"ver_{tag}".encode()).hexdigest()
+
+    exec_fn(
+        "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, image, created_at_ms, updated_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        (uid, email_norm, email_norm, bool_true, "Probe", None, 1000, 1000),
+    )
+    exec_fn(
+        "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, ip_address, user_agent, mfa_verified_at_ms, created_at_ms, updated_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (sid, uid, ses_hash, 999999, "127.0.0.1", "BloodTest/1.0", None, 1000, 1000),
+    )
+    exec_fn(
+        "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, password_hash, access_token_enc, refresh_token_enc, access_token_expires_at_ms, scope, created_at_ms, updated_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (aid, uid, "credential", uid, "$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$dGFn", None, None, None, "openid", 1000, 1000),
+    )
+    exec_fn(
+        "INSERT INTO auth_verifications(id, identifier, kind, target_id, token_hash, payload_json, expires_at_ms, consumed_at_ms, created_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (vid, email_norm, "email_verify", uid, ver_hash, "{}", 999999, None, 1000),
+    )
+
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (f"{uid}_dup", email_norm, email_norm, bool_true, "Dup", 1001, 1001),
+        "UNIQUE(auth_users.email_normalized)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (f"{sid}_dup", uid, ses_hash, 999999, 1001, 1001),
+        "UNIQUE(auth_sessions.token_hash)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (f"{sid}_fk", "usr_nonexistent", hashlib.sha256(f"fk_{tag}".encode()).hexdigest(), 999999, 1001, 1001),
+        "FOREIGN KEY(auth_sessions.user_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (f"{aid}_dup", uid, "credential", uid, 1001, 1001),
+        "UNIQUE(auth_accounts.provider_id, account_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (f"{aid}_fk", "usr_nonexistent", "github", f"gh_{tag}", 1001, 1001),
+        "FOREIGN KEY(auth_accounts.user_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_verifications(id, identifier, kind, token_hash, expires_at_ms, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
+        (f"{vid}_dup", email_norm, "email_verify", ver_hash, 999999, 1001),
+        "UNIQUE(auth_verifications.token_hash)",
+    )
+
+    # Always verify ON DELETE CASCADE for BOTH auth_sessions and auth_accounts!
+    exec_fn("DELETE FROM auth_users WHERE id = %s", (uid,))
+    if query_fn("SELECT id FROM auth_sessions WHERE id = %s", (sid,)) != []:
+        raise AssertionError(f"ON DELETE CASCADE failed on auth_sessions ({tag})")
+    if query_fn("SELECT id FROM auth_accounts WHERE id = %s", (aid,)) != []:
+        raise AssertionError(f"ON DELETE CASCADE failed on auth_accounts ({tag})")
+    exec_fn("DELETE FROM auth_verifications WHERE id = %s", (vid,))
+
+
+def assert_full_schema_and_constraints(exec_fn, query_fn, list_tables_fn, bool_true, blob_val, integrity_exc, tag: str) -> None:
+    tables_after_full = set(list_tables_fn())
+    if tables_after_full != REQUIRED_FULL_TABLES:
+        raise AssertionError(f"Unexpected physical table set on full_10 ({tag}): {sorted(tables_after_full ^ REQUIRED_FULL_TABLES)}")
+
+    assert_core_tables_and_constraints(exec_fn, query_fn, bool_true, integrity_exc, f"full_{tag}")
+
+    surviving = query_fn("SELECT email_normalized, two_factor_enabled FROM auth_users WHERE id = %s", ("usr_stage1",))
+    if len(surviving) != 1 or surviving[0][0] != "stage1@example.test" or bool(surviving[0][1]) is not False:
+        raise AssertionError(f"Stage-1 user row or two_factor_enabled default missing ({tag}): {surviving}")
+    sess_rows = query_fn("SELECT user_id, org_active_id, team_active_id FROM auth_sessions WHERE id = %s", ("ses_stage1",))
+    if sess_rows != [("usr_stage1", None, None)]:
+        raise AssertionError(f"Stage-1 session row or org_active_id/team_active_id columns missing ({tag}): {sess_rows}")
+
+    exec_fn(
+        "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        ("usr_stage2", "stage2@example.test", "stage2@example.test", bool_true, "Stage2", 1500, 1500),
+    )
+
+    # Full column & constraint checks across all 12 plugin tables
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES (%s, %s, %s, %s)",
+        ("usr_missing", "enc:v1:1:abc", 0, 2000),
+        "FOREIGN KEY(auth_two_factors.user_id)",
+    )
+    exec_fn("INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES (%s, %s, %s, %s)", ("usr_stage1", "enc:v1:1:abc", 10, 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES (%s, %s, %s, %s)",
+        ("usr_stage1", "enc:v1:1:def", 11, 2001),
+        "PRIMARY KEY(auth_two_factors.user_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES (%s, %s, %s, %s)",
+        ("rc_bad_fk", "usr_missing", "c" * 64, None),
+        "FOREIGN KEY(auth_recovery_codes.user_id)",
+    )
+    exec_fn("INSERT INTO auth_recovery_codes(id, user_id, code_hash, used_at_ms) VALUES (%s, %s, %s, %s)", ("rc_1", "usr_stage1", "d" * 64, None))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_recovery_codes(id, user_id, code_hash) VALUES (%s, %s, %s)",
+        ("rc_dup", "usr_stage1", "d" * 64),
+        "UNIQUE(auth_recovery_codes.code_hash)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        ("pk_bad_fk", "usr_missing", "Key", "cred_fk", blob_val, -7, 1, bool_true, "internal", 2000),
+        "FOREIGN KEY(auth_passkeys.user_id)",
+    )
+    exec_fn(
+        "INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms, last_used_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        ("pk_1", "usr_stage1", "Key", "cred_1", blob_val, -7, 1, bool_true, "internal", 2000, None),
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        ("pk_dup", "usr_stage1", "Key2", "cred_1", blob_val, -7, 1, bool_true, "internal", 2001),
+        "UNIQUE(auth_passkeys.credential_id)",
+    )
+
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("tm_bad", "org_missing", "Ghost", "ghost", 2000),
+        "FOREIGN KEY(auth_teams.org_id)",
+    )
+    exec_fn("INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)", ("org_1", "Acme", "acme", 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)",
+        ("org_dup", "Acme2", "acme", 2001),
+        "UNIQUE(auth_organizations.slug)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("mem_bad_org", "org_missing", "usr_stage1", '["member"]', 2000),
+        "FOREIGN KEY(auth_members.org_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("mem_bad_usr", "org_1", "usr_missing", '["member"]', 2000),
+        "FOREIGN KEY(auth_members.user_id)",
+    )
+    exec_fn("INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("mem_1", "org_1", "usr_stage1", '["owner"]', 2000))
+    exec_fn("INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("mem_2", "org_1", "usr_stage2", '["member"]', 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("mem_dup", "org_1", "usr_stage1", '["member"]', 2001),
+        "UNIQUE(auth_members.org_id, user_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        ("inv_bad_org", "org_missing", "x@acme.test", "member", "9" * 64, "usr_stage2", 999999),
+        "FOREIGN KEY(auth_invitations.org_id)",
+    )
+    exec_fn(
+        "INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms, accepted_at_ms, revoked_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        ("inv_1", "org_1", "invitee@acme.test", "member", "e" * 64, "usr_stage2", 999999, None, None),
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        ("inv_dup", "org_1", "invitee2@acme.test", "member", "e" * 64, "usr_stage2", 999999),
+        "UNIQUE(auth_invitations.token_hash)",
+    )
+    exec_fn("INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tm_1", "org_1", "Core", "core", 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("tm_dup", "org_1", "Core2", "core", 2001),
+        "UNIQUE(auth_teams.org_id, slug)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("tmm_bad_tm", "tm_missing", "org_1", "usr_stage1", 2000),
+        "FOREIGN KEY(auth_team_members.team_id)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("tmm_bad_usr", "tm_1", "org_1", "usr_missing", 2000),
+        "FOREIGN KEY(auth_team_members.user_id)",
+    )
+    exec_fn("INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tmm_1", "tm_1", "org_1", "usr_stage1", 2000))
+    exec_fn("INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tmm_2", "tm_1", "org_1", "usr_stage2", 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("tmm_dup", "tm_1", "org_1", "usr_stage1", 2001),
+        "UNIQUE(auth_team_members.team_id, user_id)",
+    )
+    exec_fn("INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("rol_1", "org_1", "ops", '["projects:read"]', 2000))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
+        ("rol_dup", "org_1", "ops", '[]', 2001),
+        "UNIQUE(auth_org_roles.org_id, name)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_api_keys(id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        ("ak_bad_usr", "CI", "zrl_", "8" * 64, "usr_missing", "org_1", "[]", 2000),
+        "FOREIGN KEY(auth_api_keys.owner_user_id)",
+    )
+    exec_fn(
+        "INSERT INTO auth_api_keys(id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, rate_limit_max, rate_limit_window_ms, expires_at_ms, revoked_at_ms, last_used_at_ms, created_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        ("ak_1", "CI", "zrl_", "f" * 64, "usr_stage1", "org_1", '["projects:read"]', 100, 60000, None, None, None, 2000),
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_api_keys(id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        ("ak_dup", "CI2", "zrl_", "f" * 64, "usr_stage1", "org_1", "[]", 2001),
+        "UNIQUE(auth_api_keys.key_hash)",
+    )
+    exec_fn(
+        "INSERT INTO auth_sso_providers(id, org_id, kind, domain, domain_verified, domain_token_hash, oidc_issuer, oidc_client_id, oidc_client_secret_enc, oidc_jwks_json, saml_entity_id, saml_sso_url, saml_idp_cert_pem, saml_sp_acs_url, default_role, created_at_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        ("sso_1", "org_1", "saml", "acme.test", bool_true, "1" * 64, None, None, None, None, "https://idp.acme.test", "https://idp.acme.test/sso", "PEM", "https://app.example.test/acs", "member", 2000),
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_sso_providers(id, org_id, kind, domain, domain_verified, default_role, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        ("sso_dup", "org_1", "saml", "acme.test", bool_true, "member", 2001),
+        "UNIQUE(auth_sso_providers.domain)",
+    )
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_sso_replay(assertion_id, provider_id, expires_at_ms) VALUES (%s, %s, %s)",
+        ("_assert_bad_fk", "sso_missing", 999999),
+        "FOREIGN KEY(auth_sso_replay.provider_id)",
+    )
+    exec_fn("INSERT INTO auth_sso_replay(assertion_id, provider_id, expires_at_ms) VALUES (%s, %s, %s)", ("_assert_1", "sso_1", 999999))
+    expect_integrity_error(
+        exec_fn, integrity_exc,
+        "INSERT INTO auth_sso_replay(assertion_id, provider_id, expires_at_ms) VALUES (%s, %s, %s)",
+        ("_assert_1", "sso_1", 999999),
+        "PRIMARY KEY(auth_sso_replay.assertion_id)",
+    )
+
+    # 1. Cascade checks from auth_users deletion (usr_stage1 deleted while usr_stage2 & org_1 remain)
+    exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_stage1",))
+    for tbl, col, val in (
+        ("auth_sessions", "id", "ses_stage1"),
+        ("auth_accounts", "id", "acc_stage1"),
+        ("auth_members", "id", "mem_1"),
+        ("auth_team_members", "id", "tmm_1"),
+        ("auth_two_factors", "user_id", "usr_stage1"),
+        ("auth_recovery_codes", "id", "rc_1"),
+        ("auth_passkeys", "id", "pk_1"),
+        ("auth_api_keys", "id", "ak_1"),
+    ):
+        if query_fn(f"SELECT {col} FROM {tbl} WHERE {col} = %s", (val,)) != []:
+            raise AssertionError(f"ON DELETE CASCADE from auth_users failed on {tbl} ({tag})")
+
+    # 2. Cascade checks from auth_organizations deletion (usr_stage2 rows must cascade via org_1 -> teams/sso)
+    exec_fn("DELETE FROM auth_organizations WHERE id = %s", ("org_1",))
+    for tbl, col, val in (
+        ("auth_members", "id", "mem_2"),
+        ("auth_invitations", "id", "inv_1"),
+        ("auth_teams", "id", "tm_1"),
+        ("auth_team_members", "id", "tmm_2"),
+        ("auth_org_roles", "id", "rol_1"),
+        ("auth_sso_providers", "id", "sso_1"),
+        ("auth_sso_replay", "assertion_id", "_assert_1"),
+    ):
+        if query_fn(f"SELECT {col} FROM {tbl} WHERE {col} = %s", (val,)) != []:
+            raise AssertionError(f"ON DELETE CASCADE from auth_organizations failed on {tbl} ({tag})")
+    exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_stage2",))
+
+
+def seed_stage1_rows(exec_fn, bool_true) -> None:
     exec_fn(
         "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s)",
@@ -326,302 +654,180 @@ def assert_core_ep_schema(exec_fn, query_fn, list_tables_fn, bool_true, integrit
         "VALUES (%s, %s, %s, %s, %s, %s, %s)",
         ("acc_stage1", "usr_stage1", "credential", "usr_stage1", "$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$dGFn", 1000, 1000),
     )
-    exec_fn(
-        "INSERT INTO auth_verifications(id, identifier, kind, token_hash, expires_at_ms, created_at_ms) "
-        "VALUES (%s, %s, %s, %s, %s, %s)",
-        ("ver_stage1", "stage1@example.test", "email_verify", "c" * 64, 999999, 1000),
-    )
-
-    for dup_sql, dup_params, label in (
-        (
-            "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-            ("usr_dup_c", "s@e.t", "stage1@example.test", bool_true, "Dup", 1001, 1001),
-            "UNIQUE(auth_users.email_normalized)",
-        ),
-        (
-            "INSERT INTO auth_accounts(id, user_id, provider_id, account_id, created_at_ms, updated_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
-            ("acc_dup_c", "usr_stage1", "credential", "usr_stage1", 1001, 1001),
-            "UNIQUE(auth_accounts.provider_id, account_id)",
-        ),
-        (
-            "INSERT INTO auth_verifications(id, identifier, kind, token_hash, expires_at_ms, created_at_ms) VALUES (%s, %s, %s, %s, %s, %s)",
-            ("ver_dup_c", "stage1@example.test", "email_verify", "c" * 64, 999999, 1001),
-            "UNIQUE(auth_verifications.token_hash)",
-        ),
-    ):
-        caught = False
-        try:
-            exec_fn(dup_sql, dup_params)
-        except integrity_exc:
-            caught = True
-        if not caught:
-            raise AssertionError(f"core_ep constraint not enforced: {label}")
-
-    if not keep_seed_row:
-        exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_stage1",))
-        if query_fn("SELECT id FROM auth_sessions WHERE id = %s", ("ses_stage1",)) != []:
-            raise AssertionError("core_ep ON DELETE CASCADE failed on auth_sessions")
-        if query_fn("SELECT id FROM auth_accounts WHERE id = %s", ("acc_stage1",)) != []:
-            raise AssertionError("core_ep ON DELETE CASCADE failed on auth_accounts")
-
-
-def assert_real_migrated_behavior(exec_fn, query_fn, list_tables_fn, bool_true, blob_val, integrity_exc) -> None:
-    tables_after_full = set(list_tables_fn())
-    missing = REQUIRED_FULL_TABLES - tables_after_full
-    if missing:
-        raise AssertionError(f"Missing physical tables after full_10 migration: {sorted(missing)}")
-
-    surviving = query_fn("SELECT email_normalized FROM auth_users WHERE id = %s", ("usr_stage1",))
-    if surviving != [("stage1@example.test",)]:
-        raise AssertionError(f"Stage-1 user row did not survive incremental plugin migration: {surviving}")
-    sess_rows = query_fn("SELECT user_id, org_active_id FROM auth_sessions WHERE id = %s", ("ses_stage1",))
-    if sess_rows != [("usr_stage1", None)]:
-        raise AssertionError(f"Stage-1 session row or org_active_id column missing: {sess_rows}")
-
-    dup_caught = False
-    try:
-        exec_fn(
-            "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-            ("usr_dup", "STAGE1@example.test", "stage1@example.test", bool_true, "Dup", 2000, 2000),
-        )
-    except integrity_exc:
-        dup_caught = True
-    if not dup_caught:
-        raise AssertionError("UNIQUE(email_normalized) constraint was not enforced")
-
-    fk_caught = False
-    try:
-        exec_fn(
-            "INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)",
-            ("tm_bad", "org_missing", "Ghost", "ghost", 2000),
-        )
-    except integrity_exc:
-        fk_caught = True
-    if not fk_caught:
-        raise AssertionError("FOREIGN KEY (org_id) on auth_teams was not enforced")
-
-    # Exercise real columns and constraints across every plugin table so 1-column stub tables fail closed
-    exec_fn("INSERT INTO auth_two_factors(user_id, secret_enc, last_totp_step, enabled_at_ms) VALUES (%s, %s, %s, %s)", ("usr_stage1", "enc:v1:1:abc", 10, 2000))
-    exec_fn("INSERT INTO auth_recovery_codes(id, user_id, code_hash) VALUES (%s, %s, %s)", ("rc_1", "usr_stage1", "d" * 64))
-    exec_fn(
-        "INSERT INTO auth_passkeys(id, user_id, name, credential_id, public_key_cose, alg, sign_count, backed_up, transports, created_at_ms) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        ("pk_1", "usr_stage1", "Key", "cred_1", blob_val, -7, 1, bool_true, "internal", 2000),
-    )
-    exec_fn("INSERT INTO auth_organizations(id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s)", ("org_1", "Acme", "acme", 2000))
-    exec_fn("INSERT INTO auth_members(id, org_id, user_id, roles_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("mem_1", "org_1", "usr_stage1", '["owner"]', 2000))
-    exec_fn(
-        "INSERT INTO auth_invitations(id, org_id, email_normalized, role, token_hash, inviter_user_id, expires_at_ms) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-        ("inv_1", "org_1", "invitee@acme.test", "member", "e" * 64, "usr_stage1", 999999),
-    )
-    exec_fn("INSERT INTO auth_teams(id, org_id, name, slug, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tm_1", "org_1", "Core", "core", 2000))
-    exec_fn("INSERT INTO auth_team_members(id, team_id, org_id, user_id, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("tmm_1", "tm_1", "org_1", "usr_stage1", 2000))
-    exec_fn("INSERT INTO auth_org_roles(id, org_id, name, permissions_json, created_at_ms) VALUES (%s, %s, %s, %s, %s)", ("rol_1", "org_1", "ops", '["projects:read"]', 2000))
-    exec_fn(
-        "INSERT INTO auth_api_keys(id, name, key_prefix, key_hash, owner_user_id, org_id, scopes_json, created_at_ms) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-        ("ak_1", "CI", "zrl_", "f" * 64, "usr_stage1", "org_1", '["projects:read"]', 2000),
-    )
-    exec_fn(
-        "INSERT INTO auth_sso_providers(id, org_id, kind, domain, domain_verified, default_role, created_at_ms) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-        ("sso_1", "org_1", "saml", "acme.test", bool_true, "member", 2000),
-    )
-    exec_fn("INSERT INTO auth_sso_replay(assertion_id, provider_id, expires_at_ms) VALUES (%s, %s, %s)", ("_assert_1", "sso_1", 999999))
-
-    exec_fn("DELETE FROM auth_users WHERE id = %s", ("usr_stage1",))
-    if query_fn("SELECT id FROM auth_sessions WHERE id = %s", ("ses_stage1",)) != []:
-        raise AssertionError("ON DELETE CASCADE failed for auth_sessions")
-    if query_fn("SELECT id FROM auth_members WHERE id = %s", ("mem_1",)) != []:
-        raise AssertionError("ON DELETE CASCADE failed for auth_members")
 
 
 def verify_product_adapter(adapter: Path, run_postgres: bool) -> dict[str, bool]:
     checked = {"sqlite": False, "postgres": False}
 
-    # 1. Execute `generate-sql` for both `core_ep` and `full_10` on fresh SQLite DBs and enforce staged scope + constraints!
-    sq_core_ddl = subprocess.check_output(
-        [str(adapter), "generate-sql", "--preset", "core_ep", "--dialect", "sqlite"],
-        text=True,
-        timeout=30,
-    )
+    # 1. SQLite generate-sql checks (both core_ep and full_10)
+    sq_core_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "core_ep", "--dialect", "sqlite"], text=True, timeout=30)
     with sqlite3.connect(":memory:") as mem_core:
         mem_core.execute("PRAGMA foreign_keys = ON")
         mem_core.executescript(sq_core_ddl)
-        assert_core_ep_schema(
+        tables = {r[0] for r in mem_core.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        if tables != CORE_EP_TABLES:
+            raise AssertionError(f"SQLite core_ep generate-sql unexpected tables: {sorted(tables)}")
+        assert_core_tables_and_constraints(
             lambda sql, params=(): mem_core.execute(sql.replace("%s", "?"), params),
             lambda sql, params=(): mem_core.execute(sql.replace("%s", "?"), params).fetchall(),
-            lambda: [r[0] for r in mem_core.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()],
-            1,
-            sqlite3.IntegrityError,
-            keep_seed_row=False,
+            1, sqlite3.IntegrityError, "sq_core_ddl",
         )
 
-    sq_ddl = subprocess.check_output(
-        [str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "sqlite"],
-        text=True,
-        timeout=30,
-    )
+    sq_b2b_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "b2b_only", "--dialect", "sqlite"], text=True, timeout=30)
+    with sqlite3.connect(":memory:") as mem_b2b:
+        mem_b2b.execute("PRAGMA foreign_keys = ON")
+        mem_b2b.executescript(sq_b2b_ddl)
+        b2b_tables = {r[0] for r in mem_b2b.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        if b2b_tables != B2B_ONLY_TABLES:
+            raise AssertionError(f"SQLite b2b_only generate-sql unexpected tables: {sorted(b2b_tables ^ B2B_ONLY_TABLES)}")
+        assert_core_tables_and_constraints(
+            lambda sql, params=(): mem_b2b.execute(sql.replace("%s", "?"), params),
+            lambda sql, params=(): mem_b2b.execute(sql.replace("%s", "?"), params).fetchall(),
+            1, sqlite3.IntegrityError, "sq_b2b_ddl",
+        )
+
+    sq_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "sqlite"], text=True, timeout=30)
     with sqlite3.connect(":memory:") as mem:
         mem.execute("PRAGMA foreign_keys = ON")
         mem.executescript(sq_ddl)
-        mem.execute(
-            "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
-            "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', 1, 'Stage1', 1000, 1000)"
-        )
-        mem.execute(
-            "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) "
-            "VALUES ('ses_stage1', 'usr_stage1', ?, 999999, 1000, 1000)",
-            ("b" * 64,),
-        )
-        assert_real_migrated_behavior(
+        seed_stage1_rows(lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params), 1)
+        assert_full_schema_and_constraints(
             lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params),
             lambda sql, params=(): mem.execute(sql.replace("%s", "?"), params).fetchall(),
             lambda: [r[0] for r in mem.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()],
-            1,
-            b"\xa5\x01\x02",
-            sqlite3.IntegrityError,
+            1, b"\xa5\x01\x02", sqlite3.IntegrityError, "sq_full_ddl",
         )
 
-    # 2. Staged SQLite migration: core_ep MUST NOT pre-create disabled plugin tables before full_10 upgrade!
+    # 2. Staged SQLite migrate: core_ep -> full_10 -> idempotency -> tamper rejection
     with tempfile.TemporaryDirectory(prefix="blood-auth-prod-mig-") as tmp:
         sq_file = Path(tmp) / "prod.sqlite"
         sq_url = f"sqlite://{sq_file}"
         subprocess.run([str(adapter), "migrate", "--preset", "core_ep", "--db", sq_url], check=True, timeout=30)
         with sqlite_conn(sq_file) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            if tables != CORE_EP_TABLES:
+                raise AssertionError(f"SQLite core_ep migrate unexpected tables: {sorted(tables)}")
             stage1_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
             if not stage1_plugins <= {"core", "email-password"} or "core" not in stage1_plugins:
                 raise AssertionError(f"SQLite core_ep recorded unexpected plugins: {sorted(stage1_plugins)}")
-            assert_core_ep_schema(
+            assert_core_tables_and_constraints(
                 lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params),
                 lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params).fetchall(),
-                lambda: [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()],
-                1,
-                sqlite3.IntegrityError,
-                keep_seed_row=True,
+                1, sqlite3.IntegrityError, "sq_core_mig",
             )
+            seed_stage1_rows(lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params), 1)
+
+        subprocess.run([str(adapter), "migrate", "--preset", "b2b_only", "--db", sq_url], check=True, timeout=30)
+        with sqlite_conn(sq_file) as conn:
+            b2b_mig_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            if b2b_mig_tables != B2B_ONLY_TABLES:
+                raise AssertionError(f"SQLite b2b_only migrate unexpected tables: {sorted(b2b_mig_tables ^ B2B_ONLY_TABLES)}")
 
         subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
+        subprocess.run([str(adapter), "migrate", "--preset", "b2b_only", "--db", sq_url], check=True, timeout=30)
+        with sqlite_conn(sq_file) as conn:
+            b2b_mig_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            if b2b_mig_tables != B2B_ONLY_TABLES:
+                raise AssertionError(f"SQLite b2b_only migrate unexpected tables: {sorted(b2b_mig_tables ^ B2B_ONLY_TABLES)}")
+
         subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], check=True, timeout=30)
 
         with sqlite_conn(sq_file) as conn:
             sq_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
             if missing_sq_plugins := (REQUIRED_MIGRATED_PLUGINS - sq_plugins):
                 raise AssertionError(f"SQLite auth_migrations missing migrated plugins: {sorted(missing_sq_plugins)}")
-            assert_real_migrated_behavior(
+            assert_full_schema_and_constraints(
                 lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params),
                 lambda sql, params=(): conn.execute(sql.replace("%s", "?"), params).fetchall(),
                 lambda: [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()],
-                1,
-                b"\xa5\x01\x02",
-                sqlite3.IntegrityError,
+                1, b"\xa5\x01\x02", sqlite3.IntegrityError, "sq_full_mig",
             )
             conn.execute("UPDATE auth_migrations SET checksum = 'corrupted_hash' WHERE plugin_id = 'core'")
 
-        tampered = subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], capture_output=True, text=True)
-        if tampered.returncode == 0:
+        if subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", sq_url], capture_output=True, text=True).returncode == 0:
             raise AssertionError("blood-auth migrate failed to reject tampered checksum on SQLite")
         checked["sqlite"] = True
 
     if run_postgres:
-        pg_core_ddl = subprocess.check_output(
-            [str(adapter), "generate-sql", "--preset", "core_ep", "--dialect", "postgres"],
-            text=True,
-            timeout=30,
-        )
-        pg_ddl = subprocess.check_output(
-            [str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "postgres"],
-            text=True,
-            timeout=30,
-        )
-        with ephemeral_postgres18() as pg:
-            dsn = str(pg["dsn"])
+        pg_core_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "core_ep", "--dialect", "postgres"], text=True, timeout=30)
+        pg_b2b_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "b2b_only", "--dialect", "postgres"], text=True, timeout=30)
+        pg_ddl = subprocess.check_output([str(adapter), "generate-sql", "--preset", "full_10", "--dialect", "postgres"], text=True, timeout=30)
+        with ephemeral_postgres18() as dsn:
             with psycopg.connect(dsn, autocommit=True) as admin:
                 admin.execute("CREATE DATABASE ddl_core_probe")
+                admin.execute("CREATE DATABASE ddl_b2b_probe")
                 admin.execute("CREATE DATABASE ddl_probe")
 
             core_probe_dsn = dsn.rsplit("/", 1)[0] + "/ddl_core_probe"
             with psycopg.connect(core_probe_dsn, autocommit=True) as cconn:
                 cconn.execute(pg_core_ddl)
-                assert_core_ep_schema(
+                pg_tables = {r[0] for r in cconn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()}
+                if pg_tables != CORE_EP_TABLES:
+                    raise AssertionError(f"Postgres core_ep generate-sql unexpected tables: {sorted(pg_tables)}")
+                assert_core_tables_and_constraints(
                     lambda sql, params=(): cconn.execute(sql, params),
                     lambda sql, params=(): cconn.execute(sql, params).fetchall(),
-                    lambda: [
-                        r[0] for r in cconn.execute(
-                            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
-                        ).fetchall()
-                    ],
-                    True,
-                    psycopg.IntegrityError,
-                    keep_seed_row=False,
+                    True, psycopg.IntegrityError, "pg_core_ddl",
+                )
+
+            b2b_probe_dsn = dsn.rsplit("/", 1)[0] + "/ddl_b2b_probe"
+            with psycopg.connect(b2b_probe_dsn, autocommit=True) as bconn:
+                bconn.execute(pg_b2b_ddl)
+                pg_b2b_tables = {r[0] for r in bconn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()}
+                if pg_b2b_tables != B2B_ONLY_TABLES:
+                    raise AssertionError(f"Postgres b2b_only generate-sql unexpected tables: {sorted(pg_b2b_tables ^ B2B_ONLY_TABLES)}")
+                assert_core_tables_and_constraints(
+                    lambda sql, params=(): bconn.execute(sql, params),
+                    lambda sql, params=(): bconn.execute(sql, params).fetchall(),
+                    True, psycopg.IntegrityError, "pg_b2b_ddl",
                 )
 
             ddl_dsn = dsn.rsplit("/", 1)[0] + "/ddl_probe"
             with psycopg.connect(ddl_dsn, autocommit=True) as ddl_conn:
                 ddl_conn.execute(pg_ddl)
-                ddl_conn.execute(
-                    "INSERT INTO auth_users(id, email, email_normalized, email_verified, name, created_at_ms, updated_at_ms) "
-                    "VALUES ('usr_stage1', 'Stage1@Example.test', 'stage1@example.test', TRUE, 'Stage1', 1000, 1000)"
-                )
-                ddl_conn.execute(
-                    "INSERT INTO auth_sessions(id, user_id, token_hash, expires_at_ms, created_at_ms, updated_at_ms) "
-                    "VALUES ('ses_stage1', 'usr_stage1', %s, 999999, 1000, 1000)",
-                    ("b" * 64,),
-                )
-                assert_real_migrated_behavior(
+                seed_stage1_rows(lambda sql, params=(): ddl_conn.execute(sql, params), True)
+                assert_full_schema_and_constraints(
                     lambda sql, params=(): ddl_conn.execute(sql, params),
                     lambda sql, params=(): ddl_conn.execute(sql, params).fetchall(),
-                    lambda: [
-                        r[0] for r in ddl_conn.execute(
-                            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
-                        ).fetchall()
-                    ],
-                    True,
-                    b"\xa5\x01\x02",
-                    psycopg.IntegrityError,
+                    lambda: [r[0] for r in ddl_conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()],
+                    True, b"\xa5\x01\x02", psycopg.IntegrityError, "pg_full_ddl",
                 )
 
             subprocess.run([str(adapter), "migrate", "--preset", "core_ep", "--db", dsn], check=True, timeout=30)
             with psycopg.connect(dsn, autocommit=True) as conn:
+                pg_stage1_tables = {r[0] for r in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()}
+                if pg_stage1_tables != CORE_EP_TABLES:
+                    raise AssertionError(f"Postgres core_ep migrate unexpected tables: {sorted(pg_stage1_tables)}")
                 stage1_pg_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
                 if not stage1_pg_plugins <= {"core", "email-password"} or "core" not in stage1_pg_plugins:
                     raise AssertionError(f"Postgres core_ep recorded unexpected plugins: {sorted(stage1_pg_plugins)}")
-                assert_core_ep_schema(
+                assert_core_tables_and_constraints(
                     lambda sql, params=(): conn.execute(sql, params),
                     lambda sql, params=(): conn.execute(sql, params).fetchall(),
-                    lambda: [
-                        r[0] for r in conn.execute(
-                            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
-                        ).fetchall()
-                    ],
-                    True,
-                    psycopg.IntegrityError,
-                    keep_seed_row=True,
+                    True, psycopg.IntegrityError, "pg_core_mig",
                 )
+                seed_stage1_rows(lambda sql, params=(): conn.execute(sql, params), True)
+
+            subprocess.run([str(adapter), "migrate", "--preset", "b2b_only", "--db", dsn], check=True, timeout=30)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                pg_b2b_mig_tables = {r[0] for r in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()}
+                if pg_b2b_mig_tables != B2B_ONLY_TABLES:
+                    raise AssertionError(f"Postgres b2b_only migrate unexpected tables: {sorted(pg_b2b_mig_tables ^ B2B_ONLY_TABLES)}")
 
             subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], check=True, timeout=30)
             with psycopg.connect(dsn, autocommit=True) as conn:
                 pg_plugins = {r[0] for r in conn.execute("SELECT DISTINCT plugin_id FROM auth_migrations").fetchall()}
                 if missing_pg_plugins := (REQUIRED_MIGRATED_PLUGINS - pg_plugins):
                     raise AssertionError(f"PostgreSQL auth_migrations missing migrated plugins: {sorted(missing_pg_plugins)}")
-                assert_real_migrated_behavior(
+                assert_full_schema_and_constraints(
                     lambda sql, params=(): conn.execute(sql, params),
                     lambda sql, params=(): conn.execute(sql, params).fetchall(),
-                    lambda: [
-                        r[0] for r in conn.execute(
-                            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
-                        ).fetchall()
-                    ],
-                    True,
-                    b"\xa5\x01\x02",
-                    psycopg.IntegrityError,
+                    lambda: [r[0] for r in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()],
+                    True, b"\xa5\x01\x02", psycopg.IntegrityError, "pg_full_mig",
                 )
                 conn.execute("UPDATE auth_migrations SET checksum = 'corrupted_hash' WHERE plugin_id = 'core'")
 
-            tampered_pg = subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], capture_output=True, text=True)
-            if tampered_pg.returncode == 0:
+            if subprocess.run([str(adapter), "migrate", "--preset", "full_10", "--db", dsn], capture_output=True, text=True).returncode == 0:
                 raise AssertionError("blood-auth migrate failed to reject tampered checksum on PostgreSQL 18")
             checked["postgres"] = True
     return checked

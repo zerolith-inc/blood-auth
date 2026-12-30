@@ -393,8 +393,8 @@ def run_product_checks(adapter: Path, run_pg: bool) -> dict[str, bool]:
         verify_live_protocols(adapter, f"sqlite://{Path(tmp) / 'proto.sqlite'}")
         engines["sqlite"] = True
     if run_pg:
-        with ephemeral_postgres18() as pg:
-            verify_live_protocols(adapter, str(pg["dsn"]))
+        with ephemeral_postgres18() as dsn:
+            verify_live_protocols(adapter, dsn)
             engines["postgres"] = True
     return engines
 
