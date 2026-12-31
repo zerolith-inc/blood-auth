@@ -5,7 +5,7 @@ The `blood-auth` CLI (`pkg/cli`) handles SQL generation, live database migration
 ## Build the CLI Binary
 
 ```sh
-git clone --branch v0.2.0 https://github.com/zerolith-inc/blood-auth.git /tmp/blood-auth
+git clone --branch v0.2.1 https://github.com/zerolith-inc/blood-auth.git /tmp/blood-auth
 mkdir -p ./target
 (cd /tmp/blood-auth && blood build --release pkg/cli -o "$OLDPWD/target/blood-auth")
 ```

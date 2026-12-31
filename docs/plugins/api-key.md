@@ -9,7 +9,7 @@ Plugin ID: `api-key` · Layer: `auth.plugins.ApiKeyPlugin` · TypeScript namespa
 
 ## Live Authentication & Least-Privilege Intersection
 
-- Provide `auth.plugins.LiveApiKeyHook` (instead of `auth.NoApiKeyHook`) to authenticate requests carrying `X-Api-Key` or `Authorization: ApiKey <key>`.
+- Provide `auth.plugins.LiveApiKeyHook` (instead of `auth.NoApiKeyHook`) to authenticate requests carrying the `X-API-Key: <key>` header.
 - **Least-Privilege Intersection**: When used with `organization` and `role`, an API key's effective permissions are strictly `key.scopes ∩ member_permissions`. Demoting or removing the key's owner immediately reduces or revokes key access.
 - **Disabled-Owner Cutoff**: Banning the owning user (`admin` plugin) immediately invalidates all of their API keys.
 - **Per-Key Rate Limiting**: Enforced via in-process token buckets (`pkg/ratelimit`) in `LiveApiKeyHook` (or swap in a custom `auth.ApiKeyHook` for cluster-wide limits).

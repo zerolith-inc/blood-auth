@@ -16,9 +16,9 @@ Full-stack, UI-less authentication and authorization framework for the official 
 If your project already uses `http` and `sql` (with their `grants`), add the three `blood-auth` packages directly:
 
 ```sh
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/auth --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/plugins --name auth.plugins --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/openssl --name auth.openssl --allow-ffi
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/auth --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/plugins --name auth.plugins --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/openssl --name auth.openssl --allow-ffi
 ```
 
 > Starting from a brand-new `blood new my_app` project? Copy the ready-to-run `package.blood` (including `http`, `sql`, `tls`, and `grants`) from [docs/installation.md](docs/installation.md).
@@ -55,13 +55,12 @@ Or follow [docs/basic-usage.md](docs/basic-usage.md) to compose your own plugin 
 
 ## Documentation
 
-Browse the full Markdown documentation in [docs/](docs/README.md):
+Browse the full Markdown documentation in [docs/README.md](docs/README.md):
 
-- **Getting Started**: [Installation](docs/installation.md) · [Basic Usage](docs/basic-usage.md)
-- **Concepts**: [Sessions & Cookie Cache](docs/concepts/sessions.md) · [Database & Migrations](docs/concepts/database.md) · [TypeScript Client](docs/concepts/client.md) · [Mailer, Hooks & Rate Limiting](docs/concepts/hooks-and-mail.md) · [Security Model](docs/concepts/security.md)
-- **Authentication**: [Email & Password](docs/authentication/email-password.md) · [OAuth 2.0 / OIDC (7 Presets)](docs/authentication/oauth.md) · [Passwordless & Anonymous](docs/authentication/passwordless.md)
-- **Plugins (14 Official)**: [Overview & Bundles](docs/plugins/overview.md) · [Two-Factor](docs/plugins/two-factor.md) · [Passkey](docs/plugins/passkey.md) · [Account](docs/plugins/account.md) · [Organization, Team & Role](docs/plugins/organization.md) · [API Key](docs/plugins/api-key.md) · [Enterprise SSO](docs/plugins/sso.md) · [Admin](docs/plugins/admin.md) · [Custom Plugins](docs/plugins/custom-plugins.md)
-- **Reference & Guides**: [Configuration (`auth.Config`)](docs/reference/configuration.md) · [CLI (`blood-auth`)](docs/reference/cli.md) · [Production Deployment](docs/guides/deployment.md) · [Architecture Spec (`DESIGN.md`)](DESIGN.md)
+- [Installation](docs/installation.md) & [Basic Usage](docs/basic-usage.md)
+- [Plugins Overview & Bundles](docs/plugins/overview.md) (all 14 official plugins & 7 OAuth presets)
+- [Configuration (`auth.Config`)](docs/reference/configuration.md) & [CLI (`blood-auth`)](docs/reference/cli.md)
+- [Production Deployment](docs/guides/deployment.md) & [Architecture Spec (`DESIGN.md`)](DESIGN.md)
 
 ---
 

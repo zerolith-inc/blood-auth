@@ -35,15 +35,7 @@ BLOOD_AUTH_SECRET="$(openssl rand -hex 32)" blood run examples/quickstart
 
 ## 3. Run Migrations & Generate the TypeScript Client
 
-Build the `blood-auth` CLI binary from a clone of `blood-auth` (run `blood build` from inside the clone with an absolute output path):
-
-```sh
-git clone --branch v0.2.0 https://github.com/zerolith-inc/blood-auth.git /tmp/blood-auth
-mkdir -p ./target
-(cd /tmp/blood-auth && blood build --release pkg/cli -o "$OLDPWD/target/blood-auth")
-```
-
-Run migrations and generate a TypeScript client strictly typed to your enabled plugins:
+Build `./target/blood-auth` as shown in [CLI Reference](reference/cli.md), then run migrations and generate a TypeScript client strictly typed to your enabled plugins:
 
 ```sh
 ./target/blood-auth migrate \

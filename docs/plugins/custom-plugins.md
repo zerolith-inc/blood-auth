@@ -10,6 +10,8 @@ A plugin implements `layer MyPlugin: auth.Catalog needs { auth.Catalog, ... }`:
 pub layer AuditLogPlugin: auth.Catalog needs {
     auth.Catalog,
     auth.Settings,
+    auth.ApiKeyHook,
+    crypto.Crypto,
     sql.Db,
     std.sys.Clock,
 } {
@@ -21,7 +23,7 @@ pub layer AuditLogPlugin: auth.Catalog needs {
 
     fn schemas() -> Vec<auth.PluginSchema> {
         let out = auth.Catalog.schemas()
-        // Append your declarative table definitions or ColumnPatch extensions
+        // Append your declarative table definitions or auth.AlterColumnDef extensions
         out
     }
 
@@ -57,6 +59,6 @@ pub layer AuditLogPlugin: auth.Catalog needs {
 
 ## Automatic Migration & TypeScript SDK Integration
 
-- Tables and `ColumnPatch` entries returned by `schemas()` are automatically included in `auth.run_migrations(...)` and `auth.generate_sql(...)`.
-- Endpoints returned by `endpoints()` and session columns returned by `session_ext_columns()` are automatically emitted into `AuthManifest` (`schema_version: 2`) and `auth.generate_typescript_client(manifest)`.
+- Tables and `auth.AlterColumnDef` entries returned by `schemas()` are automatically included in `auth.run_migrations(...)` and `auth.generate_sql(...)`.
+- Endpoints returned by `endpoints()` and session columns returned by `session_ext_columns()` are automatically emitted into `auth.Manifest` (`schema_version: 2`) and `auth.generate_typescript_client(manifest)`.
 - Plugin IDs like `"audit-log"` automatically normalize to camelCase client namespaces (`auditLog`) and snake_case session extension keys (`session.plugins.audit_log`).

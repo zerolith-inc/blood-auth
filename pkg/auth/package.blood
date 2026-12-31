@@ -1,6 +1,6 @@
 Package {
     name: "auth"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "crypto", source: .Blood }

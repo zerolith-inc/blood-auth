@@ -21,7 +21,7 @@ Provide configuration via `auth.StaticConfig(config)` (or a custom `auth.Setting
 | `rate_limit_auth_window_ms` | `i64` | `60_000` (1m) | Rate-limit window in milliseconds |
 | `admin_emails` | `Vec<str>` | `[]` | Bootstrap system admin email addresses (`admin` plugin) |
 | `admin_user_ids` | `Vec<str>` | `[]` | Bootstrap system admin user IDs (`admin` plugin) |
-| `require_email_verification` | `bool` | `false` | Require verified email before password sign-in succeeds |
+| `require_email_verification` | `bool` | `false` | Dispatch a verification email via `auth.Mailer` on password sign-up (does not block session issuance on its own) |
 | `expose_manifest` | `bool` | `false` | Expose `GET /api/auth/manifest` over HTTP |
 | `allow_insecure_http` | `bool` | `false` | Local `http://localhost` development only (relaxes `__Host-` `Secure` cookie prefix) |
 | `allow_loopback_http_idp` | `bool` | `false` | Local test IdP flag allowing loopback HTTP in `blood-auth serve` |

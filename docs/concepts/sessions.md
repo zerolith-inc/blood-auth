@@ -8,7 +8,7 @@
 - Only the **SHA-256 hex digest** of the token is stored in `auth_sessions.token_hash`; plaintext tokens are never persisted in the database.
 - Clients can authenticate via:
   1. `Authorization: Bearer <token>` header (takes precedence over cookies; immune to browser CSRF).
-  2. `X-Api-Key` / `Authorization: ApiKey <key>` (when `api-key` + `LiveApiKeyHook` are enabled).
+  2. `X-API-Key: <key>` header (when `api-key` + `LiveApiKeyHook` are enabled).
   3. Session cookie (`__Host-auth.session_token` over HTTPS, or `auth.session_token` when `allow_insecure_http: true` in local dev).
 
 ## 2. Token-Bound Encrypted Cookie Cache

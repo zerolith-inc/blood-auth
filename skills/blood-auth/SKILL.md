@@ -14,9 +14,9 @@ description: Install, configure, and integrate blood-auth into Blood (0.0.29+) b
 If your `package.blood` (or `workspace.blood`) already declares `http`, `sql`, and their `grants`, add `blood-auth` with three `blood pkg add` commands:
 
 ```sh
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/auth --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/plugins --name auth.plugins --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/openssl --name auth.openssl --allow-ffi
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/auth --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/plugins --name auth.plugins --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/openssl --name auth.openssl --allow-ffi
 ```
 
 - `--name auth.plugins` and `--name auth.openssl` are required because Blood does not support package aliases and checks that the name matches `package.blood`.
@@ -39,9 +39,9 @@ Package {
         // Or for PostgreSQL 18:
         // Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
-        Dep { name: "auth", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.0", path: "pkg/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "auth.plugins", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.0", path: "pkg/plugins" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "auth.openssl", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.0", path: "pkg/openssl" }, allow_ffi: true }
+        Dep { name: "auth", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.1", path: "pkg/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "auth.plugins", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.1", path: "pkg/plugins" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "auth.openssl", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.1", path: "pkg/openssl" }, allow_ffi: true }
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
@@ -64,7 +64,7 @@ blood check
 
 ## 2. Select Plugins & Compose a `bundle`
 
-All 14 official plugins are wrapping Blood `layer`s over `auth.Catalog`. Missing inter-plugin dependencies are caught at compile time.
+All 14 official plugins are wrapping Blood `layer`s over `auth.Catalog`. Missing service providers (`auth.Mailer`, `auth.AsymmetricVerifier`, `auth.plugins.OrgLive`, `http.ClientFetch`, `tls.Tls`) fail at compile time; missing inter-plugin schema dependencies (such as `team`, `role`, or `sso` without `organization`) fail at migration time and in CLI `--plugins` resolution.
 
 | Plugin ID | Layer (`auth.plugins.*`) | Requires | Notes |
 |---|---|---|---|
@@ -113,7 +113,7 @@ All 14 official plugins are wrapping Blood `layer`s over `auth.Catalog`. Missing
 Build the `blood-auth` CLI from a clone of `zerolith-inc/blood-auth`:
 
 ```sh
-git clone --branch v0.2.0 https://github.com/zerolith-inc/blood-auth.git /tmp/blood-auth
+git clone --branch v0.2.1 https://github.com/zerolith-inc/blood-auth.git /tmp/blood-auth
 mkdir -p ./target
 (cd /tmp/blood-auth && blood build --release pkg/cli -o "$OLDPWD/target/blood-auth")
 

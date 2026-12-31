@@ -4,7 +4,7 @@
 
 ## 1. Declarative Schema IR
 
-Core (`auth.Core`) and every plugin declare their tables and `ColumnPatch` extensions (for example, `active_org_id` on `auth_sessions`) using a dialect-neutral Schema IR (`auth.PluginSchema`). Only the tables and columns for your enabled plugins are generated and migrated.
+Core (`auth.Core`) and every plugin declare their tables and `auth.AlterColumnDef` column extensions (for example, `org_active_id` on `auth_sessions`, exposed as `session.plugins.organization.active_org_id`) using a dialect-neutral Schema IR (`auth.PluginSchema`). Only the tables and columns for your enabled plugins are generated and migrated.
 
 ## 2. Topological Migrations & Tamper Detection
 

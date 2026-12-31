@@ -1,10 +1,10 @@
 # Plugins Overview & Bundles
 
-All 14 official plugins live in `pkg/plugins` (`auth.plugins`) and compose strictly through the public `auth.Catalog` `layer` + `bundle` API. Inter-plugin dependencies are checked at **compile time**.
+All 14 official plugins live in `pkg/plugins` (`auth.plugins`) and compose strictly through the public `auth.Catalog` `layer` + `bundle` API. Missing service providers (`auth.Mailer`, `auth.AsymmetricVerifier`, `auth.plugins.OrgLive`, `http.ClientFetch`, `tls.Tls`) fail at **compile time**; missing inter-plugin schema dependencies (such as `team`, `role`, or `sso` without `organization`) fail at **migration time** and during CLI `--plugins` resolution.
 
 ## Plugin Matrix
 
-| Plugin ID | Layer (`auth.plugins.*`) | Compile-Time Dependencies | Guide |
+| Plugin ID | Layer (`auth.plugins.*`) | Dependencies | Guide |
 |---|---|---|---|
 | `email-password` | `EmailPasswordPlugin` | `auth.Core` | [Email & Password](../authentication/email-password.md) |
 | `oauth` | `OAuthPlugin` | `auth.Core`, `http.ClientFetch`, `tls.Tls` | [OAuth 2.0 / OIDC](../authentication/oauth.md) |

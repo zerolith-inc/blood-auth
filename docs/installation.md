@@ -18,9 +18,9 @@ Install `blood-auth` in a Blood `0.0.29+` backend project and optionally add the
 If your `package.blood` (or `workspace.blood`) already declares `http`, `sql`, and their `grants`, add the three `blood-auth` packages:
 
 ```sh
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/auth --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/plugins --name auth.plugins --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:zerolith-inc/blood-auth@v0.2.0 --path pkg/openssl --name auth.openssl --allow-ffi
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/auth --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/plugins --name auth.plugins --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:zerolith-inc/blood-auth@v0.2.1 --path pkg/openssl --name auth.openssl --allow-ffi
 ```
 
 Why three packages?
@@ -47,9 +47,9 @@ Package {
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
-        Dep { name: "auth", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.0", path: "pkg/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "auth.plugins", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.0", path: "pkg/plugins" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "auth.openssl", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.0", path: "pkg/openssl" }, allow_ffi: true }
+        Dep { name: "auth", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.1", path: "pkg/auth" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "auth.plugins", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.1", path: "pkg/plugins" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "auth.openssl", source: .Git { url: "https://github.com/zerolith-inc/blood-auth.git", tag: "v0.2.1", path: "pkg/openssl" }, allow_ffi: true }
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
