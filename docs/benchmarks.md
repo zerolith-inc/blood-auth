@@ -36,7 +36,7 @@ Measured on the compiled `examples/quickstart` release binary (process launch â†
 
 ## 3. Live HTTP Auth Latency & Throughput
 
-Measured against the compiled `examples/quickstart` release binary over loopback TCP HTTP/1.1 keep-alive (including Python `http.client` client overhead, 50-request warmup, 1,000 timed requests):
+Measured against the compiled `examples/quickstart` release binary over loopback TCP HTTP/1.1 keep-alive (including Python `http.client` client overhead, 50-request warmup per endpoint; 1,000 timed requests for single-client latency, followed by 10,000+ total requests for post-benchmark RSS):
 
 | Endpoint & Auth Path | DB Queries | Throughput (1 client) | p50 | p95 | p99 |
 |---|---:|---:|---:|---:|---:|
@@ -69,9 +69,13 @@ BENCH_DIR="$(mktemp -d)"
 trap 'rm -rf "$BENCH_DIR"' EXIT
 
 python3 - ./target/quickstart "$BENCH_DIR/bench.sqlite" <<'PY'
-import http.client, json, os, subprocess, sys, time
+import http.client, json, os, socket, subprocess, sys, time
 
 bin_path, db_path = sys.argv[1], sys.argv[2]
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+    if probe.connect_ex(("127.0.0.1", 3000)) == 0:
+        sys.exit("port 3000 is already in use; stop the existing server before running the benchmark")
+
 env = os.environ.copy()
 env["BLOOD_AUTH_SECRET"] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 env["BLOOD_AUTH_SQLITE_PATH"] = db_path
@@ -79,15 +83,21 @@ env["BLOOD_AUTH_SQLITE_PATH"] = db_path
 t_boot = time.perf_counter()
 proc = subprocess.Popen([bin_path], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
+    ready = False
     for _ in range(500):
+        if proc.poll() is not None:
+            sys.exit(f"quickstart exited early with code {proc.returncode}")
         try:
             c = http.client.HTTPConnection("127.0.0.1", 3000, timeout=1)
             c.request("GET", "/api/me")
             c.getresponse().read()
             c.close()
+            ready = True
             break
         except Exception:
             time.sleep(0.002)
+    if not ready:
+        sys.exit("timed out waiting for quickstart on 127.0.0.1:3000")
     print(f"cold_start_ms: {(time.perf_counter() - t_boot) * 1000.0:.2f}")
 
     def rss_mb(pid: int) -> float:
@@ -114,9 +124,10 @@ try:
     ]:
         for _ in range(50):
             c.request("GET", path, headers=hdrs); c.getresponse().read()
+        n = 5000
         lats = []
         t0 = time.perf_counter()
-        for _ in range(1000):
+        for _ in range(n):
             t1 = time.perf_counter()
             c.request("GET", path, headers=hdrs)
             resp = c.getresponse()
@@ -125,7 +136,7 @@ try:
             lats.append((time.perf_counter() - t1) * 1000.0)
         elapsed = time.perf_counter() - t0
         lats.sort()
-        print(f"{label}: {1000/elapsed:.0f} req/s, p50={lats[500]:.3f}ms, p95={lats[950]:.3f}ms, p99={lats[990]:.3f}ms")
+        print(f"{label}: {n/elapsed:.0f} req/s, p50={lats[int(n*0.50)]:.3f}ms, p95={lats[int(n*0.95)]:.3f}ms, p99={lats[int(n*0.99)]:.3f}ms")
     print(f"post_bench_rss_mb: {rss_mb(proc.pid):.2f}")
 finally:
     proc.terminate()

@@ -43,7 +43,7 @@ pub bundle B2CBundle = {
 
 ### B2B Multi-Tenant SaaS
 
-Note that `OrganizationPlugin` requires `auth.plugins.OrgLive` and `ApiKeyPlugin` requires `auth.plugins.LiveApiKeyHook` instead of `auth.NoApiKeyHook`:
+Note that `OrganizationPlugin` requires `auth.plugins.OrgLive`; provide `auth.plugins.LiveApiKeyHook` instead of `auth.NoApiKeyHook` to enable live API-key authentication:
 
 ```blood
 pub bundle B2BBundle = {
