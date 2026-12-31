@@ -1,11 +1,17 @@
 # blood-auth
 
-Manifest-driven TypeScript client runtime, WebAuthn binary helpers, and reactive SolidJS (`blood-auth/solid`) and React (`blood-auth/react`) session stores for the [blood-auth](https://github.com/zerolith-inc/blood-auth) backend framework.
+Zero-dependency TypeScript client runtime (~2.1 KB gzipped), WebAuthn binary helpers, and reactive SolidJS (`blood-auth/solid`) and React (`blood-auth/react`) session stores for the [blood-auth](https://github.com/zerolith-inc/blood-auth) Blood backend framework.
 
 ## Install
 
 ```sh
 pnpm add blood-auth
+```
+
+Using a coding agent (Claude Code, Codex, Cursor, Antigravity)? Install the bundled integration skill:
+
+```sh
+npx skills add zerolith-inc/blood-auth
 ```
 
 ## Usage
@@ -33,7 +39,7 @@ export const solidSession = createAuthSolid(auth);
 export const reactSession = createAuthReact(auth);
 ```
 
-Full backend, 14-plugin catalog, OAuth preset, migration, and formal verification documentation is available at [github.com/zerolith-inc/blood-auth](https://github.com/zerolith-inc/blood-auth).
+Full backend (`blood pkg add`), 14-plugin catalog, OAuth preset, migration, benchmark, and formal verification documentation is available at [github.com/zerolith-inc/blood-auth](https://github.com/zerolith-inc/blood-auth).
 
 ## License
 

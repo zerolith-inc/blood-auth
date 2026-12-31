@@ -1,5 +1,6 @@
 Package {
     name: "auth.openssl"
+    version: "0.2.0"
     src: "."
     caps: []
     test_caps: [.Scheduler]
