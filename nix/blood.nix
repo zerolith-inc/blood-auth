@@ -2,10 +2,10 @@
 
 stdenv.mkDerivation rec {
   pname = "blood";
-  version = "0.0.26";
+  version = "0.0.29";
   src = fetchurl {
     url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-x86_64.tar.gz";
-    hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
+    hash = "sha256-m3lTfWCWdHl56h1j2SoUqs1KBBq44bTG6OdDKatCEIM=";
   };
   sourceRoot = ".";
   nativeBuildInputs = [ patchelf ];

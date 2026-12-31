@@ -279,9 +279,9 @@ impl.Bind(ref.invariant("evidence_integrity")) {
     verified_by = [
         impl.file(".github/workflows/verify.yml", purpose = "CI verification gate and base evidence check."),
         impl.file("flake.lock", purpose = "Pinned Nixpkgs dependency graph."),
-        impl.file("flake.nix", purpose = "Pinned Blood 0.0.26, formal provers, PostgreSQL 18, and TypeScript devShell."),
+        impl.file("flake.nix", purpose = "Pinned Blood 0.0.29, formal provers, PostgreSQL 18, and TypeScript devShell."),
         impl.file("formal/laws.sh", purpose = "Formal proof and negative-control runner."),
-        impl.file("nix/blood.nix", purpose = "SHA-256 verified Blood 0.0.26 compiler derivation."),
+        impl.file("nix/blood.nix", purpose = "SHA-256 verified Blood 0.0.29 compiler derivation."),
         impl.file("tools/evidence", purpose = "Pin inventory, non-weakening, and PR separation gate."),
         impl.file("tools/verify", purpose = "Unified quick, all, and stress verification driver."),
         impl.file("verification/check_obligations.py", purpose = "Obligation and mutation audit aggregator."),
