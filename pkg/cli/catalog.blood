@@ -291,6 +291,7 @@ pub fn selected_catalog_schemas(
     auth.PasswordHasher,
     auth.AsymmetricVerifier,
     crypto.Crypto,
+    tls.Tls,
 } fails { auth.Error } {
     let res: Option<CatalogOutcome> = try {
         provide {
@@ -324,6 +325,7 @@ pub fn selected_catalog_manifest(
     auth.PasswordHasher,
     auth.AsymmetricVerifier,
     crypto.Crypto,
+    tls.Tls,
 } fails { auth.Error } {
     let res: Option<CatalogOutcome> = try {
         provide {

@@ -4,7 +4,7 @@ UI-less, full-stack authentication and authorization framework built on the offi
 
 ## Engineering & Verification Principles
 
-- **Product & Boundaries**: The backend framework and CLI are implemented in Blood (`0.0.26`), and the frontend client runtime is implemented in TypeScript 7 (`pnpm`, `oxlint`, `oxfmt`, `fallow`, Vitest).
+- **Product & Boundaries**: The backend framework and CLI are implemented in Blood (`0.0.29`), and the frontend client runtime is implemented in TypeScript 7 (`pnpm`, `oxlint`, `oxfmt`, `fallow`, Vitest).
 - **Strict FFI Isolation**: `pkg/auth` (`auth` core) and `pkg/plugins` (`auth.plugins` — all 10 official plugins) maintain zero FFI (`ffi`, `allow_ffi`, `extern service`, and `std.Unsafe` are forbidden). Official plugins use only the public `pkg/auth` API available to third-party plugin authors. Native cryptographic bindings are isolated in `pkg/openssl` (`auth.openssl`, `caps: []`, zero `std.Unsafe`).
 - **Verification-First Workflow**:
   - Changes to specifications, invariants, or verifiers must be defined first in [.ael/system.k](.ael/system.k) and independent verifiers (`formal/` and `verification/`), validated against both positive vectors and deliberate bug mutations (negative controls), and pinned via `nix develop --no-update-lock-file -c ael pin`.
