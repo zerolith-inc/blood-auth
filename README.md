@@ -1,5 +1,7 @@
 # blood-auth
 
+[![BloodPkg](https://bloodpkg.org/badge/zerolith-inc/blood-auth.svg)](https://bloodpkg.org/pkg/zerolith-inc/blood-auth/)
+
 Full-stack, UI-less authentication and authorization framework for the official Blood stack (`pkg/http`, `pkg/sql`, `pkg/crypto`) with declarative PostgreSQL / SQLite migrations and a manifest-driven TypeScript SDK.
 
 `blood-auth` keeps its core minimal and composes all authentication, account self-service, system administration, and B2B authorization features—including first-party email/password—through the exact same public wrapping-layer plugin API (`auth.Catalog` `layer` + `bundle`) available to third-party authors.
