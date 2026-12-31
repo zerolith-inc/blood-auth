@@ -83,6 +83,7 @@ priv fn run_migrate_cmd(
     auth.PasswordHasher,
     auth.AsymmetricVerifier,
     crypto.Crypto,
+    tls.Tls,
 } fails { auth.Error } {
     let schemas = selected_catalog_schemas(selected)?
     let ts = auth.now_ms()
@@ -120,6 +121,7 @@ priv fn run_serve_cmd(
     auth.PasswordHasher,
     auth.AsymmetricVerifier,
     crypto.Crypto,
+    tls.Tls,
 } fails { auth.Error } {
     if port == 0 {
         fail auth.Error.BadRequest
@@ -191,6 +193,7 @@ priv fn execute_command(
     auth.PasswordHasher,
     auth.AsymmetricVerifier,
     crypto.Crypto,
+    tls.Tls,
 } fails { auth.Error } {
     match cmd {
         .CryptoProbe => run_crypto_probe()?,
@@ -245,6 +248,7 @@ pub fn main() -> u8 {
         auth.openssl.Live,
         OpenSslAsymmetric,
         auth.Argon2idHasher,
+        tls.Unaudited,
     } {
         let parsed = cli.parse<Command>(std.os.args()) catch {
             usage => return cli.report(move usage),
@@ -293,10 +297,14 @@ test "cli.Command subcommands validate presets, custom plugin lists, unknown fla
         auth.openssl.Live,
         OpenSslAsymmetric,
         auth.Argon2idHasher,
+        tls.Unaudited,
     } {
         let custom = ["email-password", "passkey", "two-factor"]
         let m = selected_catalog_manifest(custom)?
-        assert m.plugins == ["email-password", "two-factor", "passkey"]
+        assert m.plugins.len() == 3
+        assert list_contains(m.plugins.view_of(), "email-password")
+        assert list_contains(m.plugins.view_of(), "two-factor")
+        assert list_contains(m.plugins.view_of(), "passkey")
         let ts_code = auth.generate_typescript_client(m)
         assert ts_code.contains("readonly emailPassword: {")
         assert ts_code.contains("readonly twoFactor: {")

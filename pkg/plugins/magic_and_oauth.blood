@@ -622,7 +622,7 @@ priv fn parse_flexible_oidc_claims(payload_json: str) -> (OidcIdTokenClaims, Opt
 pub fn verify_ed25519_oidc_id_token(
     id_token: str,
     expect: Ed25519OidcExpectations,
-) -> OidcIdTokenClaims fails { auth.Error } {
+) -> OidcIdTokenClaims needs { crypto.Crypto } fails { auth.Error } {
     if expect.ed_pub_hex.len() != 64 || id_token.is_empty() {
         fail auth.Error.Unauthorized
     }
@@ -641,7 +641,7 @@ pub fn verify_ed25519_oidc_id_token(
         allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
         now: expect.now_sec,
         issuer: policy_iss,
-        audience: .Some(expect.client_id.clone()),
+        audience: .Contains(expect.client_id.clone()),
     }
     let raw_opt: Option<jwt.Token> = try jwt.verify(id_token, vk, policy)
     let .Some(raw_tok) = raw_opt else {
@@ -665,13 +665,13 @@ pub fn verify_oidc_id_token_with_jwks(
     jwks: JwksDoc,
     expect: OidcVerifyExpectations,
     microsoft_tenant: str = "common",
-) -> OidcIdTokenClaims needs { auth.AsymmetricVerifier } fails { auth.Error } {
+) -> OidcIdTokenClaims needs { auth.AsymmetricVerifier, crypto.Crypto } fails { auth.Error } {
     let is_ms_template = expect.issuer.contains("{tenantid}")
     let base_policy = jwt.Validation {
         allowed_algorithms: jwt.AlgorithmSet.empty(),
         now: expect.now_sec,
         issuer: if is_ms_template { .None } else { .Some(expect.issuer.clone()) },
-        audience: .Some(expect.client_id.clone()),
+        audience: .Contains(expect.client_id.clone()),
     }
     for i in 0..jwks.keys.len() {
         let k = jwks.keys[i].clone()
@@ -785,7 +785,7 @@ pub fn fetch_and_verify_oidc_jwks(
     id_token: str,
     expect: OidcVerifyExpectations,
     microsoft_tenant: str = "common",
-) -> OidcIdTokenClaims needs { auth.AsymmetricVerifier, http.Client } fails { auth.Error } {
+) -> OidcIdTokenClaims needs { auth.AsymmetricVerifier, crypto.Crypto, http.Client } fails { auth.Error } {
     if jwks_url.is_empty() || id_token.is_empty() {
         fail auth.Error.Unauthorized
     }

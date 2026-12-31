@@ -229,6 +229,72 @@ pub layer Live: crypto.Crypto, Asymmetric needs { Sys } {
         })?
     }
 
+    fn rsa_verify(
+        modulus: [u8],
+        exponent: [u8],
+        padding: crypto.rsa.Padding,
+        digest: crypto.rsa.Digest,
+        message: [u8],
+        signature: [u8],
+    ) -> bool fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.rsa_verify(modulus, exponent, padding, digest, message, signature)?
+        }
+    }
+
+    fn rsa_sign(
+        pkcs8_der: [u8],
+        padding: crypto.rsa.Padding,
+        digest: crypto.rsa.Digest,
+        message: [u8],
+    ) -> Vec<u8> fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.rsa_sign(pkcs8_der, padding, digest, message)?
+        }
+    }
+
+    fn rsa_public_key(pkcs8_der: [u8]) -> (Vec<u8>, Vec<u8>) fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.rsa_public_key(pkcs8_der)?
+        }
+    }
+
+    fn p256_public_key(scalar: [u8]) -> [u8; 64] fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.p256_public_key(scalar)?
+        }
+    }
+
+    fn p256_sign(scalar: [u8], message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.p256_sign(scalar, message)?
+        }
+    }
+
+    fn p256_verify(public_xy: [u8; 64], message: [u8], signature: [u8; 64]) -> bool fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.p256_verify(public_xy, message, signature)?
+        }
+    }
+
+    fn p384_public_key(scalar: [u8]) -> [u8; 96] fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.p384_public_key(scalar)?
+        }
+    }
+
+    fn p384_sign(scalar: [u8], message: [u8]) -> [u8; 96] fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.p384_sign(scalar, message)?
+        }
+    }
+
+    fn p384_verify(public_xy: [u8; 96], message: [u8], signature: [u8; 96]) -> bool fails { crypto.Error } {
+        provide { crypto.Unaudited } {
+            crypto.Crypto.p384_verify(public_xy, message, signature)?
+        }
+    }
+
     fn verify_es256(pub_key: [u8], msg: [u8], sig: [u8]) -> bool {
         let .Some(h) = load_ctx(ctx) else { return false }
         Sys.es256_verify(h, pub_key, msg, sig) == 1
