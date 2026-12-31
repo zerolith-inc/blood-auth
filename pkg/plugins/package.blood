@@ -1,5 +1,6 @@
 Package {
     name: "auth.plugins"
+    version: "0.2.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
