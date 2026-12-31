@@ -79,7 +79,7 @@ All 14 official plugins are wrapping Blood `layer`s over `auth.Catalog`. Missing
 | `organization` | `OrganizationPlugin` | `auth.Core`, `OrgLive` | Multi-tenant orgs, members, invites, `active_org_id` |
 | `team` | `TeamPlugin` | `OrganizationPlugin`, `OrgLive` | Sub-org teams, `active_team_id` |
 | `role` | `RolePlugin` | `OrganizationPlugin`, `OrgLive` | Built-in + custom org RBAC roles |
-| `api-key` | `ApiKeyPlugin` | `auth.Core`, `LiveApiKeyHook` | Scoped API keys with per-key rate limiting (intersects org RBAC when `organization` + `role` are enabled) |
+| `api-key` | `ApiKeyPlugin` | `auth.Core`, `auth.ApiKeyHook` | Scoped API keys with per-key rate limiting (provide `LiveApiKeyHook` for live auth; intersects org RBAC when `organization` + `role` are enabled) |
 | `sso` | `SsoPlugin` | `OrganizationPlugin`, `OrgLive`, `http.ClientFetch` | Enterprise OIDC & SAML 2.0 SP |
 | `admin` | `AdminPlugin` | `auth.Core` | User list, roles, ban/unban, audited impersonation |
 
@@ -100,7 +100,7 @@ All 14 official plugins are wrapping Blood `layer`s over `auth.Catalog`. Missing
 3. **Mount protected app routes** by wrapping `auth.Catalog` in an `AppRoutes` layer:
    - Require signed-in user: `let signed_in = auth.require_signed_in_db(snap, req)?` and `provide { auth.ProvidedSignedIn(signed_in) } { ... }`
    - Require fresh MFA / passkey `uv=true`: `let step_up = auth.require_step_up_db(snap, req)?`
-   - Require organization RBAC permission: `let verified = auth.authenticate_verified_actor(snap, req, true)?` then `auth.plugins.require_actor_org_permission(verified.actor(), org_id, "billing:write")?`
+   - Require organization RBAC permission: `let verified = auth.authenticate_verified_actor(snap, req, false)?` then `auth.plugins.require_actor_org_permission(verified.actor(), org_id, "billing:write")?`
 4. **Run migrations on startup** (or via CLI):
    ```blood
    let _ = auth.run_migrations(auth.Catalog.schemas(), .Sqlite, auth.now_ms())?

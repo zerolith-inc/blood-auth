@@ -109,11 +109,12 @@ See [examples/quickstart/main.blood](../examples/quickstart/main.blood) for the 
 
 ## 3. Run Migrations and Generate the TypeScript SDK
 
-Build the `blood-auth` CLI binary from a clone of the `blood-auth` repository:
+Build the `blood-auth` CLI binary from a clone of the `blood-auth` repository (run `blood build` from inside the clone and pass an absolute output path):
 
 ```sh
 git clone --branch v0.2.0 https://github.com/zerolith-inc/blood-auth.git /tmp/blood-auth
-blood build --release /tmp/blood-auth/pkg/cli -o ./target/blood-auth
+mkdir -p ./target
+(cd /tmp/blood-auth && blood build --release pkg/cli -o "$OLDPWD/target/blood-auth")
 ```
 
 Available CLI commands:

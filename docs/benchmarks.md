@@ -65,50 +65,70 @@ ls -lh ./target/quickstart ./target/blood-auth
 ### Cold Start, RSS, and Live HTTP Benchmark
 
 ```sh
-BLOOD_AUTH_SECRET="$(openssl rand -hex 32)" \
-BLOOD_AUTH_SQLITE_PATH=/tmp/bench.sqlite \
-./target/quickstart &
-SRV_PID=$!
-trap 'kill "$SRV_PID" 2>/dev/null || true; rm -f /tmp/bench.sqlite' EXIT
+BENCH_DIR="$(mktemp -d)"
+trap 'rm -rf "$BENCH_DIR"' EXIT
 
-python3 - <<'PY'
-import http.client, json, time
+python3 - ./target/quickstart "$BENCH_DIR/bench.sqlite" <<'PY'
+import http.client, json, os, subprocess, sys, time
 
-# Wait for server
-for _ in range(500):
-    try:
-        c = http.client.HTTPConnection("127.0.0.1", 3000, timeout=1)
-        c.request("GET", "/api/me")
-        c.getresponse().read()
-        break
-    except Exception:
-        time.sleep(0.005)
+bin_path, db_path = sys.argv[1], sys.argv[2]
+env = os.environ.copy()
+env["BLOOD_AUTH_SECRET"] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+env["BLOOD_AUTH_SQLITE_PATH"] = db_path
 
-# Sign up and capture session cookies + bearer token
-c = http.client.HTTPConnection("127.0.0.1", 3000, timeout=5)
-body = json.dumps({"email": "bench@example.com", "password": "CorrectHorseBatteryStaple1!", "name": "Bench"})
-c.request("POST", "/api/auth/email-password/sign-up", body=body, headers={"Content-Type": "application/json", "Origin": "http://localhost:3000"})
-r = c.getresponse()
-token = json.loads(r.read())["token"]
-cookie = "; ".join(v.split(";", 1)[0] for k, v in r.getheaders() if k.lower() == "set-cookie")
+t_boot = time.perf_counter()
+proc = subprocess.Popen([bin_path], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(500):
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", 3000, timeout=1)
+            c.request("GET", "/api/me")
+            c.getresponse().read()
+            c.close()
+            break
+        except Exception:
+            time.sleep(0.002)
+    print(f"cold_start_ms: {(time.perf_counter() - t_boot) * 1000.0:.2f}")
 
-for label, path, hdrs in [
-    ("cookie_cache", "/api/auth/session", {"Cookie": cookie}),
-    ("db_lookup", "/api/me", {"Authorization": f"Bearer {token}"}),
-]:
-    for _ in range(50):
-        c.request("GET", path, headers=hdrs); c.getresponse().read()
-    lats = []
-    t0 = time.perf_counter()
-    for _ in range(1000):
-        t1 = time.perf_counter()
-        c.request("GET", path, headers=hdrs)
-        resp = c.getresponse()
-        resp.read()
-        assert resp.status == 200
-        lats.append((time.perf_counter() - t1) * 1000.0)
-    elapsed = time.perf_counter() - t0
-    lats.sort()
-    print(f"{label}: {1000/elapsed:.0f} req/s, p50={lats[500]:.3f}ms, p95={lats[950]:.3f}ms, p99={lats[990]:.3f}ms")
+    def rss_mb(pid: int) -> float:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+        return 0.0
+
+    print(f"idle_rss_mb: {rss_mb(proc.pid):.2f}")
+
+    c = http.client.HTTPConnection("127.0.0.1", 3000, timeout=5)
+    body = json.dumps({"email": "bench@example.com", "password": "CorrectHorseBatteryStaple1!", "name": "Bench"})
+    t_su = time.perf_counter()
+    c.request("POST", "/api/auth/email-password/sign-up", body=body, headers={"Content-Type": "application/json", "Origin": "http://localhost:3000"})
+    r = c.getresponse()
+    token = json.loads(r.read())["token"]
+    print(f"signup_argon2id_ms: {(time.perf_counter() - t_su) * 1000.0:.2f}")
+    cookie = "; ".join(v.split(";", 1)[0] for k, v in r.getheaders() if k.lower() == "set-cookie")
+
+    for label, path, hdrs in [
+        ("cookie_cache", "/api/auth/session", {"Cookie": cookie}),
+        ("db_lookup", "/api/me", {"Authorization": f"Bearer {token}"}),
+    ]:
+        for _ in range(50):
+            c.request("GET", path, headers=hdrs); c.getresponse().read()
+        lats = []
+        t0 = time.perf_counter()
+        for _ in range(1000):
+            t1 = time.perf_counter()
+            c.request("GET", path, headers=hdrs)
+            resp = c.getresponse()
+            resp.read()
+            assert resp.status == 200
+            lats.append((time.perf_counter() - t1) * 1000.0)
+        elapsed = time.perf_counter() - t0
+        lats.sort()
+        print(f"{label}: {1000/elapsed:.0f} req/s, p50={lats[500]:.3f}ms, p95={lats[950]:.3f}ms, p99={lats[990]:.3f}ms")
+    print(f"post_bench_rss_mb: {rss_mb(proc.pid):.2f}")
+finally:
+    proc.terminate()
+    proc.wait(timeout=5)
 PY
 ```
